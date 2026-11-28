@@ -110,6 +110,10 @@ active 指针同时选择主库、资源库与可选组件，避免跨版本混�
 
 `updateCenter.components` 始终提供四个组件，字段为 `id/name/installedVersion/availableVersion/note/sizeText/stateText/progress/available/installed/pending/busy/autoUpdate/canDownload`，另外有供诊断的 `state/error`。页面按 `canDownload` 决定安装或更新是否可操作。
 
+软件更新首页以两行组件列表展示名称与简要状态，点选名称区域进入组件详情查看当前/可用版本、包大小、完整状态、组件介绍和更新说明。待生效提示随列表滚动，不压缩组件列表的可视区域；重启需经独立确认。更新设置首页统一提供自动更新、更新源、连接状态三个入口，各自进入独立子页；填写说明从更新源页进入，返回键逐级回退。
+
+首页检查结果由清单检查状态与组件可用性决定，下载期间显示下载进度；本地启动器状态刷新不覆盖检查结果。启动器完整状态在更新设置的连接状态子页查看。
+
 `downloadComponent(id)` 完成下载、校验和暂存。各组件请求按队列串行执行，每项保存请求时的清单快照。取消下载会取消活动网络请求和后续队列，正在执行的 native 暂存则完成后退出。`cancelPending()` 丢弃待激活版本，`restartNow()` 重启应用以激活。清单源与代理继续使用原 Updater；`refresh()` 仅刷新本地状态，不重复发起网络清单检查。
 
 `updater.auto_check` 默认 true；UI 完成 30 秒后开始调度，24 小时内的已接受网络清单可复用，过期会重新拉取。周期定时器持续检查到期时间；网络失败采用 5、10、20、40、60 分钟上限退避，恢复网络时也检查是否到期。缓存加载不重置原获取时间。`auto_download` 默认 false。`component_auto` 默认只为 core 启用。自动下载只更新已安装、明确选择的组件，不会自行安装未装扩展，也不下载只有 MD5 的旧 core 包。每个 SHA-256 在一次进程生命周期内最多自动尝试一次，失败后保留手动重试。自动下载只暂存，不主动重启。

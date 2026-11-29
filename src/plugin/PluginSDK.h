@@ -70,6 +70,89 @@ typedef struct {
     int (*hookFunction)(void* targetAddr, void* detourFunc, void** originalFunc);
 } PluginHookAPI;
 
+// ==================== Host API ====================
+
+/**
+ * @brief 宿主服务 ABI 版本，宿主填入 PluginHostAPI::abiVersion
+ */
+#define PLUGIN_HOST_ABI_VERSION 1u
+
+/**
+ * @brief 日志级别
+ */
+typedef enum PluginLogLevel {
+    PLUGIN_LOG_DEBUG = 0,
+    PLUGIN_LOG_INFO  = 1,
+    PLUGIN_LOG_WARN  = 2,
+    PLUGIN_LOG_ERROR = 3,
+} PluginLogLevel;
+
+/**
+ * @brief 宿主服务接口 - 供外部插件使用
+ *
+ * PluginManager 会在调用插件的 init_plugin_with_host_api 时注入此接口，时机是
+ * init_plugin() 之后、attach_engine() 之前，所以 attach_engine 里也能用。
+ *
+ * 它补的是另外两个接口够不着的三件事：插件自己的目录、主程序日志出口、
+ * 系统级轻提示。以前插件要读自己的资源只能硬编码 /userdisk/PenMods/plugins/<id>，
+ * 想给用户反馈只能自己画 QML toast，排查问题时日志也进不了 DictPen_*.log。
+ *
+ * 字段只做追加，插件必须用 structSize 与 abiVersion 判断宿主实际提供的范围。
+ *
+ * 示例：
+ *   PluginHostAPI* g_host_api = NULL;
+ *
+ *   extern "C" void init_plugin_with_host_api(PluginHostAPI* host_api) {
+ *       g_host_api = host_api;
+ *       PLUGIN_LOG(PLUGIN_LOG_INFO, "started");
+ *   }
+ *
+ *   void on_sync_finished() {
+ *       PLUGIN_TOAST("同步完成");
+ *       PLUGIN_LOG(PLUGIN_LOG_INFO, "sync ok");
+ *   }
+ */
+typedef struct PluginHostAPI {
+    uint32_t structSize;   //!< 由宿主填充，插件只读
+    uint32_t abiVersion;   //!< 由宿主填充，插件只读；当前为 PLUGIN_HOST_ABI_VERSION
+
+    /**
+     * @brief 本插件在 metadata.json 里的 id（UTF-8，插件加载期间一直有效）
+     */
+    const char* pluginId;
+
+    /**
+     * @brief 本插件根目录的绝对路径（UTF-8，无结尾斜杠，插件加载期间一直有效）
+     *
+     * 插件自己的资源、缓存、配置都放这里，不要硬编码
+     * /userdisk/PenMods/plugins/<id>。目录由宿主在扫描时确认存在，宿主不会
+     * 创建或清理它，卸载插件才会连同目录一起删除。
+     */
+    const char* pluginDir;
+
+    /**
+     * @brief 不透明宿主句柄，调用下面两个函数时原样传回，插件不要解引用
+     */
+    void* user;
+
+    /**
+     * @brief 弹出一条系统级轻提示（toast）
+     *
+     * 任意线程可调用：宿主会 marshal 到 UI 线程排队执行，不会阻塞插件线程。
+     * UI 就绪之前的调用会被丢弃（启动阶段没有可用的界面），因此这里只适合
+     * 用户操作的结果反馈，不适合当成启动日志。不要高频连续调用。
+     */
+    void (*toast)(void* user, const char* text);
+
+    /**
+     * @brief 写一条日志到主程序日志（/userdata/applog/DictPen_*.log）
+     *
+     * level 取 PluginLogLevel。任意线程可调用，宿主会加上 `[plugin <id>]` 前缀，
+     * 所以在设备上直接 grep 插件 id 就能看全插件的输出。
+     */
+    void (*log)(void* user, int level, const char* message);
+} PluginHostAPI;
+
 // ==================== Media API ====================
 
 /**
@@ -226,6 +309,44 @@ extern PluginHookAPI* g_hook_api;
  *   }
  */
 extern PluginMediaAPI* g_media_api;
+
+/**
+ * @brief 全局宿主服务接口指针（插件应该在 init_plugin_with_host_api 中初始化）
+ *
+ * 示例：
+ *   extern PluginHostAPI* g_host_api;
+ *
+ *   extern "C" {
+ *       void init_plugin_with_host_api(PluginHostAPI* host_api) {
+ *           g_host_api = host_api;
+ *       }
+ *   }
+ */
+extern PluginHostAPI* g_host_api;
+
+/**
+ * @brief 本插件 id / 根目录的便利宏，宿主未注入时返回 NULL
+ */
+#define PLUGIN_ID() (g_host_api ? g_host_api->pluginId : NULL)
+#define PLUGIN_DIR() (g_host_api ? g_host_api->pluginDir : NULL)
+
+/**
+ * @brief 弹一条系统 toast 的便利宏
+ *
+ * 示例：
+ *   PLUGIN_TOAST("同步完成");
+ */
+#define PLUGIN_TOAST(msg) \
+    (g_host_api && g_host_api->toast ? g_host_api->toast(g_host_api->user, (msg)) : (void)0)
+
+/**
+ * @brief 写主程序日志的便利宏
+ *
+ * 示例：
+ *   PLUGIN_LOG(PLUGIN_LOG_WARN, "refresh failed");
+ */
+#define PLUGIN_LOG(level, msg) \
+    (g_host_api && g_host_api->log ? g_host_api->log(g_host_api->user, (level), (msg)) : (void)0)
 
 /**
  * @brief 查询符号地址的便利宏

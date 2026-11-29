@@ -101,6 +101,40 @@ extern "C" void init_plugin_with_media_api(PluginMediaAPI* media_api) {
 
 框架在 `init_plugin()` 完成后调用此函数并注入 `PluginMediaAPI*`。插件自己播放音频时，导出此符号即可把播放内容显示到系统下拉面板的音乐控制区。详见 [媒体会话](#媒体会话下拉面板音乐控制) 一节。
 
+### `init_plugin_with_host_api` — 宿主服务（可选）
+
+```cpp
+PluginHostAPI* g_host_api = nullptr;
+
+extern "C" void init_plugin_with_host_api(PluginHostAPI* host_api) {
+    g_host_api = host_api;
+    PLUGIN_LOG(PLUGIN_LOG_INFO, "started");
+}
+```
+
+框架在 `init_plugin()` 之后、`attach_engine()` 之前调用此函数并注入 `PluginHostAPI*`。它补的是另外两个接口够不着的三件事：插件自己的目录、主程序日志出口、系统级轻提示。
+
+| 字段 | 说明 |
+|------|------|
+| `pluginId` | 与 `metadata.json` 里的 `id` 一致 |
+| `pluginDir` | 插件根目录的绝对路径，无结尾斜杠 |
+| `toast(user, text)` | 弹系统 toast；任意线程可调用，UI 就绪前的调用会被丢弃 |
+| `log(user, level, message)` | 写 `DictPen_*.log`，带 `[plugin <id>]` 前缀 |
+
+直接调函数指针要一直传 `user`，所以用 `PluginSDK.h` 里的宏：
+
+```cpp
+PLUGIN_DIR()                        // const char*，插件根目录
+PLUGIN_ID()                         // const char*，metadata.json 的 id
+PLUGIN_TOAST("同步完成");            // 用户操作的结果反馈
+PLUGIN_LOG(PLUGIN_LOG_WARN, "刷新失败"); // 进主程序日志
+```
+
+- 插件自己的资源、缓存、配置一律用 `pluginDir` 拼，不要硬编码 `/userdisk/PenMods/plugins/<id>`：插件目录名由安装方式决定，和 `id` 并不保证相同。
+- `toast` 只适合结果反馈，不要高频调用；界面就绪（`uiCompleted`）之前的调用会被丢弃，启动阶段的提示应该用 `PLUGIN_LOG`。
+- `log` 走主程序 logger，设备上直接 `grep <id> /userdata/applog/DictPen_*.log` 就能看到插件输出，不必自己开日志文件。
+- `structSize` / `abiVersion` 由宿主填充，插件应检查 `abiVersion >= 1`；字段只做追加。
+
 ### `attach_engine` — QML 引擎就绪（可选）
 
 ```cpp
@@ -128,12 +162,16 @@ extern "C" void destroy_plugin() {
 ```
 dlopen(libmyplugin.so)
     │
-    ├─ init_plugin()                        ← 必须
+    ├─ init_plugin()                         ← 必须
+    │
+    ├─ init_plugin_with_host_api(host_api)   ← 可选
     │
     ├─ [如果 QQmlEngine 已就绪]
-    │       attach_engine(engine)           ← 可选
+    │       attach_engine(engine)            ← 可选
     │
-    └─ init_plugin_with_hook_api(hook_api)  ← 可选
+    ├─ init_plugin_with_hook_api(hook_api)   ← 可选
+    │
+    └─ init_plugin_with_media_api(media_api) ← 可选
 
 ... 运行中 ...
 

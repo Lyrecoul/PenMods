@@ -399,6 +399,12 @@ Plugins live in `/userdisk/PenMods/plugins/<id>/` with `metadata.json` and optio
 - `.so` files are loaded eagerly at startup (`PluginManager` constructor) and the `init_plugin*` entry points run inside
   `BeforeMain`, i.e. before any `QCoreApplication`/UI exists; a plugin's `attach_engine` runs later at
   `beforeUiInitialization`. Plugin QML (`main_qml`) is only loaded on demand by the plugin manager page.
+- `init_plugin_with_host_api(PluginHostAPI*)` is the optional entry point between `init_plugin` and `attach_engine`
+  (inside the `.loading` window, so a crash there is still self-healed): it hands the plugin its own `pluginDir`, a
+  `[plugin <id>]`-prefixed spdlog sink and a UI-thread-marshalled toast. Each plugin gets its own `PluginHostAPI`
+  instance in `PluginManager::m_hostApis` whose `QByteArray` backs the `const char*` fields, and it is freed only
+  after `dlclose` because `destroy_plugin` may still log. `toast` is dropped until `Event::uiCompleted` — never call
+  `YGlobal::showToast` from `BeforeMain`.
 - Plugin QML shares the app's root context, so all context properties (`mediaSession`, `shell`, `mod`, registrations its
   own `attach_engine` made, …) are visible. Importing `com.github.penuniverse` gives access to PenMods enums such as
   `MediaSession.Playing`.

@@ -2,6 +2,7 @@
 #include "PluginSDK.h"
 #include "QmlPluginWrapper.h"
 #include "common/Event.h"
+#include "common/Utils.h"
 #include "media/MediaSession.h"
 #include <QDir>
 #include <QFile>
@@ -17,9 +18,36 @@ namespace mod {
 // ============================================================
 // 插件 SO 必须导出的函数签名
 // ============================================================
-//   void init_plugin();                        — 基础初始化（无引擎）
-//   void attach_engine(QQmlEngine* engine);    — 可选，接收引擎指针
+//   void init_plugin();                             — 基础初始化（无引擎）
+//   void init_plugin_with_host_api(PluginHostAPI*);  — 可选，插件目录 / 日志 / 轻提示
+//   void attach_engine(QQmlEngine* engine);         — 可选，接收引擎指针
 // ============================================================
+
+// PluginHostAPI 的落地存储。结构体本身是 C ABI，插件会一直持有它的指针，
+// 所以字段里的 const char* 必须指向比任何一次调用都活得久的内存：id / dir 用
+// QByteArray 备份，结构在插件卸载时才释放。
+struct PluginHostApiData {
+    PluginHostAPI  api{};
+    QByteArray     id;
+    QByteArray     dir;
+    QString        qid;
+    PluginManager* owner{nullptr};
+};
+
+// 日志是纯转发，不需要实例：带上插件 id 前缀直接写主程序日志。
+static void pluginLogThunk(void* user, int level, const char* message) {
+    auto* data = static_cast<PluginHostApiData*>(user);
+    if (!data || !message) return;
+
+    const std::string id   = data->qid.toStdString();
+    const std::string text = message;
+    switch (level) {
+        case PLUGIN_LOG_ERROR: spdlog::error("[plugin {}] {}", id, text); break;
+        case PLUGIN_LOG_WARN: spdlog::warn("[plugin {}] {}", id, text); break;
+        case PLUGIN_LOG_INFO: spdlog::info("[plugin {}] {}", id, text); break;
+        default: spdlog::debug("[plugin {}] {}", id, text); break;
+    }
+}
 
 PluginManager::PluginManager() : Logger("PluginManager") {
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
@@ -30,6 +58,10 @@ PluginManager::PluginManager() : Logger("PluginManager") {
         // 2. 捕获引擎指针，并分发给已加载的插件
         setEngine(view.engine());
     });
+
+    // 插件的 toast 要等宿主界面可用：uiCompleted 之前的调用直接丢弃，
+    // 避免在 QML 还没起来时去调 YGlobal::showToast。
+    connect(&Event::getInstance(), &Event::uiCompleted, this, [this] { m_uiReady.store(true); });
 
     scanAndLoadAll();
 }
@@ -216,7 +248,12 @@ bool PluginManager::loadSo(PluginInfo& info) {
             return false;
         }
 
-        // ---- 阶段 2: 如果引擎已就绪，立即 attach ----
+        // ---- 阶段 2: 宿主服务（目录 / 日志 / 轻提示）----
+        // 排在 attach_engine 之前：插件的 attach_engine 里就可能要读自己的资源
+        // 或写日志，那时接口必须已经可用。
+        initializePluginHostAPI(info, lib);
+
+        // ---- 阶段 3: 如果引擎已就绪，立即 attach ----
         if (m_engine) {
             typedef void (*AttachFunc)(QQmlEngine*);
             auto attach = reinterpret_cast<AttachFunc>(lib->resolve("attach_engine"));
@@ -228,7 +265,7 @@ bool PluginManager::loadSo(PluginInfo& info) {
             }
         }
 
-        // ---- 阶段 3: 注册到 map，再初始化 Hook / Media API ----
+        // ---- 阶段 4: 注册到 map，再初始化 Hook / Media API ----
         m_loadedLibraries.insert(info.id, lib);
         info.isLoaded = true;
         initializePluginHookAPI(info.id, lib);
@@ -267,7 +304,10 @@ void PluginManager::unloadSo(const QString& pluginId) {
     MediaSession::getInstance().releaseFor(pluginId);
 
     QLibrary* lib = m_loadedLibraries.take(pluginId);
-    if (!lib) return;
+    if (!lib) {
+        delete m_hostApis.take(pluginId);
+        return;
+    }
     if (lib->isLoaded()) {
         typedef void (*DestroyFunc)();
         auto destroy = reinterpret_cast<DestroyFunc>(lib->resolve("destroy_plugin"));
@@ -275,6 +315,9 @@ void PluginManager::unloadSo(const QString& pluginId) {
         lib->unload();
     }
     delete lib;
+
+    // destroy_plugin 里还可能写日志 / 弹提示，宿主服务结构放到 dlclose 之后再释放。
+    delete m_hostApis.take(pluginId);
 }
 
 bool PluginManager::togglePlugin(QString pluginId, bool enable) {
@@ -350,6 +393,67 @@ bool PluginManager::uninstallPlugin(QString pluginId) {
 
     spdlog::error("Plugin not found for uninstallation: {}", pluginId.toStdString());
     return false;
+}
+
+// ------------------------------------------------------------------
+// 宿主服务 API 实现
+// ------------------------------------------------------------------
+
+void PluginManager::pluginToastThunk(void* user, const char* text) {
+    auto* data = static_cast<PluginHostApiData*>(user);
+    if (!data || !data->owner || !text) return;
+
+    // 界面还没初始化完时宿主没有可显示的提示层，直接丢弃并留一条调试日志：
+    // 插件习惯在 init_plugin 里顺手弹提示，不能让这一步把启动流程拖进崩溃。
+    if (!data->owner->m_uiReady.load(std::memory_order_relaxed)) {
+        spdlog::debug("[plugin {}] toast dropped before UI ready: {}", data->qid.toStdString(), text);
+        return;
+    }
+
+    const QString message = QString::fromUtf8(text);
+    // 插件线程可能直接调用，统一排进 UI 线程队列，不在调用方线程里碰宿主对象。
+    QMetaObject::invokeMethod(data->owner, [message] { showToast(message.toStdString()); }, Qt::QueuedConnection);
+}
+
+void PluginManager::initializePluginHostAPI(const PluginInfo& info, QLibrary* lib) {
+    if (!lib || !lib->isLoaded()) return;
+
+    typedef void (*InitPluginWithHostAPIFunc)(PluginHostAPI*);
+    auto initWithHostApi = reinterpret_cast<InitPluginWithHostAPIFunc>(
+        lib->resolve("init_plugin_with_host_api")
+    );
+
+    if (!initWithHostApi) {
+        spdlog::debug("Plugin {} does not export init_plugin_with_host_api(), skipped.", info.id.toStdString());
+        return;
+    }
+
+    // 先登记再回调：插件拿到指针后立刻调用 log / toast 也要能用。
+    auto* data = new PluginHostApiData();
+    data->qid  = info.id;
+    data->id   = info.id.toUtf8();
+
+    QString dir = info.path;
+    while (dir.endsWith('/')) dir.chop(1);
+    data->dir = dir.toUtf8();
+
+    data->owner          = this;
+    data->api.structSize = sizeof(PluginHostAPI);
+    data->api.abiVersion = PLUGIN_HOST_ABI_VERSION;
+    data->api.pluginId   = data->id.constData();
+    data->api.pluginDir  = data->dir.constData();
+    data->api.user       = data;
+    data->api.toast      = &PluginManager::pluginToastThunk;
+    data->api.log        = &pluginLogThunk;
+
+    m_hostApis.insert(info.id, data);
+
+    try {
+        initWithHostApi(&data->api);
+        spdlog::info("Host API initialized for plugin: {}", info.id.toStdString());
+    } catch (const std::exception& e) {
+        spdlog::error("Exception in init_plugin_with_host_api for plugin {}: {}", info.id.toStdString(), e.what());
+    }
 }
 
 // ------------------------------------------------------------------

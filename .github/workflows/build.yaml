@@ -103,6 +103,11 @@ jobs:
         with:
           submodules: recursive
 
+      - name: 配置容器内 Git 仓库信任
+        # checkout's action path can differ from the shell's mounted workspace path.
+        # Trust only this checkout, using the path Git sees inside the container.
+        run: git config --global --add safe.directory "$(pwd -P)"
+
       - name: 标识构建工具链
         id: build-context
         run: |

@@ -198,8 +198,8 @@ jobs:
         run: |
           mkdir -p build/ci-zig
           for tool in cc c++ ar ranlib; do
-            printf '#!/bin/sh\nexec /usr/bin/zig %s "$@"\n' "$tool" > "build/ci-zig/$tool"
-            chmod +x "build/ci-zig/$tool"
+            printf '#!/bin/sh\nexec /usr/bin/zig %s "$@"\n' "$tool" > "build/ci-zig/zig-$tool"
+            chmod +x "build/ci-zig/zig-$tool"
           done
 
       - name: 配置 xmake
@@ -218,13 +218,13 @@ jobs:
             --build-platform=${{ env.BUILD_PLATFORM }} \
             --target-channel=${{ env.TARGET_CHANNEL }} \
             --toolchain=zig \
-            --cc="zig_cc@$PWD/build/ci-zig/cc" \
-            --cxx="zig_cxx@$PWD/build/ci-zig/c++" \
-            --as="zig_cc@$PWD/build/ci-zig/cc" \
-            --ld="zig_cxx@$PWD/build/ci-zig/c++" \
-            --sh="zig_cxx@$PWD/build/ci-zig/c++" \
-            --ar="$PWD/build/ci-zig/ar" \
-            --ranlib="$PWD/build/ci-zig/ranlib" \
+            --cc="$PWD/build/ci-zig/zig-cc" \
+            --cxx="$PWD/build/ci-zig/zig-c++" \
+            --as="$PWD/build/ci-zig/zig-cc" \
+            --ld="$PWD/build/ci-zig/zig-c++" \
+            --sh="$PWD/build/ci-zig/zig-c++" \
+            --ar="$PWD/build/ci-zig/zig-ar" \
+            --ranlib="$PWD/build/ci-zig/zig-ranlib" \
             --ccache=y \
             -m ${{ env.BUILD_MODE }} \
             -y \

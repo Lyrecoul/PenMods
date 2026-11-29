@@ -102,6 +102,8 @@ xmake build PenModsResources
 
 CI 将对象文件、依赖记录、生成头和链接产物一起缓存，并按工具链版本、型号、渠道、模式和播放器开关隔离。`scripts/ci_source_mtimes.py` 只为内容 SHA-256 未变的跟踪文件恢复上次构建的时间戳，避免新 checkout 触发全量重编；改动文件仍正常重编。Zig 使用固定路径包装器，并缓存 Zig 与 xmake 的编译结果。首次构建、工具链或构建定义变化仍需完整构建；日志中的编译条目和缓存统计用于判断实际复用情况。
 
+CI 的编译器参数使用 `build/ci-zig/zig-cc` 和 `zig-c++` 的绝对路径，xmake 根据文件名识别 Zig。不要在全局 `--cc` / `--cxx` 等参数中使用 `zig_cc@…` 一类标记：依赖包构建会将它原样传给 CMake，导致编译器路径无效。
+
 版本号统一维护在 [`xmake.lua`](xmake.lua) 的 `set_version(...)`。CI 上传构建产物，不会自动发布 Release 或更新 OTA 清单；发布前需核对主库、资源库和可选组件是否匹配，并验证更新、重启和失败回退流程。
 
 ## 文档

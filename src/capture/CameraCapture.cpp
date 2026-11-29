@@ -263,6 +263,15 @@ CameraCapture::CameraCapture() {
     // holds more than one decoded frame at a time.
     mScanPool.setMaxThreadCount(1);
 
+    // Snapshot issued frames before the OCR hooks enqueue this scan's images.
+    connect(
+        &Event::getInstance(),
+        &Event::ocrStarted,
+        this,
+        [this]() { emit scanStarted(mScanSeq.load(std::memory_order_relaxed)); },
+        Qt::DirectConnection
+    );
+
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         context->setContextProperty("cameraCapture", this);
     });

@@ -33,6 +33,9 @@ functions = [
     "replaceThinkingOrAppend", "_appendAnswerPlaceholder", "_findCurrentAnswerIndex",
     "_completeLastReasoningCard", "_flushReasoningBuffer", "_flushStreamBuffer",
     "finalizeLastAssistantIfNeeded", "_syncHistoryIndices",
+    "_isMainChatSurface", "_isScanIntercepted", "_beginScanCaptureWindow",
+    "_takeScanCaptureImage", "_captureScanResult", "_settlePendingCapture",
+    "_openCaptureWithScanImage", "_dispatchScanText", "_appendScanTextToDraft",
 ]
 # This helper did not exist before #33. The consumer scenarios below expose its
 # absence through duplicate row identities, rather than asserting source spelling.
@@ -51,9 +54,12 @@ logic = "\n".join(block("function " + name + "(") for name in functions)
 logic += "\n    function visibilityChanged() " + block("onVisibleChanged:").split(":", 1)[1]
 logic += "\n" + block("function onToolStateChanged(")
 logic += "\n" + block("function onStreamChunk(")
+logic += "\n" + block("function onImageCaptured(")
 properties = "\n".join(line for line in source.splitlines()
                        if re.match(r"    property (bool|int|string|var) ", line)
                        and "{" not in line)
+properties += "\n" + next(line for line in source.splitlines()
+                           if "readonly property int _captureImageWaitMs:" in line)
 
 menu = "\n".join(re.findall(
     r"^            (?:searchEnabled|searchConfigured|nativeSearchActive):.*$", source, re.M
@@ -69,10 +75,12 @@ Item {
     property var chatbot: ({currentSessionId: "s", responseMessageId: "a", toolStates: [], messages: [],
                             nativeSearchActive: false, nativeSearchEnabled: true,
                             searchConfigured: false, searchEnabled: false})
-    property var keyBoard: ({autoSendScan: true, autoSendScanConfig: true})
-    property var cameraCapture: ({captureEnabled: true})
-    property var id_pop_container: ({count: 0, closeAllPages: function() {}})
+    property var keyBoard: ({autoSendScan: true, autoSendScanConfig: true, scanBehavior: "send", scanInterceptConfig: true})
+    property var cameraCapture: ({captureEnabled: true, emittedSeq: 0, lastImageSeq: function() { return this.emittedSeq; }})
+    property var id_pop_container: ({count: 0, closeAllPages: function() {}, show: function(page) { openedCapturePages++; }})
     property var mod: ({pendingAiFollowupContext: ""})
+    property var qmlGlobal: ({inputPageShowing: false, hideDictPage: function() {}})
+    property int openedCapturePages: 0
     property var scrollController: ({beforeLayout: function() {}, schedule: function() {}})
     property var throttlingTimer: ({running: false, stop: function() {}, start: function() {}})
     property var generationDoneTimer: ({stop: function() {}})
@@ -83,9 +91,10 @@ Item {
     ListModel { id: attachedMediaModel; dynamicRoles: true }
     function _scheduleScrollToBottom() {}
     function _beginRichContentCommit() {}
-    property var toastBanner: ({warning: function(text) { throw new Error(text); }})
+    property var toastBanner: ({warning: function(text) { throw new Error(text); }, info: function(text) {}})
     function _disarmDraftRollback(reason) {}
     function _flushIdleWork() {}
+    function handleUserSend(text) { throw new Error("Unexpected send: " + text); }
     __PROPERTIES__
     __LOGIC__
     MoreMenuPopup { id: id_more_menu; __MENU__ }
@@ -104,6 +113,54 @@ Item {
             streamThrottle = {content: "", lastIndex: -1, targetKind: "", reasoning: "", reasoningIndex: -1};
             _activeReasoningIndex = -1;
             id_more_menu.hide();
+            keyBoard = {autoSendScan: true, autoSendScanConfig: true, scanBehavior: "send", scanInterceptConfig: true};
+            cameraCapture = {captureEnabled: true, emittedSeq: 0, lastImageSeq: function() { return this.emittedSeq; }};
+            qmlGlobal.inputPageShowing = false;
+            openedCapturePages = 0; _keyboardRequested = false; keyboardPageRef = null;
+            _pendingCaptureText = null; _scanCaptureImages = []; _aiFollowup = null;
+            captureModeActive = false; sending = false; _preparingSend = false; isGenerating = false;
+            draftText = ""; _draftSessionId = ""; id_chat_assistant_page.visible = true;
+        }
+        function test_captureAcceptsFirstFrameWithoutOcrText() {
+            keyBoard.scanBehavior = "capture";
+            _beginScanCaptureWindow(0);
+            _dispatchScanText("");
+            compare(_pendingCaptureText, "");
+            onImageCaptured("first-image");
+            compare(openedCapturePages, 1);
+            compare(_pendingScanCaptureImage, "first-image");
+            compare(_pendingCaptureText, null);
+        }
+        function test_captureRejectsPreviousQueuedFrame() {
+            keyBoard.scanBehavior = "capture";
+            _beginScanCaptureWindow(2);
+            _dispatchScanText("current scan");
+            cameraCapture.emittedSeq = 1;
+            onImageCaptured("previous-image");
+            compare(openedCapturePages, 0);
+            cameraCapture.emittedSeq = 2;
+            onImageCaptured("current-image");
+            compare(openedCapturePages, 1);
+            compare(_pendingScanCaptureImage, "current-image");
+        }
+        function test_lateCaptureDoesNotOpenOverKeyboard() {
+            keyBoard.scanBehavior = "capture";
+            _beginScanCaptureWindow(0);
+            _dispatchScanText("pending scan");
+            keyboardPageRef = {visible: true}; qmlGlobal.inputPageShowing = true;
+            onImageCaptured("late-image");
+            compare(openedCapturePages, 0);
+            _openCaptureWithScanImage("late-image", "pending scan");
+            compare(openedCapturePages, 0);
+            resetCaptureMode();
+            compare(_pendingCaptureText, null);
+        }
+        function test_scanInputAppendsWithoutSending() {
+            keyBoard.scanBehavior = "input";
+            draftText = "draft";
+            _dispatchScanText("scan");
+            compare(draftText, "draft\nscan");
+            compare(openedCapturePages, 0);
         }
         function test_draftSurvivesLeavingCachedPage() {
             draftText = "未发送的文字"; draftVisible = true;

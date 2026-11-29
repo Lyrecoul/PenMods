@@ -62,6 +62,7 @@ signals:
     void defaultsChanged();
 
     void captureFailed(const QString& errorMessage);
+    void scanStarted(quint64 nextImageSeq);
 
     void imageCaptured(const QString& base64Data);
 

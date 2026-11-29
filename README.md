@@ -78,6 +78,8 @@ YDP02X 的可编辑源码位于 `resource/models/YDP02X/qml/`，界面需适配 
 scripts/unpack_qt_res.sh YDP02X
 ```
 
+拉取或合并包含资源头的更新后，先运行 `scripts/unpack_qt_res.sh YDP02X --check` 检查本地源码是否同步；无待保留的本地 QML 修改时，可用 `scripts/unpack_qt_res.sh YDP02X -f` 同步。若有本地修改，先备份并合并后再生成，避免将旧源码重新打包、覆盖已合并功能。
+
 修改后重新生成资源，并将生成的 `resource/models/YDP02X/qrc_qml.h` 随改动提交；不要手工编辑该文件：
 
 ```sh

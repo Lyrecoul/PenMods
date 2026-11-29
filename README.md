@@ -100,6 +100,8 @@ xmake build PenModsResources
 
 [构建工作流](.github/workflows/build.yaml) 按构建输入路径触发，可手动运行。仅改文档、`mathjax-server/` 或 `tools/update/` 以外的工具不会触发该构建；新增构建输入时需同步更新 `push` 与 `pull_request` 的路径过滤。播放器默认不构建，手动触发时可选择启用。
 
+CI 将对象文件、依赖记录、生成头和链接产物一起缓存，并按工具链版本、型号、渠道、模式和播放器开关隔离。`scripts/ci_source_mtimes.py` 只为内容 SHA-256 未变的跟踪文件恢复上次构建的时间戳，避免新 checkout 触发全量重编；改动文件仍正常重编。Zig 使用固定路径包装器，并缓存 Zig 与 xmake 的编译结果。首次构建、工具链或构建定义变化仍需完整构建；日志中的编译条目和缓存统计用于判断实际复用情况。
+
 版本号统一维护在 [`xmake.lua`](xmake.lua) 的 `set_version(...)`。CI 上传构建产物，不会自动发布 Release 或更新 OTA 清单；发布前需核对主库、资源库和可选组件是否匹配，并验证更新、重启和失败回退流程。
 
 ## 文档

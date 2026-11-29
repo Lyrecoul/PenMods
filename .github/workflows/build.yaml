@@ -3,7 +3,7 @@ name: Build PenMods
 on:
   # Only build when something the xmake build actually reads has changed. A docs-only commit
   # (AGENTS.md, doc/*.md, README.md…) or a change under mathjax-server/ or other tools/ does not need
-  # a 9-minute cross build. Both lists are the build's real input set: add to them when a new
+  # a full cross build. Both lists are the build's real input set: add to them when a new
   # input appears, otherwise CI will silently skip that change. `workflow_dispatch` below is
   # always available for an on-demand build.
   push:
@@ -53,10 +53,12 @@ on:
 
 env:
   GCC_BASE_URL: https://github.com/Redbeanw44602/aarch64-linux-gnu-gcc-6.5.0/releases/download/6.5.0
-  QT_DIR: ${{ github.workspace }}/qt-aarch64
-  XMAKE_CACHE_DIR: ~/.xmake/cache
+  # Cache actions and shell steps must resolve the same path inside the job container.
+  QT_DIR: qt-aarch64
   XMAKE_PACKAGES_DIR: ~/.xmake/packages
   XMAKE_ROOT: y
+  # xmake otherwise disables its compiler cache when it detects CI.
+  XMAKE_ACTION_BUILD_CACHE: '1'
   BUILD_PLATFORM: ${{ github.event.inputs.build_platform || 'YDP02X' }}
   TARGET_CHANNEL: ${{ github.event.inputs.target_channel || 'dev' }}
   BUILD_MODE: ${{ github.event.inputs.build_mode || 'release' }}
@@ -101,6 +103,16 @@ jobs:
         with:
           submodules: recursive
 
+      - name: 标识构建工具链
+        id: build-context
+        run: |
+          pacman -U --noconfirm binary/xmake-git-3.0.3.r259-1-x86_64.pkg.tar.zst
+          toolchain=$(pacman -Q zig gcc glibc binutils qt5-base qt5-tools xmake-git \
+            aarch64-linux-gnu-gcc aarch64-linux-gnu-glibc aarch64-linux-gnu-binutils \
+            | sha256sum | cut -d ' ' -f 1)
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+          echo "ZIG_GLOBAL_CACHE_DIR=$PWD/build/.zig-cache" >> "$GITHUB_ENV"
+
       - name: 校验共享调色板与对比度
         run: python3 scripts/generate_palette.py --check
 
@@ -121,23 +133,26 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.QT_DIR }}
-          key: qt-aarch64-5.15.2
+          key: qt-aarch64-5.15.2-v2
 
       - name: 缓存 Xmake 包
         uses: actions/cache@v4
+        id: cache-packages
         with:
-          path: ${{ env.XMAKE_PACKAGES_DIR }}
-          key: xmake-packages-${{ hashFiles('xmake.lua', 'xmake/**/*.lua', 'external/ffmpeg-player/xmake.lua') }}
+          path: |
+            ${{ env.XMAKE_PACKAGES_DIR }}
+            ~/.xmake/repositories
+          key: xmake-packages-v2-${{ steps.build-context.outputs.toolchain }}-${{ env.BUILD_PLATFORM }}-${{ env.TARGET_CHANNEL }}-${{ env.BUILD_MODE }}-player${{ env.PENMODS_WITH_PLAYER }}-${{ hashFiles('xmake.lua', 'xmake/**/*.lua', 'external/ffmpeg-player/xmake.lua') }}
           restore-keys: |
-            xmake-packages-
+            xmake-packages-v2-${{ steps.build-context.outputs.toolchain }}-${{ env.BUILD_PLATFORM }}-${{ env.TARGET_CHANNEL }}-${{ env.BUILD_MODE }}-player${{ env.PENMODS_WITH_PLAYER }}-
 
-      - name: 缓存 Xmake 编译缓存
+      - name: 缓存 Zig 编译缓存
         uses: actions/cache@v4
         with:
-          path: ${{ env.XMAKE_CACHE_DIR }}
-          key: xmake-cache-${{ env.BUILD_PLATFORM }}-${{ env.BUILD_MODE }}-${{ github.sha }}
+          path: build/.zig-cache
+          key: zig-cache-v2-${{ steps.build-context.outputs.toolchain }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            xmake-cache-${{ env.BUILD_PLATFORM }}-${{ env.BUILD_MODE }}-
+            zig-cache-v2-${{ steps.build-context.outputs.toolchain }}-
 
       - name: 缓存项目构建中间产物
         uses: actions/cache@v4
@@ -147,9 +162,15 @@ jobs:
             build/.deps
             build/.gens
             build/.objs
-          key: build-objs-${{ env.BUILD_PLATFORM }}-${{ env.BUILD_MODE }}-${{ github.sha }}
+            build/config
+            build/linux
+            build/ci-source-mtimes.json
+          key: build-objs-v2-${{ steps.build-context.outputs.toolchain }}-${{ env.BUILD_PLATFORM }}-${{ env.TARGET_CHANNEL }}-${{ env.BUILD_MODE }}-player${{ env.PENMODS_WITH_PLAYER }}-${{ hashFiles('xmake.lua', 'xmake/**/*.lua', 'external/ffmpeg-player/xmake.lua') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            build-objs-${{ env.BUILD_PLATFORM }}-${{ env.BUILD_MODE }}-
+            build-objs-v2-${{ steps.build-context.outputs.toolchain }}-${{ env.BUILD_PLATFORM }}-${{ env.TARGET_CHANNEL }}-${{ env.BUILD_MODE }}-player${{ env.PENMODS_WITH_PLAYER }}-${{ hashFiles('xmake.lua', 'xmake/**/*.lua', 'external/ffmpeg-player/xmake.lua') }}-
+
+      - name: 恢复未修改源码的时间戳
+        run: python3 scripts/ci_source_mtimes.py restore
 
       - name: 下载 Qt 5.15.2
         if: steps.cache-qt.outputs.cache-hit != 'true'
@@ -161,35 +182,67 @@ jobs:
           tar -xzf /tmp/qt.tar.gz -C ${{ env.QT_DIR }}
 
       - name: 构建 fake qmake
+        if: steps.cache-qt.outputs.cache-hit != 'true'
         run: |
           g++ -fmax-errors=1 \
             -o "${{ env.QT_DIR }}/bin/qmake" \
-            -D"PREFIX=\"${{ env.QT_DIR }}\"" \
+            -D"PREFIX=\"$PWD/${{ env.QT_DIR }}\"" \
             "${{ env.QT_DIR }}/bin/qmake.cpp"
           "${{ env.QT_DIR }}/bin/qmake"
           ${{ env.QT_DIR }}/bin/moc --version
 
+      # xmake's default Zig wrappers live under a date-dependent /tmp path. The compiler
+      # path is part of every dependency record, so use stable wrappers across runners.
+      - name: 创建固定路径的 Zig 包装器
+        shell: bash
+        run: |
+          mkdir -p build/ci-zig
+          for tool in cc c++ ar ranlib; do
+            printf '#!/bin/sh\nexec /usr/bin/zig %s "$@"\n' "$tool" > "build/ci-zig/$tool"
+            chmod +x "build/ci-zig/$tool"
+          done
+
       - name: 配置 xmake
         run: |
-          pacman -U --noconfirm binary/xmake-git-3.0.3.r259-1-x86_64.pkg.tar.zst
-          xmake repo -u
+          if [ "${{ steps.cache-packages.outputs.cache-hit }}" != 'true' ]; then
+            xmake repo -u
+          fi
           sed -i \
             's|format("COMMAND\\n      %s/bin/opencc_dict", path.unix(package:dep("opencc"):installdir()))|"COMMAND\\n      /bin/opencc_dict"|g' \
             ~/.xmake/repositories/xmake-repo/packages/o/opencc/xmake.lua
           # 兜底：若需要从源码回退编 python（例如手动开启 build_player 且命中特定版本要求），去掉易在容器内挂起/失败的 PGO
           sed -i 's|, "--enable-optimizations"||g' ~/.xmake/repositories/xmake-repo/packages/p/python/xmake.lua
           xmake f \
-            --qt="${{ env.QT_DIR }}" \
+            --qt="$PWD/${{ env.QT_DIR }}" \
             --arch=arm64-v8a \
             --build-platform=${{ env.BUILD_PLATFORM }} \
             --target-channel=${{ env.TARGET_CHANNEL }} \
             --toolchain=zig \
+            --cc="zig_cc@$PWD/build/ci-zig/cc" \
+            --cxx="zig_cxx@$PWD/build/ci-zig/c++" \
+            --as="zig_cc@$PWD/build/ci-zig/cc" \
+            --ld="zig_cxx@$PWD/build/ci-zig/c++" \
+            --sh="zig_cxx@$PWD/build/ci-zig/c++" \
+            --ar="$PWD/build/ci-zig/ar" \
+            --ranlib="$PWD/build/ci-zig/ranlib" \
+            --ccache=y \
             -m ${{ env.BUILD_MODE }} \
             -y \
             --cross=aarch64-linux-gnu.2.27
 
       - name: 编译 PenMods
-        run: xmake build
+        run: |
+          xmake build -v PenMods
+          xmake build -v PenModsResources
+          xmake build -v PenModsUpdate
+          xmake build -v QrcExporter
+          # Player releases require one full pass; never mix cached plugin objects.
+          if [ "$PENMODS_WITH_PLAYER" = '1' ]; then
+            xmake build -r -v ffmpegplayerplugin
+          fi
+
+      - name: 保存源码时间戳
+        run: python3 scripts/ci_source_mtimes.py save
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4

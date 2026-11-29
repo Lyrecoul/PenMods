@@ -61,6 +61,7 @@ private:
     struct Component {
         QString     id, name, installedVersion, pendingVersion, state, error;
         QJsonObject descriptor;
+        int         installedBuild = 0, pendingBuild = 0;
         int         progress  = 0;
         bool        installed = false;
     };

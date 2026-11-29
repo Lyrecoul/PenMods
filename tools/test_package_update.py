@@ -63,6 +63,7 @@ class PackageTests(unittest.TestCase):
             with self.subTest(component=component):
                 first = self.package(component)
                 payload = (self.root / "package.zip").read_bytes()
+                self.assertNotIn("build", first)
                 self.assertEqual(first["sha256"], hashlib.sha256(payload).hexdigest())
                 self.assertEqual(first["size"], len(payload))
                 with zipfile.ZipFile(self.root / "package.zip") as archive:
@@ -79,6 +80,39 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(first, self.package(component))
                 self.assertEqual(payload, (self.root / "package.zip").read_bytes())
                 self.assertEqual(dict(first, version="2.7.0"), json.loads((self.root / "catalog.json").read_text()))
+
+    def test_build_roundtrip_for_all_components(self):
+        for component in LAYOUTS:
+            for build in (1, 2147483647):
+                with self.subTest(component=component, build=build):
+                    metadata = self.package(component, extra=("--build", str(build)))
+                    self.assertEqual(metadata["build"], build)
+                    self.assertEqual(metadata["version"], [2, 7, 0])
+                    descriptor = json.loads((self.root / "catalog.json").read_text())
+                    self.assertEqual(descriptor, dict(metadata, version="2.7.0"))
+
+    def test_invalid_build_arguments_are_rejected(self):
+        for build in ("0", "-1", "2147483648", "18446744073709551616", "1.0", "1e2", "true", "", "+1", " 1"):
+            with self.subTest(build=build):
+                result = self.package(extra=("--build=" + build,), expect=False)
+                self.assertIn("build", result.stderr)
+
+    def test_bootstrap_build_roundtrip_and_legacy_omission(self):
+        for extra, expected in (((), None), (("--build", "37"), 37)):
+            with self.subTest(build=expected):
+                metadata = self.bootstrap(extra=extra)
+                normal = json.loads((self.root / "catalog.json").read_text())
+                bootstrap = json.loads((self.root / "bootstrap.json").read_text())
+                with zipfile.ZipFile(self.root / "bootstrap.zip") as archive:
+                    embedded = json.loads(archive.read("core-descriptor.json"))
+                    self.assertEqual(embedded, normal)
+                    self.assertEqual(archive.read("core-package.zip"), (self.root / "package.zip").read_bytes())
+                self.assertEqual(bootstrap, metadata["bootstrap"])
+                for value in (metadata["package"], bootstrap, normal, embedded):
+                    if expected is None:
+                        self.assertNotIn("build", value)
+                    else:
+                        self.assertEqual(value["build"], expected)
 
     def test_missing_resource_library_and_wrong_ocr_model_are_rejected(self):
         source = self.source("core")
@@ -111,17 +145,17 @@ class PackageTests(unittest.TestCase):
         result = self.package(expect=False)
         self.assertIn("192 MiB", result.stderr)
 
-    def bootstrap(self, helper=None):
+    def bootstrap(self, helper=None, extra=()):
         fake = self.root / "fake-helper"
         fake.write_text("#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> \"$BOOTSTRAP_LOG\"\ncase \"$*\" in *' init '*) [ \"\u0024{FAIL_INIT:-0}\" = 0 ] ;; *' stage '*) [ \"\u0024{FAIL_STAGE:-0}\" = 0 ] ;; esac\n")
         helper = Path(helper) if helper else fake
         return self.package(extra=("--bootstrap-helper", str(helper), "--bootstrap-installer", str(INSTALLER),
                                    "--bootstrap-output", str(self.root / "bootstrap.zip"),
                                    "--bootstrap-download", "https://example.org/bootstrap.zip",
-                                   "--bootstrap-descriptor", str(self.root / "bootstrap.json")))
+                                   "--bootstrap-descriptor", str(self.root / "bootstrap.json"), *extra))
 
-    def extract_bootstrap(self, helper=None):
-        metadata = self.bootstrap(helper)
+    def extract_bootstrap(self, helper=None, extra=()):
+        metadata = self.bootstrap(helper, extra=extra)
         path = self.root / "bootstrap.zip"
         data = path.read_bytes()
         self.assertEqual(metadata["bootstrap"]["sha256"], hashlib.sha256(data).hexdigest())
@@ -196,7 +230,7 @@ class PackageTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("PENMODS_UPDATE_TEST_HELPER"), "set PENMODS_UPDATE_TEST_HELPER to built host helper")
     def test_native_bootstrap_stages_without_switching_active_files(self):
         helper = Path(os.environ["PENMODS_UPDATE_TEST_HELPER"]).resolve()
-        stage = self.extract_bootstrap(helper)
+        stage = self.extract_bootstrap(helper, extra=("--build", "37"))
         result, launcher, _ = self.migration(stage)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((stage / "INSTALL_SUCCESSFULLY").exists())
@@ -205,7 +239,9 @@ class PackageTests(unittest.TestCase):
                                 text=True, capture_output=True, check=True)
         status = json.loads(status.stdout)
         self.assertEqual(status["components"]["core"]["version"], "0.0.0")
+        self.assertEqual(status["components"]["core"]["build"], 0)
         self.assertEqual(status["pending_components"]["core"]["version"], "2.7.0")
+        self.assertEqual(status["pending_components"]["core"]["build"], 37)
         self.assertIsNotNone(status["pending"])
         self.assertIsNone(status["trial"])
         self.assertFalse((store / "active").exists())

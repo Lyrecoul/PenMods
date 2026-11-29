@@ -14,6 +14,7 @@
     "id": "player",
     "name": "视频播放器",
     "versions": [{
+      "build": 12,
       "version": [1, 2, 0],
       "size": 123,
       "unpacked_size": 456,
@@ -30,10 +31,22 @@
 
 以上是结构示例，发布时必须填写真实大小、哈希和版本对象。扩展与新组件目录必须有 SHA-256；旧 core 的 MD5 信息仍可读取。core 目标版本遵守旧 Updater 的 `next` 升级路径。新 core 包必须声明 `health_protocol:1`，并同时包含主库和资源库。缺少心跳协议的旧包仍显示版本信息，但不能进入新启动器的候选试运行。
 
+### 显示版本与构建号
+
+`version` 保留三段语义化版本，用于界面展示与 `requires` 兼容范围；新增 `build` 表示每个组件独立、持续递增的发布序号（JSON 正整数，1..2147483647）。有构建号的两个包只按构建号判断新旧，数字越大越新；相同构建号不会重复更新，也不会因为显示版本变大而覆盖更高构建号。
+
+主程序构建号在 `xmake.lua` 的 `set_configvar('UPDATE_BUILD', 1)` 维护，生成到 `Version.h` 并编入主库。每次发布主程序，包括同版本修订，都要递增它，打包时传入相同的 `--build`。例如首次 `2.7.6 / build 1`，修订版 `2.7.6 / build 2`，之后 `2.7.7 / build 3`；升语义化版本时不能重置构建号。其他组件分别维护自己的序号。
+
+旧包省略 `build`，按未知 0 处理；比较涉及未知构建号时沿用语义化版本，显示版本相同时有构建号的包更新。旧清单继续可读，明确填写 0 则不是合法的新包构建号。同一显示版本可以保留多个不同构建号，客户端挑选构建号最大的目标；core 的旧 `versions` 迁移包条目与 `components` 普通包条目必须同时包含相同的 `version/build`，否则不会配成一对。`next` 仍限制到指定语义化版本，再选择该版本最新构建。
+
+构建号贯穿下载描述、暂存 generation、启动后状态和待重启识别。新客户端可从旧启动器保存的 generation 描述中读取构建号，因此不要求先替换独立启动器；升级后的启动器直接在 status 返回 `build`，旧基线不猜测构建号。手动暂存仍允许降级，保留修复与恢复原包的能力；自动更新只选择更新的包。
+
+旧客户端不会因为服务器增加字段而学会比较构建号。首次切换须发布一个语义化版本更高的版本，或手动安装支持构建号的包；之后同版本修订才能正常提示和自动下载（仍遵守自动下载设置）。发布 URL 和标签继续使用独立修订名称，绝不能覆盖已有缓存路径。
+
 ## 制作数据包
 
 ```sh
-python3 tools/package_update.py --component player --version 1.2.0 --source build/player-package --output build/player.zip --descriptor build/player.json --download https://example/player.zip --model YDP02X --channel stable
+python3 tools/package_update.py --component player --version 1.2.0 --build 12 --source build/player-package --output build/player.zip --descriptor build/player.json --download https://example/player.zip --model YDP02X --channel stable
 ```
 
 [打包脚本](../tools/package_update.py)生成固定时间戳、稳定顺序和压缩方式的 ZIP。标准输出是可放入 `components[].versions[]` 的 JSON（version 为数组），`--descriptor` 保存可直接传给 native `stage` 的 JSON（version 为字符串）。正常数据包只复制规定的 payload，不打包安装脚本。core 元数据也输出 MD5，以兼容旧 `versions` 校验。`size` 与哈希对应完整 ZIP，`unpacked_size` 对应文件解压总大小。输入不能含软链接或特殊文件；库和程序必须是 little-endian aarch64 ELF。单文件最多 192 MiB，ZIP 最多 256 MiB，解压总量最多 512 MiB。
@@ -57,7 +70,7 @@ python3 tools/package_update.py --component core --version 2.7.0 --source build/
 
 兼容外包包含 `_do_update.sh`、`penmods-update`、`install-launcher.sh`、`core-package.zip`、`core-descriptor.json`。迁移脚本依次：原子安装 helper；以 `init --snapshot-only` 快照旧程序（版本记为未知）；校验并暂存内包；运行严格识别原启动命令的入口安装脚本；最后创建新成功标记。快照或 stage 失败时不修改启动入口。入口安装失败时 pending 仍未激活，原程序路径不变。迁移不会覆盖已映射的主库或资源库。
 
-同一清单中，旧 `versions` 对应该外包的大小、MD5 和 URL；`components` 中 `id:"core"` 的对应版本则指向正常内包。新中心选择相同 Updater 目标版本的 core 组件描述，不执行兼容外包中的脚本。发布者必须保留旧设备当前版本和 `next` 路径；核心新库必须真实实现健康协议。
+同一清单中，旧 `versions` 对应该外包的大小、MD5 和 URL；`components` 中 `id:"core"` 的对应版本则指向正常内包。新中心匹配 Updater 目标的语义化版本与构建号，不执行兼容外包中的脚本。发布者必须保留旧设备当前版本和 `next` 路径；核心新库必须真实实现健康协议。
 
 迁移脚本支持 `PENMODS_BOOTSTRAP_PREFIX` 测试根目录，仅用于主机测试；正式设备不设置。正常包和兼容外包生成工具不进行网络发布。发布清单必须同时包含独立组件目录；未提供扩展元数据的自定义清单仍显示“暂无可用版本”。
 
@@ -124,7 +137,9 @@ MathJax 的聊天与文本阅读入口统一调用 `ChatBot::startMathServer()`�
 
 ## 验证范围
 
-Native helper 的主机故障测试覆盖事务、ZIP 拒绝、崩溃、健康确认、损坏日志、首次启动救援及启动入口安装。[打包回归测试](../tools/test_package_update.py)使用临时目录覆盖四种布局、确定性、哈希、非法输入及旧客户端迁移成败路径。运行 `python3 -B tools/test_package_update.py`；设置 `PENMODS_UPDATE_TEST_HELPER` 为已构建的 host helper 路径后，共运行 9 项测试，包含真实 native 首次快照、暂存和卸载后重装集成。
+Native helper 的主机故障测试覆盖事务、ZIP 拒绝、崩溃、健康确认、损坏日志、首次启动救援及启动入口安装。[打包回归测试](../tools/test_package_update.py)使用临时目录覆盖四种布局、确定性、哈希、非法输入、构建号及旧客户端迁移成败路径。运行 `python3 -B tools/test_package_update.py`；设置 `PENMODS_UPDATE_TEST_HELPER` 为已构建的 host helper 路径后，还会运行真实 native 首次快照、暂存和卸载后重装集成。
+
+客户端发布排序与旧启动器元数据兼容可独立检查：`c++ -std=c++17 -fPIC -I src $(pkg-config --cflags Qt5Core) tools/update_release_test.cpp -o /tmp/penmods-update-release-test $(pkg-config --libs Qt5Core) && /tmp/penmods-update-release-test`。覆盖同版本更新、已安装构建去重、构建号优先、历史清单、`next` 路径和旧 generation 身份读取。Native 构建号测试在 `tools/update/test_update.py` 中覆盖暂存、确认、取消、失败回滚和手动降级。
 
 2026-10-31 在 YDP02X、Qt 5.15.2、glibc 2.27 上完成启动器、主库、资源库交叉构建和实机迁移验证：安装迁移包后旧进程和两库哈希保持不变；重启后激活候选，UI 心跳完成确认；已安装 player/OCR 保持原状态，配置与聊天记录沿用原路径。实机隔离根目录另外验证了候选退出 42 后自动回退，以及递增心跳确认；没有故意让真实字典应用崩溃。已在设备进入更新中心、播放器详情、更新设置和重启确认页。
 

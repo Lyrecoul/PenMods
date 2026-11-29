@@ -28,6 +28,12 @@ def version(value):
     return ".".join(str(int(part)) for part in value.split("."))
 
 
+def build_number(value):
+    if not re.fullmatch(r"[0-9]+", value) or not 1 <= int(value) <= 2147483647:
+        raise argparse.ArgumentTypeError("build must be an integer from 1 through 2147483647")
+    return int(value)
+
+
 def regular_files(source):
     if source.is_symlink() or not source.is_dir():
         fail("source must be a directory, not a symlink")
@@ -146,6 +152,8 @@ def create_package(args):
             "download": args.download, "model": args.model, "arch": "aarch64",
             "channel": args.channel, "note": args.note,
         }
+        if args.build is not None:
+            metadata["build"] = args.build
         if args.component == "core":
             metadata["health_protocol"] = 1
             metadata["md5"] = md5.hexdigest()  # The legacy versions list still validates this field.
@@ -257,6 +265,8 @@ def create_bootstrap(args, inner):
         result = {"version": inner["version"], "size": len(payload), "md5": hashlib.md5(payload).hexdigest(),
                   "sha256": hashlib.sha256(payload).hexdigest(), "download": args.bootstrap_download,
                   "note": args.note, "bootstrap": True}
+        if "build" in inner:
+            result["build"] = inner["build"]
         os.replace(temporary, args.bootstrap_output)
         if args.bootstrap_descriptor:
             args.bootstrap_descriptor.parent.mkdir(parents=True, exist_ok=True)
@@ -271,6 +281,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--component", required=True, choices=("core", "player", "mathjax", "ppocr"))
     parser.add_argument("--version", required=True, type=version)
+    parser.add_argument("--build", type=build_number, help="independent component release number, 1..2147483647")
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--descriptor", type=Path, help="save native stage descriptor JSON; stdout uses catalog version arrays")

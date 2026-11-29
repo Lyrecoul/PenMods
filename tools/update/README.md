@@ -37,10 +37,11 @@ for host tests; --root independently selects the store. Production uses neither.
   actual executable, so killall YoudaoDictPen targets the app, not its supervisor.
 
 status returns schema, installed, active, pending, trial, components,
-pending_components and last_error. Component maps contain version and path.
+pending_components and last_error. Component maps contain version, build and path.
 Imported optional extensions have unknown version 0.0.0. Baseline core version
-comes from PENMODS_VERSION or --core-version. Components are core, player,
-mathjax and ppocr. Custom MathJax paths are not imported automatically.
+comes from PENMODS_VERSION or --core-version; all imported baseline builds are
+unknown (0), never inferred from the helper's own build. Components are core,
+player, mathjax and ppocr. Custom MathJax paths are not imported automatically.
 
 New core ZIPs contain both libPenMods.so and libPenModsResources.so at the root.
 The ignored legacy _do_update.sh member is allowed only for core; it is never
@@ -55,6 +56,23 @@ matching PENMODS_CHANNEL, exact compressed size and unpacked_size, and sha256.
 Legacy core can use md5 instead. Core also requires health_protocol:1. A requires
 object maps component IDs to min and/or max_exclusive version bounds. The complete
 resulting combination is checked, including dependencies of unchanged components.
+
+The optional `build` field is a JSON integer from 1 through 2147483647. It is an
+independent, increasing release number for each component; `version` stays X.Y.Z
+and dependency bounds continue to use that semantic version. Publish a correction
+with the same version and a higher build. New core releases must supply
+`tools/package_update.py --build NUMBER`; the CLI preserves it in catalog metadata,
+native descriptors, bootstrap metadata and the bootstrap's embedded descriptor.
+Omitting `--build` keeps historical output without the field. An explicitly supplied
+zero, negative number, float, boolean, string or out-of-range JSON build is rejected.
+
+Old descriptors and stored components remain valid without a schema upgrade.
+Status uses a component's stored build, falls back to its descriptor's build for
+older metadata, and reports 0 when neither has one. Clients compare known builds
+by build alone; if either build is unknown, they compare semantic versions, with
+a known build newer when versions match. Native staging intentionally allows
+same-version repairs and manual downgrades, including old packages without build.
+Cancel and failed-trial recovery retain the confirmed component's original build.
 
 ## Bootstrap and launcher hook
 

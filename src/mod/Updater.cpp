@@ -5,6 +5,7 @@
  */
 
 #include "Updater.h"
+#include "UpdateRelease.h"
 
 #include "base/YPointer.h"
 
@@ -18,6 +19,7 @@
 #include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QTimer>
+#include <QJsonDocument>
 #include <QUrl>
 
 #include <QCryptographicHash>
@@ -156,72 +158,43 @@ void Updater::check() {
 
 bool Updater::_parseManifest(const QByteArray& data) {
     try {
-        auto j = json::parse(data.toStdString());
-        if (j["status"] != 200) {
-            throw std::runtime_error("status != 200");
-        }
-        if (!j["versions"].is_array() || j["versions"].empty()) throw std::runtime_error("Empty version list");
-        for (const auto& entry : j["versions"]) {
-            for (const auto* key : {"version", "next"}) {
-                if (!entry.contains(key) && QString(key) == "next") continue;
-                const auto& v = entry.at(key);
-                if (!v.is_array() || v.size() != 3) throw std::runtime_error("Invalid version");
-                for (const auto& n : v)
-                    if (!n.is_number_unsigned() || n.get<quint64>() > 999)
-                        throw std::runtime_error("Invalid version component");
-            }
-            if (!entry.at("size").is_number_unsigned() || entry.at("size").get<quint64>() == 0
-                || entry.at("size").get<quint64>() > 256 * 1024 * 1024 || !entry.at("note").is_string()
-                || !entry.at("download").is_string()
-                || !validSource(QString::fromStdString(entry.at("download").get<std::string>()))
-                || !entry.at("md5").is_string()
-                || !QRegularExpression("^[0-9a-fA-F]{32}$")
-                        .match(QString::fromStdString(entry.at("md5").get<std::string>()))
-                        .hasMatch())
+        QJsonParseError parseError;
+        const auto document = QJsonDocument::fromJson(data, &parseError);
+        const auto manifest = document.object();
+        if (parseError.error != QJsonParseError::NoError || manifest.value("status").toInt() != 200)
+            throw std::runtime_error("Invalid manifest");
+        const auto releases = manifest.value("versions").toArray();
+        if (releases.isEmpty()) throw std::runtime_error("Empty version list");
+        for (const auto& value : releases) {
+            const auto entry = value.toObject();
+            if (updates::versionString(entry.value("version")).isEmpty()
+                || (entry.contains("next") && updates::versionString(entry.value("next")).isEmpty())
+                || updates::buildNumber(entry) < 0)
+                throw std::runtime_error("Invalid release version or build");
+            const double size = entry.value("size").toDouble(-1);
+            if (size <= 0 || size > 256 * 1024 * 1024 || std::floor(size) != size || !entry.value("note").isString()
+                || !validSource(entry.value("download").toString())
+                || !QRegularExpression("^[0-9a-fA-F]{32}$").match(entry.value("md5").toString()).hasMatch())
                 throw std::runtime_error("Invalid update metadata");
         }
-        mLatestObject = json();
-        // matchSelfVersion -> needGoNextVersion? -> latestDirectly / nextVersion
-        bool selfVersionDetected = false;
-        auto topVer              = mSelfVersion;
-        for (auto i : j["versions"]) {
-            auto that = Version{i["version"][0], i["version"][1], i["version"][2]};
-            if (that > topVer) {
-                topVer = that;
-            } else if (that == mSelfVersion) {
-                selfVersionDetected = true;
-                if (i.find("next") != i.end()) {
-                    topVer = Version{i["next"][0], i["next"][1], i["next"][2]};
-                    break;
-                }
-            }
-        }
-        if (!selfVersionDetected) {
-            throw std::runtime_error("Cannot get self version from mod_versions.");
-        }
-        for (auto i : j["versions"]) {
-            auto that = Version{i["version"][0], i["version"][1], i["version"][2]};
-            if (that == topVer) {
-                mLatestObject = i;
-                break;
-            }
-        }
-        if (mLatestObject.is_null()) throw std::runtime_error("Missing target version");
-        _setLatestVersion(topVer.toString());
-        if (topVer > mSelfVersion) {
-            auto   avail = QStorageInfo(UH_TEMP_PATH).bytesAvailable();
-            qint64 bytes = mLatestObject["size"];
+        const auto target = updates::selectTarget(releases, mSelfVersion.toString(), UPDATE_BUILD);
+        if (target.isEmpty()) throw std::runtime_error("Missing target release");
+        mLatestObject = json::parse(QJsonDocument(target).toJson(QJsonDocument::Compact).toStdString());
+        _setLatestVersion(updates::versionString(target.value("version")));
+        if (updates::newer(target, mSelfVersion.toString(), UPDATE_BUILD)) {
+            const auto avail = QStorageInfo(UH_TEMP_PATH).bytesAvailable();
+            const qint64 bytes = qint64(target.value("size").toDouble());
             if (avail == -1 || avail < bytes) {
                 error("Checking for updates stalled: No enough space(2).");
                 _setOtaStatus(ERROR_NO_ENOUGH_MEMORY);
                 return true;
             }
-            _setUpdateNote(QString::fromStdString(mLatestObject["note"]));
-            _setUpdatePackSize((double)bytes / 1024.0 / 1024.0);
-            info("New version({}) founded!", topVer.toString().toStdString());
+            _setUpdateNote(target.value("note").toString());
+            _setUpdatePackSize(double(bytes) / 1024.0 / 1024.0);
+            info("New release({}, build {}) found!", mInfo.mLatestStr.toStdString(), updates::buildNumber(target));
             _setOtaStatus(HAS_NEW_VERSION);
         } else {
-            info("Already the latest version.");
+            info("Already the latest release.");
             _setOtaStatus(LATEST_VERSION);
         }
     } catch (const std::exception& e) {

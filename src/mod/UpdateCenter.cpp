@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "UpdateCenter.h"
 #include "UpdateLaunchStatus.h"
+#include "UpdateRelease.h"
 
 #include "Version.h"
 #include "common/Event.h"
@@ -27,7 +28,6 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QUrl>
-#include <QVersionNumber>
 #include <cmath>
 #include <unistd.h>
 
@@ -37,25 +37,7 @@ constexpr auto   Helper      = "/userdata/PenMods/penmods-update";
 constexpr qint64 MaxArchive  = 256LL * 1024 * 1024;
 constexpr qint64 MaxUnpacked = 512LL * 1024 * 1024;
 
-QString versionString(const QJsonValue& value) {
-    if (value.isString()) {
-        const auto text = value.toString();
-        return QRegularExpression("^[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$").match(text).hasMatch() ? text : QString();
-    }
-    const auto parts = value.toArray();
-    if (parts.size() != 3) return {};
-    QStringList result;
-    for (const auto& part : parts) {
-        const double n = part.toDouble(-1);
-        if (n < 0 || n > 999 || std::floor(n) != n) return {};
-        result.append(QString::number(int(n)));
-    }
-    return result.join('.');
-}
-
-bool newer(const QString& a, const QString& b) {
-    return !a.isEmpty() && (b.isEmpty() || QVersionNumber::fromString(a) > QVersionNumber::fromString(b));
-}
+using updates::versionString;
 
 QString buildModel() {
 #if PL_BUILD_YDPG3
@@ -83,7 +65,7 @@ QJsonObject descriptorFor(const QJsonObject& entry, const QString& id, bool lega
     const QString md5      = entry.value("md5").toString().toLower();
     const bool    hashOk   = QRegularExpression("^[0-9a-f]{64}$").match(sha).hasMatch()
                           || (legacy && QRegularExpression("^[0-9a-f]{32}$").match(md5).hasMatch());
-    if (version.isEmpty() || !hashOk || size <= 0 || size > MaxArchive || std::floor(size) != size || unpacked <= 0
+    if (version.isEmpty() || updates::buildNumber(entry) < 0 || !hashOk || size <= 0 || size > MaxArchive || std::floor(size) != size || unpacked <= 0
         || unpacked > MaxUnpacked || std::floor(unpacked) != unpacked || !validUrl(entry.value("download").toString()))
         return {};
     if ((!legacy || entry.contains("model") || entry.contains("arch") || entry.contains("channel"))
@@ -142,6 +124,7 @@ UpdateCenter::UpdateCenter() : Logger("UpdateCenter") {
         if (c.id == "core") {
             c.installed        = true;
             c.installedVersion = VERSION_STRING;
+            c.installedBuild = UPDATE_BUILD;
         }
         mComponents.append(c);
     }
@@ -274,9 +257,10 @@ QVariantList UpdateCenter::components() const {
     for (const auto& c : mComponents) {
         const QString latest      = c.descriptor.value("version").toString();
         const bool    available   = !c.descriptor.isEmpty();
-        const bool    pending     = !c.pendingVersion.isEmpty() && (!c.installed || c.pendingVersion != c.installedVersion);
+        const bool    pending     = !c.pendingVersion.isEmpty()
+                                 && (!c.installed || c.pendingVersion != c.installedVersion || c.pendingBuild != c.installedBuild);
         const bool    rowBusy     = c.state == "queued" || c.state == "downloading" || c.state == "staging";
-        const bool    needsUpdate = available && (!c.installed || newer(latest, c.installedVersion));
+        const bool    needsUpdate = available && (!c.installed || updates::newer(c.descriptor, c.installedVersion, c.installedBuild));
         const bool    healthyCore = c.id != "core" || c.descriptor.value("health_protocol").toInt() == 1;
         const QString dependency  = dependencyProblem(c);
         QString text = c.state == "error" && !c.error.isEmpty() ? "更新失败：" + c.error : componentStateText(c.state);
@@ -297,6 +281,8 @@ QVariantList UpdateCenter::components() const {
             {"name", c.name},
             {"installedVersion", c.installedVersion},
             {"availableVersion", latest},
+            {"installedBuild", c.installedBuild},
+            {"availableBuild", updates::buildNumber(c.descriptor)},
             {"note", c.descriptor.value("note").toString()},
             {"sizeText", size > 0 ? QString::number(size / 1024.0 / 1024.0, 'f', 1) + " MB" : QString()},
             {"stateText", text},
@@ -310,7 +296,8 @@ QVariantList UpdateCenter::components() const {
             {"autoUpdate", componentAutoUpdate(c.id)},
             {"canDownload",
              mLauncherReady && !mTrialActive && !mCancellingPending && needsUpdate && healthyCore
-                 && dependency.isEmpty() && !rowBusy && (c.pendingVersion.isEmpty() || newer(latest, c.pendingVersion))}
+                 && dependency.isEmpty() && !rowBusy
+                 && (c.pendingVersion.isEmpty() || updates::newer(c.descriptor, c.pendingVersion, c.pendingBuild))}
         };
         rows.append(row);
     }
@@ -334,15 +321,13 @@ void UpdateCenter::updateCatalog() {
     const auto manifest = readObject(mCatalog);
     for (auto& c : mComponents) c.descriptor = {};
     if (manifest.isEmpty()) return;
-    // Preserve Updater's accepted target, including an explicitly required intermediate version.
-    const QString target = Updater::getInstance().getInfo().mLatestStr;
-    for (const auto& value : manifest.value("versions").toArray()) {
-        const auto entry = value.toObject();
-        if (versionString(entry.value("version")) == target) {
-            component("core")->descriptor = descriptorFor(entry, "core", true);
-            break;
-        }
-    }
+    // The selected core release is an identity (version + build), not just a display version.
+    const auto accepted = Updater::getInstance().targetPackage();
+    const auto target = accepted.is_object()
+        ? readObject(QByteArray::fromStdString(accepted.dump())) : QJsonObject();
+    const QString targetVersion = versionString(target.value("version"));
+    const int targetBuild = updates::buildNumber(target);
+    if (!target.isEmpty()) component("core")->descriptor = descriptorFor(target, "core", true);
     for (const auto& value : manifest.value("components").toArray()) {
         const auto item = value.toObject();
         auto*      c    = component(item.value("id").toString());
@@ -351,9 +336,10 @@ void UpdateCenter::updateCatalog() {
             const auto candidate = descriptorFor(version.toObject(), c->id, false);
             if (candidate.isEmpty()) continue;
             const QString number = candidate.value("version").toString();
-            if (c->id == "core" && number != target) continue;
-            if (c->descriptor.isEmpty() || newer(number, c->descriptor.value("version").toString())
-                || (c->id == "core" && number == target))
+            if (c->id == "core" && (number != targetVersion || updates::buildNumber(candidate) != targetBuild)) continue;
+            if (c->descriptor.isEmpty()
+                || updates::newer(candidate, versionString(c->descriptor.value("version")), updates::buildNumber(c->descriptor))
+                || c->id == "core")
                 c->descriptor = candidate;
         }
     }
@@ -383,6 +369,10 @@ void UpdateCenter::refresh() {
         if (storeReady) {
             const auto installed = status.value("components").toObject();
             const auto pending   = status.value("pending_components").toObject();
+            const auto installedMetadata = installed.value("core").toObject().contains("build")
+                ? QJsonObject() : updates::storedComponents(rootPath(), status, "active");
+            const auto pendingMetadata = pending.isEmpty() || pending.value("core").toObject().contains("build")
+                ? QJsonObject() : updates::storedComponents(rootPath(), status, "pending");
             mPendingRestart      = !status.value("pending").toString().isEmpty();
             for (auto& c : mComponents) {
                 const auto item    = installed.value(c.id).toObject();
@@ -393,10 +383,13 @@ void UpdateCenter::refresh() {
                 }
                 c.installedVersion = item.value("version").toString();
                 c.pendingVersion   = pending.value(c.id).toObject().value("version").toString();
+                c.installedBuild = updates::storedBuild(item, installedMetadata.value(c.id).toObject());
+                c.pendingBuild = updates::storedBuild(pending.value(c.id).toObject(), pendingMetadata.value(c.id).toObject());
                 // The running core reports its real version even when an imported baseline was unknown.
                 if (c.id == "core") {
                     c.installed        = true;
                     c.installedVersion = VERSION_STRING;
+                    c.installedBuild = UPDATE_BUILD;
                 }
             }
             QString localError;
@@ -644,6 +637,7 @@ void UpdateCenter::stageDownloadedArchive() {
         const auto message = QString::fromUtf8(process->readAllStandardError().left(4096)).trimmed();
         if (ok && !result.isEmpty()) {
             component(mActiveId)->pendingVersion = mActiveDescriptor.value("version").toString();
+            component(mActiveId)->pendingBuild = updates::buildNumber(mActiveDescriptor);
             mPendingRestart                      = true;
             finishDownload();
         } else finishDownload(message.isEmpty() ? "原生更新器拒绝了更新包，原版本保持不变" : message);
@@ -729,7 +723,10 @@ void UpdateCenter::cancelPending() {
         mCancellingPending = false;
         if (ok) {
             mPendingRestart = false;
-            for (auto& c : mComponents) c.pendingVersion.clear();
+            for (auto& c : mComponents) {
+                c.pendingVersion.clear();
+                c.pendingBuild = 0;
+            }
         }
         mStatusText = ok ? "已取消待激活更新" : "取消失败，待激活更新保持不变";
         process->deleteLater();

@@ -187,6 +187,13 @@ std::array<unsigned long, 3> version(const std::string& text) {
     if (in.peek() != std::char_traits<char>::eof()) fail("invalid version: " + text);
     return result;
 }
+int descriptorBuild(const Json& descriptor) {
+    if (!descriptor.contains("build")) return 0;
+    const auto& build = descriptor.at("build");
+    if (!build.is_number_integer() || build < 1 || build > 2147483647)
+        fail("build must be a JSON integer from 1 through 2147483647");
+    return build.get<int>();
+}
 bool digest(const std::string& value, size_t length) {
     return value.size() == length && value.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
 }
@@ -452,6 +459,7 @@ public:
         if (id != "core") validateFiles(id, tmp);
         Json value{
             {"version",  id == "core" ? coreVersion : "0.0.0"},
+            {"build",    0                                   },
             {"object",   object                              },
             {"requires", Json::object()                      },
             {"imported", true                                },
@@ -524,8 +532,11 @@ public:
             if (it.key() == "player") path /= "FFmpegPlayer";
             if (it.key() == "mathjax") path /= "mathjax-server";
             if (it.key() == "ppocr") path /= "libyocr.so";
+            int build = it.value().contains("build") ? it.value().at("build").get<int>()
+                : it.value().contains("descriptor") ? descriptorBuild(it.value().at("descriptor")) : 0;
             result[it.key()] = Json{
                 {"version", it.value().at("version")},
+                {"build",   build                   },
                 {"path",    path.string()           }
             };
         }
@@ -763,6 +774,7 @@ public:
         if (id == "core" && descriptor.value("health_protocol", 0) != 1)
             fail("core package requires health_protocol 1");
         version(descriptor.at("version").get<std::string>());
+        auto build = descriptorBuild(descriptor);
         if (descriptor.value("model", std::string()) != "YDP02X"
             || descriptor.value("arch", std::string()) != "aarch64")
             fail("package model or architecture mismatch");
@@ -813,6 +825,7 @@ public:
         validateFiles(id, payload);
         Json component{
             {"version", descriptor.at("version")},
+            {"build", build},
             {"object", object},
             {"requires", descriptor.value("requires", Json::object())},
             {"descriptor", descriptor},

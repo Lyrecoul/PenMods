@@ -118,6 +118,69 @@ for seq in range(20):
         self.assertIsNone(self.status()["pending"])
         self.assertEqual(self.status()["active"], self.baseline)
 
+    def test_build_revisions_confirm_cancel_rollback_and_manual_downgrade(self):
+        self.assertEqual(self.status()["components"]["core"]["build"], 0)
+        self.call("stage", *self.package(descriptor={"build": 10}))
+        first = self.status()["pending"]
+        self.assertEqual(self.status()["pending_components"]["core"]["build"], 10)
+        self.call("run", "--", *self.app("healthy"))
+        self.assertEqual(self.status()["active"], first)
+        self.assertEqual(self.status()["components"]["core"]["build"], 10)
+
+        self.call("stage", *self.package(descriptor={"build": 11}))
+        status = self.status()
+        self.assertEqual(status["components"]["core"]["version"], status["pending_components"]["core"]["version"])
+        self.assertEqual(status["pending_components"]["core"]["build"], 11)
+        self.call("cancel")
+        self.assertIsNone(self.status()["pending"])
+        self.assertEqual(self.status()["components"]["core"]["build"], 10)
+
+        self.call("stage", *self.package(descriptor={"build": 11}))
+        self.call("run", "--", *self.app("crash"))
+        self.assertEqual(self.status()["active"], first)
+        self.assertEqual(self.status()["components"]["core"]["build"], 10)
+        self.call("stage", *self.package(descriptor={"build": 11}))
+        self.call("run", "--", *self.app("healthy"))
+        self.assertEqual(self.status()["components"]["core"]["build"], 11)
+
+        # Repairs, lower builds, lower semantic versions, and historical packages remain installable.
+        for descriptor, expected in (({"build": 11}, 11), ({"build": 9}, 9),
+                                     ({"version": "2.6.3", "build": 8}, 8), ({}, 0)):
+            with self.subTest(descriptor=descriptor):
+                self.call("stage", *self.package(descriptor=descriptor))
+                self.assertEqual(self.status()["pending_components"]["core"]["build"], expected)
+                self.call("cancel")
+
+    def test_build_status_supports_legacy_component_metadata(self):
+        manifest = self.root / "generations" / self.baseline / "manifest.json"
+        value = json.loads(manifest.read_text())
+        value["components"]["core"].pop("build")
+        manifest.write_text(json.dumps(value))
+        self.assertEqual(self.status()["components"]["core"]["build"], 0)
+
+        self.call("stage", *self.package(descriptor={"build": 2147483647}))
+        manifest = self.root / "generations" / self.status()["pending"] / "manifest.json"
+        value = json.loads(manifest.read_text())
+        value["components"]["core"].pop("build")
+        manifest.write_text(json.dumps(value))
+        self.assertEqual(self.status()["pending_components"]["core"]["build"], 2147483647)
+        self.call("run", "--", *self.app("healthy"))
+        self.assertEqual(self.status()["components"]["core"]["build"], 2147483647)
+        value["components"]["core"]["descriptor"].pop("build")
+        manifest.write_text(json.dumps(value))
+        self.assertEqual(self.status()["components"]["core"]["build"], 0)
+
+    def test_stage_rejects_invalid_json_build_without_changing_pending(self):
+        self.call("stage", *self.package(descriptor={"build": 1}))
+        pending = self.status()["pending"]
+        for build in (True, False, 0, -1, 1.0, 1.5, "1", None, [], {}, 2147483648,
+                      18446744073709551615, 18446744073709551616, -9223372036854775809):
+            with self.subTest(build=build):
+                result = self.call("stage", *self.package(descriptor={"build": build}), ok=False)
+                self.assertIn("build must be a JSON integer", result.stderr)
+                self.assertEqual(self.status()["pending"], pending)
+                self.assertEqual(self.status()["pending_components"]["core"]["build"], 1)
+
     def test_hash_size_model_dependencies_and_pair_validation(self):
         cases = [{"sha256": "0" * 64}, {"size": 1}, {"unpacked_size": 1}, {"arch": "x86_64"},
                  {"model": "YDP03X"}, {"health_protocol": 0},

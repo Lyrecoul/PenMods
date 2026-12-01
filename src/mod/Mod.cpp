@@ -287,6 +287,7 @@ PEN_HOOK(bool, license_verify) { return true; }
 #include "filemanager/FileManager.h"
 #include "filemanager/player/ExternalPlayer.h"
 #include "filemanager/player/MusicPlayer.h"
+#include "filemanager/player/PlaybackProgress.h"
 #include "filemanager/player/VideoPlayer.h"
 #include "filemanager/reader/TextReader.h"
 #include "filemanager/viewer/ImageViewer.h"
@@ -382,6 +383,7 @@ __attribute__((constructor)) static void BeforeMain() {
     INSTANCE(MediaSession);
 
     // filemanager
+    INSTANCE(filemanager::PlaybackProgress);
     INSTANCE(filemanager::MusicPlayer);
     INSTANCE(filemanager::VideoPlayer);
     INSTANCE(filemanager::TextReader);

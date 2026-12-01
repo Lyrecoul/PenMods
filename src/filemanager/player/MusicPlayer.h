@@ -7,6 +7,7 @@
 #pragma once
 
 #include "LyricTimeline.h"
+#include "PlaybackProgress.h"
 #include "base/YEnum.h"
 
 #include "common/service/Logger.h"
@@ -18,6 +19,7 @@
 #include <QTimer>
 #include <QVariantList>
 #include <functional>
+#include <optional>
 
 namespace mod::filemanager {
 
@@ -73,7 +75,10 @@ public:
     /// 播放列表中的第 idx 首。
     /// @param showPlayerUi 是否把宿主播放页（YGlobal::showAudioPlayer）调到前台：只有用户显式
     ///        选曲才为 true；曲末自动切曲/单曲循环必须为 false，否则每首放完都会弹回播放页。
-    void play(size_t idx, bool showPlayerUi = true);
+    /// @param selectedPosition 文件列表中的续播选择，单位为毫秒；0 清除记录，空值用于播放列表切歌。
+    void             play(size_t idx, bool showPlayerUi = true, std::optional<qint64> selectedPosition = std::nullopt);
+    bool             isPlayingFile(const QString& path) const;
+    Q_INVOKABLE void saveProgress();
 
     /// 宿主按下播放键后调用：宿主会先查 localFile 是否存在，临时软链接丢了就只发
     /// fileNotExist + onResetPlayer（之后按多少次都没反应），这里补上链接或整首重放。
@@ -183,7 +188,15 @@ private:
     /// 启动时清掉上个进程留下的链接：新进程不可能有引用它们的会话。
     void _purgeStaleAudioLinks();
 
-    void _play(const PlayFile& file, bool showPlayerUi);
+    void _play(const PlayFile& file, bool showPlayerUi, qint64 resumePosition = 0);
+    void restoreProgress();
+
+    PlaybackProgress::MediaFile mProgressMedia;
+    QString                     mProgressHostFile;
+    QTimer                      mProgressTimer;
+    QTimer                      mResumeTimer;
+    qint64                      mResumePosition{0};
+    int                         mResumeAttempts{0};
 
     // 当前媒体用到的临时软链接，以及它指向的原文件
     QString mTempAudioLink;

@@ -6,6 +6,7 @@
 
 #include "filemanager/FileManager.h"
 #include "filemanager/player/MusicPlayer.h"
+#include "filemanager/player/PlaybackProgress.h"
 
 #include "common/Event.h"
 #include "common/Utils.h"
@@ -385,8 +386,9 @@ void FileManager::removeEntry(const QString& fileName) {
         QString   filePath = mCurrentPath.absoluteFilePath(fileName);
         QFileInfo fileInfo(filePath);
 
+        const bool directory = fileInfo.isDir() && !fileInfo.isSymLink();
         bool removed;
-        if (fileInfo.isDir() && !fileInfo.isSymLink()) {
+        if (directory) {
             removed = QDir(filePath).removeRecursively();
         } else {
             removed = QFile::remove(filePath);
@@ -395,6 +397,7 @@ void FileManager::removeEntry(const QString& fileName) {
             emit exception("删除失败：文件只读、正在使用或权限不足");
             return;
         }
+        PlaybackProgress::getInstance().removePath(QDir::cleanPath(filePath), directory);
         const bool visibleRow = idx < mProxyCount;
         if (visibleRow) beginRemoveRows(QModelIndex(), idx, idx);
         mEntities.erase(mEntities.begin() + idx);
@@ -707,7 +710,15 @@ void FileManager::setShowHiddenFiles(bool val) {
     }
 }
 
-void FileManager::playFromView(const QString& fileName) {
+qint64 FileManager::playbackPosition(const QString& fileName, bool audio) {
+    auto& progress = PlaybackProgress::getInstance();
+    if (!progress.enabled()) return 0;
+    const auto path = mCurrentPath.absoluteFilePath(fileName);
+    if (audio && MusicPlayer::getInstance().isPlayingFile(path)) return 0;
+    return progress.position(PlaybackProgress::MediaFile::identify(path));
+}
+
+void FileManager::playFromView(const QString& fileName, bool resume) {
     if (mCurrentPlayingPath != mCurrentPath) {
         refreshPlayList();
         mCurrentPlayingPath = mCurrentPath;
@@ -725,7 +736,7 @@ void FileManager::playFromView(const QString& fileName) {
         }
         idx++;
     }
-    if (valid) MusicPlayer::getInstance().play(idx);
+    if (valid) MusicPlayer::getInstance().play(idx, true, resume ? playbackPosition(fileName, true) : 0);
 }
 
 void FileManager::refreshPlayList() {

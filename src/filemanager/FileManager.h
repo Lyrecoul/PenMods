@@ -110,7 +110,8 @@ public:
 
     void setShowHiddenFiles(bool);
 
-    Q_INVOKABLE void playFromView(const QString& fileName);
+    Q_INVOKABLE qint64 playbackPosition(const QString& fileName, bool audio);
+    Q_INVOKABLE void   playFromView(const QString& fileName, bool resume = false);
 
     Q_INVOKABLE void executeFile(const QString& fileName);
 

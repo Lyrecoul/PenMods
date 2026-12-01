@@ -25,6 +25,7 @@
 #include <QFile>
 #include <QQmlContext>
 #include <QRandomGenerator>
+#include <utility>
 
 #define PLAYER_FAKE_COLUMN_ID ("fake_column_hsxjsbw")
 
@@ -75,6 +76,13 @@ MusicPlayer::MusicPlayer() : Logger("MusicPlayer") {
     mHideFloatingWindow  = cfg.value("hide_floating_window", false);
     mQuickPanelMusicView = cfg.value("quick_panel_music_view", false);
 
+    mProgressTimer.setInterval(PlaybackProgress::SaveIntervalMs);
+    connect(&mProgressTimer, &QTimer::timeout, this, [this]() {
+        if (!mIsTakeOver) mProgressTimer.stop();
+        else if (isHostPlaying()) saveProgress();
+    });
+    mResumeTimer.setInterval(100);
+    connect(&mResumeTimer, &QTimer::timeout, this, &MusicPlayer::restoreProgress);
     connect(&Event::getInstance(), &Event::ocrStarted, this, &MusicPlayer::onOcrStarted);
     connect(&Event::getInstance(), &Event::ocrStopped, this, &MusicPlayer::onOcrStopped);
     // 兜底：连扫/点查/被 mod 拦下的扫描不一定都发 ocrStop，扫描窗口必须有硬上限（见 onOcrStarted）。
@@ -128,10 +136,16 @@ struct YColumnMediaEntity : public YMediaEntity {
 
 static_assert(sizeof(YColumnMediaEntity) == 0x68);
 
-void MusicPlayer::play(size_t idx, bool showPlayerUi) {
-    if (idx > mPlayList.size() - 1) return;
+bool MusicPlayer::isPlayingFile(const QString& path) const {
+    return mIsTakeOver && !mCurrentPlaying.mIsEnd && mCurrentPlaying.mFile
+        && mCurrentPlaying.mFile->absoluteFilePath() == path && isHostPlaying();
+}
+
+void MusicPlayer::play(size_t idx, bool showPlayerUi, std::optional<qint64> selectedPosition) {
+    if (idx >= mPlayList.size()) return;
     auto file = mPlayList.at(idx);
-    if (!mCurrentPlaying.mIsEnd && mCurrentPlaying.mFile == file && isHostPlaying()) {
+    if (isPlayingFile(file->absoluteFilePath())) {
+        mCurrentPlaying.setPlaying(idx, file);
         // 同一首还在播：这次调用只是"把播放页调出来"，不重新起播。
         if (showPlayerUi) {
             PEN_CALL(void*, "_ZN7YGlobal15showAudioPlayerEv", void*)(YPointer<YGlobal>::getInstance());
@@ -139,11 +153,19 @@ void MusicPlayer::play(size_t idx, bool showPlayerUi) {
         return;
     }
     debug("play idx={} showPlayerUi={}", idx, showPlayerUi);
+    saveProgress();
+    if (selectedPosition == 0) {
+        auto& progress = PlaybackProgress::getInstance();
+        progress.forget(PlaybackProgress::MediaFile::identify(file->absoluteFilePath()));
+    }
     mCurrentPlaying.setPlaying(idx, file);
-    _play(file, showPlayerUi);
+    _play(file, showPlayerUi, selectedPosition.value_or(0));
 }
 
-void MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file, bool showPlayerUi) {
+void MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file, bool showPlayerUi, qint64 resumePosition) {
+    mResumeTimer.stop();
+    mResumePosition = resumePosition;
+    mProgressMedia  = PlaybackProgress::MediaFile::identify(file->absoluteFilePath());
     cancelOnlineLyrics();
     mIsTakeOver                = true;
     mPausedByScan              = false;
@@ -173,6 +195,7 @@ void MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file, bool showPlayerU
     entity->mTitle         = file->fileName();
     // 上一个链接不删：宿主可能还拿着它（暂停中、或两次 _play 交错），删了就成了死路。
     entity->mLocalFile = prepareTempAudioLink(file);
+    mProgressHostFile  = entity->mLocalFile;
     // 配对歌词支持 LRC/Enhanced LRC、YRC、明文 QRC 和 TTML。
     auto       matchName = file->completeBaseName();
     double     bestScore = 0.0;
@@ -214,6 +237,48 @@ void MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file, bool showPlayerU
         PEN_CALL(void, "_ZN19YMediaPlayerManager9setHasLrcEb", void*, bool)
         (YPointer<YMediaPlayerManager>::getInstance(), hasLrc);
     }
+    mProgressTimer.start();
+    if (mResumePosition > 0) {
+        mResumeAttempts = 100;
+        mResumeTimer.start();
+    }
+}
+
+void MusicPlayer::saveProgress() {
+    auto& progress = PlaybackProgress::getInstance();
+    if (!progress.enabled() || !mIsTakeOver || mCurrentPlaying.mIsEnd || mResumeTimer.isActive()) return;
+    auto* manager = YPointer<YMediaPlayerManager>::getInstance();
+    if (mProgressHostFile.isEmpty() || hostLocalFile(manager) != mProgressHostFile) return;
+    const auto position = PEN_CALL(qint64, "_ZNK19YMediaPlayerManager10currentPosEv", void*)(manager);
+    const auto duration = PEN_CALL(qint64, "_ZNK19YMediaPlayerManager8durationEv", void*)(manager);
+    // Playlist switches and native resynchronization can temporarily reset currentPos to zero.
+    if (position > 0) progress.save(mProgressMedia, position, duration);
+}
+
+void MusicPlayer::restoreProgress() {
+    auto& progress = PlaybackProgress::getInstance();
+    if (!mIsTakeOver || mCurrentPlaying.mIsEnd || !progress.enabled() || --mResumeAttempts == 0) {
+        mResumeTimer.stop();
+        mResumePosition = 0;
+        return;
+    }
+    auto* manager = YPointer<YMediaPlayerManager>::getInstance();
+    if (hostLocalFile(manager) != mProgressHostFile || !isHostPlaying()
+        || !hostOwnsDecoder(YPointer<YSoundCenter>::getInstance())) {
+        return;
+    }
+    const auto duration = PEN_CALL(qint64, "_ZNK19YMediaPlayerManager8durationEv", void*)(manager);
+    if (duration <= 0) return;
+    const auto position = std::exchange(mResumePosition, 0);
+    if (position < duration && mProgressMedia == PlaybackProgress::MediaFile::identify(mProgressMedia.path)) {
+        // The host's fast-forward/backward slots suspend playback and update the cursor.
+        // Playing again applies the new cursor to the decoder, as after dragging the progress bar.
+        seekToPosition(position);
+        if (!isHostPlaying()) PEN_CALL(void, "_ZN19YMediaPlayerManager13onClickedPlayEv", void*)(manager);
+    } else {
+        progress.forget(mProgressMedia);
+    }
+    mResumeTimer.stop();
 }
 
 QString MusicPlayer::prepareTempAudioLink(const PlayFile& file) {
@@ -320,11 +385,12 @@ void MusicPlayer::recoverIfPlayFailed() {
     // 仍未起来：宿主可能已经把当前媒体清空（onResetPlayer），确认之后整首重新起播一次。
     if (hostLocalFile(manager).isEmpty() && mCurrentPlaying.mFile && !mCurrentPlaying.mIsEnd) {
         warn("宿主播放未能恢复，重新起播: {}", mCurrentPlaying.mFile->fileName().toStdString());
-        _play(mCurrentPlaying.mFile, false);
+        _play(mCurrentPlaying.mFile, false, mResumePosition);
     }
 }
 
 void MusicPlayer::clickNext(bool showPlayerUi) {
+    saveProgress();
     int64 pos = 0;
     PEN_CALL(void*, "_ZN19YMediaPlayerManager13setCurrentPosERKx", void*, int64 const&)
     (YPointer<YMediaPlayerManager>::getInstance(), pos);
@@ -336,6 +402,7 @@ void MusicPlayer::clickNext(bool showPlayerUi) {
 }
 
 void MusicPlayer::clickPrev(bool showPlayerUi) {
+    saveProgress();
     int64 pos = 0;
     PEN_CALL(void*, "_ZN19YMediaPlayerManager13setCurrentPosERKx", void*, void*)
     (YPointer<YMediaPlayerManager>::getInstance(), &pos);
@@ -348,6 +415,7 @@ void MusicPlayer::clickPrev(bool showPlayerUi) {
 }
 
 void MusicPlayer::clickRand(bool showPlayerUi) {
+    saveProgress();
     int64 pos = 0;
     PEN_CALL(void*, "_ZN19YMediaPlayerManager13setCurrentPosERKx", void*, void*)
     (YPointer<YMediaPlayerManager>::getInstance(), &pos);
@@ -366,6 +434,9 @@ void MusicPlayer::clickRand(bool showPlayerUi) {
 
 void MusicPlayer::onSoundEnd() {
     mCurrentPlaying.mIsEnd = true;
+    mProgressTimer.stop();
+    mResumeTimer.stop();
+    PlaybackProgress::getInstance().forget(mProgressMedia);
     if (mShutdownPending && getCurrentAudioSequence() == AudioSequence::ORDER
         && mCurrentPlaying.mIndex + 1 >= mPlayList.size()) {
         cancelShutdownTimer();
@@ -618,9 +689,16 @@ void MusicPlayer::seekToPosition(qint64 position) {
         const auto delta = currentPosition - targetPosition;
         PEN_CALL(int64_t, "_ZN19YMediaPlayerManager14onFastBackwardEx", void*, int64_t)(manager, delta);
     }
+    if (targetPosition == 0 && mIsTakeOver && !mCurrentPlaying.mIsEnd && !mProgressHostFile.isEmpty()
+        && hostLocalFile(manager) == mProgressHostFile) {
+        PlaybackProgress::getInstance().forget(mProgressMedia);
+    }
 }
 
 void MusicPlayer::stop() {
+    saveProgress();
+    mProgressTimer.stop();
+    mResumeTimer.stop();
     cancelOnlineLyrics();
     emit stopRequested();
 
@@ -693,9 +771,15 @@ PEN_HOOK(void*, _ZN13YMediaManager9playAudioERK18YColumnMediaEntityb, void* self
 }
 
 PEN_HOOK(void*, _ZN13YMediaManager10clickMediaEi, void* a1, void* a2) {
+    MusicPlayer::getInstance().saveProgress();
     MusicPlayer::getInstance().cancelOnlineLyrics();
     MusicPlayer::mIsTakeOver = false;
     return origin(a1, a2);
+}
+
+PEN_HOOK(void, _ZN19YMediaPlayerManager14onClickedPauseEv, void* self) {
+    MusicPlayer::getInstance().saveProgress();
+    origin(self);
 }
 
 PEN_HOOK(void, _ZN19YMediaPlayerManager13setCurrentPosERKx, void* self, int64_t const& position) {

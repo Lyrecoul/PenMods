@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <memory>
+
 namespace mod {
 
 template <typename T>

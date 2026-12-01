@@ -8,10 +8,18 @@
 
 #include "common/Event.h"
 
+#include <QFile>
+#include <QJsonDocument>
 #include <QNetworkProxy>
 #include <QQmlContext>
+#include <QSaveFile>
 
 namespace mod {
+
+namespace {
+// Keep saved passwords alongside the device's Wi-Fi configuration.
+constexpr auto kWifiPasswordsPath = "/userdata/cfg/penmods-wifi.json";
+} // namespace
 
 NetworkSettings::NetworkSettings() {
 
@@ -23,6 +31,11 @@ NetworkSettings::NetworkSettings() {
     mProxyPort     = mCfg["proxy_port"];
     mProxyUserName = QString::fromStdString(mCfg["proxy_username"]);
     mProxyPassword = QString::fromStdString(mCfg["proxy_password"]);
+
+    QFile wifiPasswords(QString::fromLatin1(kWifiPasswordsPath));
+    if (wifiPasswords.open(QIODevice::ReadOnly)) {
+        mSavedWifiPasswords = QJsonDocument::fromJson(wifiPasswords.readAll()).object();
+    }
 
     connect(this, &NetworkSettings::proxyEnabledChanged, this, &NetworkSettings::_refreshApplicationProxy);
     connect(this, &NetworkSettings::proxyTypeChanged, this, &NetworkSettings::_refreshApplicationProxy);
@@ -135,6 +148,45 @@ QString NetworkSettings::getNetGateway() const {
 QString NetworkSettings::getDNS() const {
     auto dns = exec("grep \"nameserver\" /etc/resolv.conf | awk '{print $2}'");
     return QString::fromStdString(dns.empty() ? "不可用" : dns);
+}
+
+QStringList NetworkSettings::savedWifiNetworks() const { return mSavedWifiPasswords.keys(); }
+
+QString NetworkSettings::savedWifiPassword(const QString& ssid) const {
+    return mSavedWifiPasswords.value(ssid).toString();
+}
+
+bool NetworkSettings::saveWifiPassword(const QString& ssid, const QString& password) {
+    if (ssid.isEmpty() || password.isEmpty()) {
+        return false;
+    }
+    if (savedWifiPassword(ssid) == password) {
+        return true;
+    }
+    auto passwords = mSavedWifiPasswords;
+    passwords.insert(ssid, password);
+    return _writeWifiPasswords(passwords);
+}
+
+bool NetworkSettings::forgetWifiPassword(const QString& ssid) {
+    if (!mSavedWifiPasswords.contains(ssid)) {
+        return true;
+    }
+    auto passwords = mSavedWifiPasswords;
+    passwords.remove(ssid);
+    return _writeWifiPasswords(passwords);
+}
+
+bool NetworkSettings::_writeWifiPasswords(const QJsonObject& passwords) {
+    QSaveFile  file(QString::fromLatin1(kWifiPasswordsPath));
+    const auto data = QJsonDocument(passwords).toJson(QJsonDocument::Compact);
+    if (!file.open(QIODevice::WriteOnly) || !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
+        || file.write(data) != data.size() || !file.commit()) {
+        return false;
+    }
+    mSavedWifiPasswords = passwords;
+    emit savedWifiNetworksChanged();
+    return true;
 }
 
 } // namespace mod

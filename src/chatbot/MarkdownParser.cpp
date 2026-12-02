@@ -423,9 +423,21 @@ QJsonArray MarkdownParser::parse(const QString& text) {
         const bool isUnordered = unordered.match(trimmed).hasMatch();
         const bool isOrdered   = ordered.match(trimmed).hasMatch();
         if (isUnordered || isOrdered) {
-            QJsonArray items;
+            const QRegularExpression& marker = isOrdered ? ordered : unordered;
+            QJsonArray                items;
             while (i < lines.size()) {
-                const auto match = (isOrdered ? ordered : unordered).match(lines[i].trimmed());
+                // 松散列表（列表项之间有空行）仍属于同一个列表。若把空行当成列表结束，
+                // 每一项都会落进独立的 list_block，渲染时的序号就全是 1。
+                if (lines[i].trimmed().isEmpty()) {
+                    int probe = i + 1;
+                    while (probe < lines.size() && lines[probe].trimmed().isEmpty()) ++probe;
+                    if (probe < lines.size() && marker.match(lines[probe].trimmed()).hasMatch()) {
+                        i = probe;
+                        continue;
+                    }
+                    break;
+                }
+                const auto match = marker.match(lines[i].trimmed());
                 if (!match.hasMatch()) break;
                 items.append(inlineSegments(match.captured(1)));
                 ++i;

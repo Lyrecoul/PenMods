@@ -7,7 +7,6 @@
 #include "chatbot/Backend.h"
 
 #include "chatbot/AttachmentManager.h"
-
 #include "chatbot/MarkdownParser.h"
 #include "chatbot/MathServerRuntime.h"
 #include "common/Event.h"
@@ -58,6 +57,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <exception>
 #include <set>
@@ -845,6 +845,9 @@ bool ChatBot::writeSessions(const QMap<QString, SessionData>& sessions, const QS
                                 && old->titleAttemptRound == session.titleAttemptRound
                                 && old->lastCompletedUserId == session.lastCompletedUserId
                                 && old->completedUserIds == session.completedUserIds
+                                && old->contextSummary.coveredItems == session.contextSummary.coveredItems
+                                && old->contextSummary.digest == session.contextSummary.digest
+                                && old->contextSummary.text == session.contextSummary.text
                                 && old->messages.size() == session.messages.size()
                                 && old->messages.constData() == session.messages.constData();
             if (!unchanged || name.isEmpty()) {
@@ -866,6 +869,12 @@ bool ChatBot::writeSessions(const QMap<QString, SessionData>& sessions, const QS
                 std::sort(completedUserIds.begin(), completedUserIds.end());
                 for (const auto& id : completedUserIds) data["completedUserIds"].push_back(id.toStdString());
                 for (const auto& message : session.messages) data["messages"].push_back(messageDataToJson(message));
+                if (!session.contextSummary.text.isEmpty())
+                    data["contextSummary"] = {
+                        {"coveredItems", session.contextSummary.coveredItems},
+                        {"digest", session.contextSummary.digest.toStdString()},
+                        {"text", session.contextSummary.text.toStdString()}
+                    };
                 const auto payload = data.dump();
                 name =
                     QString::fromLatin1(
@@ -940,6 +949,18 @@ bool ChatBot::loadSession(const json& sessionObj, const QString& fileName) {
     session.completedRounds     = std::max(0, sessionObj.value("completedRounds", 0));
     session.titleAttemptRound   = std::max(0, sessionObj.value("titleAttemptRound", 0));
     session.lastCompletedUserId = QString::fromStdString(sessionObj.value("lastCompletedUserId", ""));
+    const auto summary = sessionObj.find("contextSummary");
+    if (summary != sessionObj.end() && summary->is_object()) {
+        const auto covered = summary->find("coveredItems");
+        const auto digest  = summary->find("digest");
+        const auto text    = summary->find("text");
+        if (covered != summary->end() && covered->is_number_integer() && *covered > 0 && *covered <= INT_MAX
+            && digest != summary->end() && digest->is_string() && digest->get_ref<const std::string&>().size() == 64
+            && text != summary->end() && text->is_string() && text->get_ref<const std::string&>().size() <= 64 * 1024) {
+            session.contextSummary = {covered->get<int>(), QByteArray::fromStdString(digest->get<std::string>()),
+                                      QString::fromStdString(text->get<std::string>())};
+        }
+    }
     const bool hasCompletedUserIds =
         sessionObj.contains("completedUserIds") && sessionObj["completedUserIds"].is_array();
     if (hasCompletedUserIds) {
@@ -1284,7 +1305,6 @@ void ChatBot::sendMessage(const QString& message, const QString& fileRefs) {
     userMsg.role    = "user";
     userMsg.content = message;
     currentMessages().append(userMsg);
-    if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
 
     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     saveSessions();
@@ -1672,7 +1692,6 @@ void ChatBot::finishMediaMessage(
     }
     auto& messages = m_sessions[sessionId].messages;
     messages.append(userMsg);
-    if (messages.size() > MAX_HISTORY_SIZE) messages.removeFirst();
 
     m_sessions[sessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     saveSessions();
@@ -2052,7 +2071,6 @@ void ChatBot::submitToolResult(const QString& toolCallId, const QString& toolNam
     toolMsg.toolCallId = toolCallId;
     toolMsg.content    = result;
     currentMessages().append(toolMsg);
-    if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
 
     // 以当前历史重新发起请求
     QJsonArray apiMessages = buildApiMessagesFromHistory();
@@ -2103,7 +2121,6 @@ void ChatBot::tryFlushToolBatch() {
         toolMsg.toolCallId = entry.id;
         toolMsg.content    = entry.result;
         currentMessages().append(toolMsg);
-        if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
     }
     m_toolCallBatch.clear();
 
@@ -2134,7 +2151,6 @@ void ChatBot::resolvePendingToolCalls(const QString& reason) {
     m_toolCallBatch.clear();
     if (!appended) return;
 
-    if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     saveSessions();
     emit messagesChanged();
@@ -3222,6 +3238,22 @@ void ChatBot::uploadDeepSeekPdf(const std::shared_ptr<PdfRequest>& request, cons
     });
 }
 
+struct ChatBot::ContextRequest {
+    QJsonObject          body;
+    ContextCompaction    plan;
+    QVector<MessageData> conversation;
+    QString              sessionId;
+    QString              endpoint;
+    QString              key;
+    QString              model;
+    int                  seq;
+    int                  maxTokens;
+    bool                 responses;
+    bool                 streaming;
+    bool                 restrictRedirect;
+    bool                 nativeTitle;
+};
+
 void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
     // 发送前统一规整 tool_calls 序列
     QJsonArray safeMessages = messages;
@@ -3304,10 +3336,7 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
 
     // 会话标题由 DeepSeek 随对话响应返回，模型的 sessionTitle 能力独立控制。
     const bool requestNativeTitle = nativeTitleRequestWanted();
-    if (requestNativeTitle) {
-        requestBody["title"] = QJsonObject{{"enabled", true}};
-        m_nativeTitleRequested.insert(m_currentSessionId);
-    }
+    if (requestNativeTitle) requestBody["title"] = QJsonObject{{"enabled", true}};
 
     // 合并 extraParams（模型自定义参数，可覆盖默认字段）
     if (!m_extraParams.empty()) {
@@ -3332,12 +3361,132 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
         injectToolDefinitions(requestBody);
     }
 
+    const auto session = m_sessions.constFind(m_currentSessionId);
+    auto plan = prepareContext(requestBody, usesResponsesApi(), m_maxContextSize,
+                               session == m_sessions.constEnd() ? ContextSummary{} : session->contextSummary);
+    if (plan.status == ContextCompaction::TooLarge
+        || (plan.status == ContextCompaction::Compact && session == m_sessions.constEnd() && !plan.fallbackFits)) {
+        emit errorOccurred("估算上下文超出模型设置的 Token 上限。请缩短当前输入或调高上限。");
+        return;
+    }
+    if (plan.status == ContextCompaction::Compact && session != m_sessions.constEnd()) {
+        auto request = std::make_shared<ContextRequest>(ContextRequest{
+            std::move(requestBody), std::move(plan), session->messages, m_currentSessionId, m_apiEndpoint, m_apiKey,
+            m_model, seq, m_maxContextSize, usesResponsesApi(), m_isStreaming, hasPdf || deepseekAdapter,
+            requestNativeTitle
+        });
+        showToast("正在压缩较早的对话");
+        requestContextSummary(request);
+        return;
+    }
+    sendApiRequest(requestBody, seq, hasPdf || deepseekAdapter, requestNativeTitle);
+}
+
+void ChatBot::requestContextSummary(const std::shared_ptr<ContextRequest>& context) {
+    const auto previous = context->plan.summary.text;
+    const auto chunk    = context->plan.chunks.takeFirst();
+    const QString input = previous.isEmpty() ? chunk : "已有摘要：\n" + previous + "\n\n新增记录：\n" + chunk;
+    const QJsonArray messages{
+        QJsonObject{{"role", "system"}, {"content", contextSummaryPrompt()}},
+        QJsonObject{{"role", "user"}, {"content", input}}
+    };
+    const auto model = context->body.value("model").toString();
+    QJsonObject body{{"model", model}, {"stream", false}};
+    if (context->responses) {
+        body["input"] = messages;
+        body["store"] = false;
+        body["max_output_tokens"] = context->plan.outputTokens;
+    } else {
+        body["messages"] = messages;
+        const bool completionLimit = model.startsWith("o1") || model.startsWith("o3")
+                                  || model.startsWith("o4") || model.startsWith("gpt-5");
+        body[completionLimit ? "max_completion_tokens" : "max_tokens"] = context->plan.outputTokens;
+    }
+    for (const auto field : {"provider", "service_tier"}) {
+        if (context->body.contains(field)) body[field] = context->body.value(field);
+    }
+    if (prepareContext(body, context->responses, context->maxTokens, {}).status == ContextCompaction::TooLarge) {
+        handleContextSummaryFailure(*context);
+        return;
+    }
+
+    QNetworkRequest request{QUrl(context->endpoint)};
+    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    request.setRawHeader("Authorization", ("Bearer " + context->key).toUtf8());
+    request.setRawHeader("User-Agent", "PenMods ChatBot/1.0");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
+    auto* reply = m_networkManager->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    m_activeReplies.append(reply);
+    constexpr qint64 maxReplyBytes = 128 * 1024;
+    reply->setReadBufferSize(maxReplyBytes + 1);
+    connect(reply, &QNetworkReply::readyRead, this, [reply] {
+        if (reply->bytesAvailable() > maxReplyBytes) reply->abort();
+    });
+    QTimer::singleShot(45000, reply, [reply] {
+        if (!reply->isFinished()) reply->abort();
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, context] {
+        if (!m_activeReplies.removeOne(reply)) return;
+        const bool ok = reply->error() == QNetworkReply::NoError && reply->bytesAvailable() <= maxReplyBytes;
+        const auto response = ok ? QJsonDocument::fromJson(reply->readAll()).object() : QJsonObject{};
+        reply->deleteLater();
+        if (m_cancelled || context->seq != m_requestSeq || context->sessionId != m_currentSessionId) return;
+        const auto session = m_sessions.constFind(context->sessionId);
+        if (session == m_sessions.constEnd() || !sameConversation(session->messages, context->conversation)
+            || context->endpoint != m_apiEndpoint || context->key != m_apiKey || context->model != m_model
+            || context->maxTokens != m_maxContextSize || context->responses != usesResponsesApi()
+            || context->streaming != m_isStreaming) {
+            emit errorOccurred("压缩期间对话或模型设置已更改，请重试。");
+            return;
+        }
+
+        QString summary;
+        if (context->responses) {
+            if (response.value("status").toString() == "completed")
+                summary = responseOutputText(response.value("output").toArray());
+        } else {
+            const auto choices = response.value("choices").toArray();
+            if (!choices.isEmpty()) {
+                const auto choice = choices.first().toObject();
+                const auto reason = choice.value("finish_reason").toString();
+                const auto message = choice.value("message").toObject();
+                if ((reason.isEmpty() || reason == "stop") && message.value("tool_calls").toArray().isEmpty())
+                    summary = message.value("content").toString();
+            }
+        }
+        context->plan.summary.text = splitEmbeddedContent(summary).answer.trimmed();
+        if (!context->plan.summary.text.isEmpty() && context->plan.summary.text.toUtf8().size() <= 64 * 1024) {
+            if (!context->plan.chunks.isEmpty()) {
+                requestContextSummary(context);
+                return;
+            }
+            if (applyContextSummary(context->body, context->responses, context->maxTokens, context->plan)) {
+                m_sessions[context->sessionId].contextSummary = context->plan.summary;
+                saveSessions();
+                sendApiRequest(context->body, context->seq, context->restrictRedirect, context->nativeTitle);
+                return;
+            }
+        }
+        handleContextSummaryFailure(*context);
+    });
+}
+
+void ChatBot::handleContextSummaryFailure(const ContextRequest& context) {
+    if (!context.plan.fallbackFits) {
+        emit errorOccurred("上下文压缩失败。请重试，或缩短当前输入。");
+        return;
+    }
+    showToast("上下文压缩未完成，本次使用现有上下文");
+    sendApiRequest(context.body, context.seq, context.restrictRedirect, context.nativeTitle);
+}
+
+void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restrictRedirect, bool requestNativeTitle) {
     QJsonDocument requestDoc(requestBody);
     QByteArray    requestData = requestDoc.toJson(QJsonDocument::Compact);
     debug(
         "发送 API 请求: model={}, messages={}, payload={} bytes",
         m_model.toStdString(),
-        safeMessages.size(),
+        requestBody.value(usesResponsesApi() ? "input" : "messages").toArray().size(),
         requestData.size()
     );
 
@@ -3347,10 +3496,11 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
     request.setRawHeader("Authorization", QString("Bearer %1").arg(m_apiKey).toUtf8());
     request.setRawHeader("Content-Type", "application/json");
     request.setRawHeader("User-Agent", "PenMods ChatBot/1.0");
-    if (hasPdf || deepseekAdapter)
+    if (restrictRedirect)
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
 
     QNetworkReply* reply = m_networkManager->post(request, requestData);
+    if (requestNativeTitle) m_nativeTitleRequested.insert(m_currentSessionId);
     reply->setProperty("penmodsNativeTitleRequested", requestNativeTitle);
     m_activeReplies.append(reply);
 
@@ -3427,7 +3577,6 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
                             assistantMsg.toolCallsJson = toolCallsJson;
                             attachResponseMetadata(assistantMsg);
                             currentMessages().append(assistantMsg);
-                            if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
                             m_sessions[m_currentSessionId].updatedAt =
                                 QDateTime::currentDateTime().toString(Qt::ISODate);
                             saveSessions();
@@ -3440,7 +3589,6 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
                             assistantMsg.reasoning = m_currentReasoningBuffer;
                             attachResponseMetadata(assistantMsg);
                             currentMessages().append(assistantMsg);
-                            if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
                             m_sessions[m_currentSessionId].updatedAt =
                                 QDateTime::currentDateTime().toString(Qt::ISODate);
                             saveSessions();
@@ -3633,7 +3781,6 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
                             assistantMsg.parts         = generatedImages;
                             attachResponseMetadata(assistantMsg);
                             currentMessages().append(assistantMsg);
-                            if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
                             m_sessions[m_currentSessionId].updatedAt =
                                 QDateTime::currentDateTime().toString(Qt::ISODate);
                             saveSessions();
@@ -3649,7 +3796,6 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
                             assistantMsg.parts     = generatedImages;
                             attachResponseMetadata(assistantMsg);
                             currentMessages().append(assistantMsg);
-                            if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
                             m_sessions[m_currentSessionId].updatedAt =
                                 QDateTime::currentDateTime().toString(Qt::ISODate);
                             saveSessions();
@@ -3765,7 +3911,6 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                 if (!m_cancelled) {
                     attachResponseMetadata(assistantMsg);
                     currentMessages().append(assistantMsg);
-                    if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
                     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
                     saveSessions();
                     emit messagesChanged();
@@ -3779,7 +3924,6 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                     assistantMsg.reasoning = m_currentReasoningBuffer;
                     attachResponseMetadata(assistantMsg);
                     currentMessages().append(assistantMsg);
-                    if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
                     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
                     saveSessions();
                     emit messagesChanged();
@@ -3844,7 +3988,6 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                     assistantMsg.parts         = generatedImages;
                     attachResponseMetadata(assistantMsg);
                     currentMessages().append(assistantMsg);
-                    if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
                     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
                     saveSessions();
                     emit messagesChanged();
@@ -3857,7 +4000,6 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                     assistantMsg.parts     = generatedImages;
                     attachResponseMetadata(assistantMsg);
                     currentMessages().append(assistantMsg);
-                    if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
                     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
                     saveSessions();
                     completedRound();
@@ -3914,7 +4056,6 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                 if (!m_cancelled) {
                     attachResponseMetadata(assistantMsg);
                     currentMessages().append(assistantMsg);
-                    if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
                     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
                     saveSessions();
                     emit messagesChanged();
@@ -3929,7 +4070,6 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                     assistantMsg.reasoning = reasoning;
                     attachResponseMetadata(assistantMsg);
                     currentMessages().append(assistantMsg);
-                    if (currentMessages().size() > MAX_HISTORY_SIZE) currentMessages().removeFirst();
                     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
                     saveSessions();
                     if (choice["finish_reason"].toString() == "stop") completedRound();
@@ -4116,6 +4256,7 @@ void ChatBot::applyEditedMessage(
     }
     msgs.resize(index + 1);
 
+    m_sessions[m_currentSessionId].contextSummary = {};
     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     saveSessions();
     emit messagesChanged();
@@ -4138,6 +4279,7 @@ void ChatBot::truncateHistory(int index) {
     auto& msgs = currentMessages();
     if (index < 0 || index >= msgs.size()) return;
     msgs.resize(index);
+    m_sessions[m_currentSessionId].contextSummary = {};
     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     saveSessions();
     emit messagesChanged();
@@ -4149,6 +4291,7 @@ void ChatBot::deleteMessage(int index) {
     auto& msgs = currentMessages();
     if (index < 0 || index >= msgs.size()) return;
     msgs.remove(index);
+    m_sessions[m_currentSessionId].contextSummary = {};
     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     saveSessions();
     emit messagesChanged();
@@ -4182,6 +4325,7 @@ void ChatBot::regenerateMessage(int index) {
     }
 
     msgs.resize(userMessageIndex + 1);
+    m_sessions[m_currentSessionId].contextSummary = {};
     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     saveSessions();
     emit messagesChanged();
@@ -4205,6 +4349,7 @@ void ChatBot::clearHistory() {
     cancelRequest();
 
     currentMessages().clear();
+    m_sessions[m_currentSessionId].contextSummary = {};
     m_responseToolStates.clear();
     m_responseMessageId.clear();
     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);

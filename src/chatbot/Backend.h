@@ -29,6 +29,7 @@
 #include <nlohmann/json.hpp>
 using json = nlohmann::json;
 
+#include "chatbot/ContextBudget.h"
 #include "common/service/Logger.h"
 #include "shell/ShellCommandPolicy.h"
 
@@ -81,6 +82,7 @@ struct SessionData {
     QString              lastCompletedUserId;
     QSet<QString>        completedUserIds; // Survives message truncation and regeneration.
     QVector<MessageData> messages;
+    ContextSummary       contextSummary;
 };
 
 class ChatBot : public QObject, public Singleton<ChatBot>, private Logger {
@@ -464,7 +466,6 @@ private:
 
     QVector<MessageData>&       currentMessages();
     const QVector<MessageData>& currentMessages() const;
-    static const int            MAX_HISTORY_SIZE = 100;
 
     // 会话管理
     QMap<QString, SessionData> m_sessions;
@@ -524,6 +525,10 @@ private:
     void uploadDeepSeekPdf(const std::shared_ptr<PdfRequest>& request, const QString& path,
                            const QByteArray& bytes, const QByteArray& cacheKey);
     void postApiRequest(const QJsonArray& messages, int seq, bool hasPdf);
+    struct ContextRequest;
+    void requestContextSummary(const std::shared_ptr<ContextRequest>& request);
+    void handleContextSummaryFailure(const ContextRequest& request);
+    void sendApiRequest(const QJsonObject& body, int seq, bool restrictRedirect, bool nativeTitle);
     void       handleNetworkReply(QNetworkReply* reply, bool isStream);
     void       finishStream(bool success);
     void       emitContentChunk(const QString& content);

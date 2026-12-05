@@ -27,9 +27,11 @@ writer = cpp[
 source = (
     """#include <QtCore>
 #include <nlohmann/json.hpp>
+#include "chatbot/ContextBudget.h"
 #include <cassert>
 #include <iostream>
 using json=nlohmann::json;
+using mod::chatbot::ContextSummary;
 template<class... T> void error(T...) {}
 template<class... T> void warn(T...) {}
 template<class... T> void info(T...) {}
@@ -60,6 +62,17 @@ sessions["0"].messages[0].content="edited";timer.restart();assert(bot.writeSessi
 int changed=0;for(auto it=initial.begin();it!=initial.end();++it) changed+=bot.m_sessionFiles[it.key()]!=it.value();assert(changed==1);
 assert(read(dir+bot.m_sessionFiles["0"])["messages"][0]["content"]=="edited");
 assert(!QFile::exists(dir+initial["0"]));
+const auto editedFile=bot.m_sessionFiles["0"];
+sessions["0"].contextSummary={2,QByteArray(64,'a'),"Saved summary"};
+assert(bot.writeSessions(sessions,"0",path));
+assert(bot.m_sessionFiles["0"]!=editedFile);
+const auto withSummary=read(dir+bot.m_sessionFiles["0"]);
+assert(withSummary["messages"].size()==100);
+assert(withSummary["contextSummary"]["text"]=="Saved summary");
+assert(withSummary["contextSummary"]["coveredItems"]==2);
+sessions["0"].contextSummary={};
+assert(bot.writeSessions(sessions,"0",path));
+assert(!read(dir+bot.m_sessionFiles["0"]).contains("contextSummary"));
 sessions.remove("1");assert(bot.writeSessions(sessions,"0",path));assert(read(dir+"index.json")["sessions"].size()==29);assert(!QFile::exists(dir+initial["1"]));
 assert(bot.writeSessions(sessions,"2",path));assert(read(dir+"index.json")["activeSessionId"]=="2");
 QFile blocker(tmp.path()+"/block");assert(blocker.open(QIODevice::WriteOnly));blocker.close();assert(!bot.writeSessions(sessions,"0",tmp.path()+"/block/sessions.json"));
@@ -86,6 +99,7 @@ with tempfile.TemporaryDirectory(prefix="penmods-session-test-") as directory:
             "-O2",
             "-fPIC",
             f"-I{include}",
+            f"-I{root / 'src'}",
             str(test_source),
             "-o",
             str(executable),

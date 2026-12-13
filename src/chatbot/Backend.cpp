@@ -761,6 +761,25 @@ static bool sameConversation(const QVector<MessageData>& left, const QVector<Mes
     return true;
 }
 
+namespace {
+
+// 历史列表展示的"实际对话消息数"：只统计用户消息和带正文/附件的 AI 回答。
+// role=tool 的工具结果与只承载 tool_calls 的 assistant 行是协议脚手架，一次工具批次就能
+// 顶出好几条；按它们计数会让长会话的数字虚高，历史列表也就反映不出真实的对话轮次。
+int conversationMessageCount(const QVector<MessageData>& messages) {
+    int count = 0;
+    for (const auto& message : messages) {
+        if (message.role == "user") {
+            ++count;
+        } else if (message.role == "assistant") {
+            if (!message.content.trimmed().isEmpty() || !message.parts.isEmpty()) ++count;
+        }
+    }
+    return count;
+}
+
+} // namespace
+
 void ChatBot::saveSessions() {
     bool changed = false;
     for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
@@ -5817,7 +5836,7 @@ QString ChatBot::getSessions() {
         sessionObj["createdAt"]          = session.createdAt.toStdString();
         sessionObj["lastConversationAt"] = session.lastConversationAt.toStdString();
         sessionObj["updatedAt"]          = session.updatedAt.toStdString();
-        sessionObj["messageCount"]       = session.messages.size();
+        sessionObj["messageCount"]       = conversationMessageCount(session.messages);
         sessionsArr.push_back(sessionObj);
     }
     result["sessions"] = sessionsArr;

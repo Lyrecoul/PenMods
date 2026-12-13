@@ -84,6 +84,20 @@ public:
     /// fileNotExist + onResetPlayer（之后按多少次都没反应），这里补上链接或整首重放。
     void recoverIfPlayFailed();
 
+    /// 需求 5：键盘语言识别（厂商 ASR / DeepSeek 接管）在开始录音前会 `forceStop` 掉
+    /// 与音乐共用的解码器 —— 播放状态和 sound 进程会被一起清理，识别结束后没有任何恢复
+    /// 路径（用户看到的就是"播放状态无法恢复"）。识别开始前调用本函数记录现场
+    /// （曲目、进度、播放/暂停态），不释放临时软链接、不停止进程；识别结束后用
+    /// restoreAfterVoiceInterrupt() 按现场恢复。可重入/幂等（已有现场时保留最早那份）。
+    Q_INVOKABLE void rememberVoiceInterrupt();
+
+    /// 识别结束（停止录音）后恢复播放现场；没有现场 / 本来就没在播时是空操作。
+    /// KeyBoard（键盘语音键）、厂商语音助手页（YSpeechPage.qml）都会调用；幂等。
+    Q_INVOKABLE void restoreAfterVoiceInterrupt();
+
+    /// 识别没有真正开始（回落失败、被取消）时丢弃现场，避免兜底定时器过一会儿误恢复。
+    void forgetVoiceInterrupt();
+
     void clickNext(bool showPlayerUi = true);
 
     void clickPrev(bool showPlayerUi = true);
@@ -216,6 +230,22 @@ private:
     /// Bounded page-navigation window only; decoder continuity is enforced at the native scan call site.
     bool   mScanInProgress{false};
     QTimer mScanGuardTimer;
+
+    /// 语音识别打断播放的现场。`valid` 为 false 时 restore 是空操作；`takeOver` 表示这次
+    /// 播放是本模块接管起的（只有这种才能整首重放），`hostFile` 是宿主当时的 localFile。
+    struct VoiceInterrupt {
+        bool     valid{false};
+        bool     wasPlaying{false};
+        bool     takeOver{false};
+        PlayFile file;
+        QString  hostFile;
+        qint64   position{0};
+    } mVoiceInterrupt;
+    /// 兜底：识别流程异常结束（超时、页面被销毁、不经过 stopVoiceInput）时仍然恢复播放。
+    QTimer mVoiceInterruptGuardTimer;
+    void   _recoverInterruptedPlayback(const VoiceInterrupt& snapshot);
+    /// 把宿主从"被杀掉的解码器"恢复到播放态；成功返回 true。
+    bool _resumeHostPlayback(const QString& hostFile, qint64 position);
 
     void onOcrStarted();
     void onOcrStopped();

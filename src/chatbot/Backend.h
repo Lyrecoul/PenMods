@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <QElapsedTimer>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -109,6 +110,25 @@ class ChatBot : public QObject, public Singleton<ChatBot>, private Logger {
         int autoTitleFrequency READ getAutoTitleFrequency WRITE setAutoTitleFrequency NOTIFY autoTitleSettingsChanged
     )
     Q_PROPERTY(QVariantMap apiCacheStats READ getApiCacheStats NOTIFY apiCacheStatsChanged)
+
+    // 工具调用总开关（持久化 ai.tools_enabled，默认 true）。关闭后不再向模型声明任何工具，
+    // 并且拒绝之后新到的工具调用；已经产生的历史消息与工具卡片保持原样。
+    Q_PROPERTY(bool toolsEnabled READ getToolsEnabled WRITE setToolsEnabled NOTIFY toolsEnabledChanged)
+    // 当前活动模型的 reasoning effort，值域与模型设置页一致：
+    // ""（默认）| none（关闭）| minimal（极低）| low（低）| medium（中）| high（高）| xhigh（极高）。
+    // 写入后落盘到当前活动模型配置。
+    Q_PROPERTY(
+        QString reasoningEffort READ getReasoningEffort WRITE setReasoningEffort NOTIFY reasoningEffortChanged
+    )
+    // 本轮请求/响应的 token 统计：per-request 字段每次请求重置，total* 在进程内累计。
+    // tokPerSec 用输出 token / 生成耗时；contextTokens 是最近一次请求的上下文占用。
+    Q_PROPERTY(QVariantMap usageStats READ getUsageStats NOTIFY usageStatsChanged)
+    // OpenAI 协议通用余额：DeepSeek 官方用 GET /user/balance，其它 endpoint 从 baseUrl 推断。
+    // 未获取到时 balanceText 为“未获取到”；失败静默，不打印密钥与响应体。
+    Q_PROPERTY(QString balanceText READ getBalanceText NOTIFY balanceChanged)
+    Q_PROPERTY(bool balanceLoading READ getBalanceLoading NOTIFY balanceChanged)
+    // 简洁/详细对话模式（持久化 ai.compact_mode，默认 false）。只做存储与通知，展示逻辑在 QML。
+    Q_PROPERTY(bool compactMode READ getCompactMode WRITE setCompactMode NOTIFY compactModeChanged)
 
     // 当前活动模型的能力标志（只读，随模型切换更新）
     Q_PROPERTY(bool capText READ getCapText NOTIFY activeModelCapabilitiesChanged)
@@ -284,6 +304,18 @@ public:
     QVariantList getToolStates() const;
     QVariantMap  getApiCacheStats() const;
 
+    // 助手偏好（工具开关 / 简洁模式 / reasoning effort）与余额、用量统计
+    bool        getToolsEnabled() const { return m_toolsEnabled; }
+    void        setToolsEnabled(bool enabled);
+    QString     getReasoningEffort() const { return m_reasoningEffort; }
+    void        setReasoningEffort(const QString& effort);
+    QVariantMap getUsageStats() const;
+    Q_INVOKABLE void refreshBalance();
+    QString     getBalanceText() const { return m_balanceText; }
+    bool        getBalanceLoading() const { return m_balanceLoading; }
+    bool        getCompactMode() const { return m_compactMode; }
+    void        setCompactMode(bool compact);
+
     bool getCapText() const { return m_capText; }
     bool getCapVision() const { return m_capVision; }
     bool getCapPdf() const;
@@ -366,6 +398,11 @@ signals:
     void isStreamingChanged();
     void messagesChanged();
     void apiCacheStatsChanged();
+    void toolsEnabledChanged();
+    void reasoningEffortChanged();
+    void usageStatsChanged();
+    void balanceChanged();
+    void compactModeChanged();
     void modelsChanged();
     void promptsChanged();
     void autoTitleSettingsChanged();
@@ -646,6 +683,17 @@ private:
     QString m_searchTavilyDepth = "advanced";
     QString m_searchDeepseekKey;
     QString m_searchDeepseekBaseUrl = "https://api.deepseek.com";
+
+    // 工具总开关 / 简洁模式：读 ai.tools_enabled、ai.compact_mode；写回配置时只覆盖这两个 key。
+    void initAssistantPreferences();
+    void persistAssistantPreferences();
+    // 工具总开关关闭后到达的调用统一步骤：写失败结果、修 id、结束本轮工具卡片并继续对话。
+    void rejectDisabledToolCalls(QJsonArray& calls, const QString& reason);
+    // 余额查询：endpoint 推断、响应格式化（不含日志输出）。
+    QString balanceEndpoint() const;
+    QString formatBalance(const QByteArray& body) const;
+    // 记录首个内容/思维链 chunk 的到达时刻，供 tokPerSec 用（只算生成阶段）。
+    void noteFirstToken();
 
     void    initSearch();
     void    saveSearchConfig();

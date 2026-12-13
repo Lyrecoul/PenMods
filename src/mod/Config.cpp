@@ -184,6 +184,12 @@ Config::Config() : Logger("Config") {
             {"speech_assistant", false},
             {"streaming", true},
             {"bubble_render_mode", "full"},
+            // 简洁/详细对话模式：简洁模式把连续的“思考 + 工具调用”折叠成一行，
+            // 只影响展示层，不改变会话存储与请求内容。旧配置没有这个 key 时按详细模式。
+            {"compact_mode", false},
+            // 工具调用总开关：关闭后本次会话不再向模型提供任何工具（搜索/Shell 等），
+            // 只影响后续请求，不影响已经产生的历史消息。
+            {"tools_enabled", true},
             {"models", json::array({
                 json{
                     {"id",          "deepseek-flash"},

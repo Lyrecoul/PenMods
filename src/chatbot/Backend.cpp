@@ -126,6 +126,157 @@ void ChatBot::resetApiCacheStats() {
     emit apiCacheStatsChanged();
 }
 
+QVariantMap ChatBot::getUsageStats() const {
+    // 只读快照，按“当前会话”语义：last* 是本会话最近一次已完成请求，session* 是本会话累计。
+    // 生成中不更新 last*，所以界面会保持上一轮完成的数值，等本轮 usage 到达再刷新。
+    // 键名与 QML 的契约见 task-11：新老键都在，assistant-ui 直接按名字取。
+    const auto found = m_sessionUsage.constFind(m_currentSessionId);
+    if (found == m_sessionUsage.constEnd()) {
+        return {
+            {"inputTokens",         QVariant::fromValue<qulonglong>(0)},
+            {"outputTokens",        QVariant::fromValue<qulonglong>(0)},
+            {"cachedTokens",        QVariant::fromValue<qulonglong>(0)},
+            {"cacheHitTokens",      QVariant::fromValue<qulonglong>(0)},
+            {"cacheMissTokens",     QVariant::fromValue<qulonglong>(0)},
+            {"totalInputTokens",    QVariant::fromValue<qulonglong>(0)},
+            {"totalOutputTokens",   QVariant::fromValue<qulonglong>(0)},
+            {"totalCachedTokens",   QVariant::fromValue<qulonglong>(0)},
+            {"sessionInputTokens",  QVariant::fromValue<qulonglong>(0)},
+            {"sessionCachedTokens", QVariant::fromValue<qulonglong>(0)},
+            {"sessionCacheRate",    0.0                                },
+            {"tokPerSec",           0.0                                },
+            {"contextTokens",       QVariant::fromValue<qulonglong>(0) },
+            {"maxContextSize",      m_maxContextSize                   },
+            {"lastDurationMs",      QVariant::fromValue<qlonglong>(0)  }
+        };
+    }
+    const auto& usage = *found;
+    const double cacheRate = usage.sessionInputTokens > 0
+                               ? 100.0 * static_cast<double>(usage.sessionCachedTokens)
+                                     / static_cast<double>(usage.sessionInputTokens)
+                               : 0.0;
+    return {
+        {"inputTokens",         QVariant::fromValue<qulonglong>(usage.lastInputTokens)   },
+        {"outputTokens",        QVariant::fromValue<qulonglong>(usage.lastOutputTokens)  },
+        {"cachedTokens",        QVariant::fromValue<qulonglong>(usage.lastCachedTokens)  },
+        {"cacheHitTokens",      QVariant::fromValue<qulonglong>(usage.lastCacheHitTokens) },
+        {"cacheMissTokens",     QVariant::fromValue<qulonglong>(usage.lastCacheMissTokens)},
+        {"totalInputTokens",    QVariant::fromValue<qulonglong>(usage.sessionInputTokens) },
+        {"totalOutputTokens",   QVariant::fromValue<qulonglong>(usage.sessionOutputTokens)},
+        {"totalCachedTokens",   QVariant::fromValue<qulonglong>(usage.sessionCachedTokens)},
+        {"sessionInputTokens",  QVariant::fromValue<qulonglong>(usage.sessionInputTokens) },
+        {"sessionCachedTokens", QVariant::fromValue<qulonglong>(usage.sessionCachedTokens)},
+        {"sessionCacheRate",    cacheRate                                               },
+        {"tokPerSec",           usage.tokPerSec                                         },
+        {"contextTokens",       QVariant::fromValue<qulonglong>(usage.lastContextTokens) },
+        {"maxContextSize",      m_maxContextSize                                        },
+        {"lastDurationMs",      QVariant::fromValue<qlonglong>(usage.lastDurationMs)     }
+    };
+}
+
+// endpoint → 余额接口。DeepSeek 官方的余额固定在站点根（不带 /v1）；其它 OpenAI 兼容
+// 网关把 endpoint 的操作路径（/chat/completions 等）剥掉得到 baseUrl，再拼 /user/balance。
+QString ChatBot::balanceEndpoint() const {
+    const QUrl endpoint(m_apiEndpoint);
+    if (!endpoint.isValid() || endpoint.host().isEmpty()
+        || !endpoint.scheme().startsWith(QStringLiteral("http"), Qt::CaseInsensitive))
+        return QString();
+    if (endpoint.host().compare(QStringLiteral("api.deepseek.com"), Qt::CaseInsensitive) == 0)
+        return QStringLiteral("https://api.deepseek.com/user/balance");
+
+    static const QStringList operationSuffixes = {
+        QStringLiteral("/chat/completions"), QStringLiteral("/responses"), QStringLiteral("/messages"),
+        QStringLiteral("/completions")
+    };
+    QString path = endpoint.path();
+    for (const auto& suffix : operationSuffixes) {
+        if (path.endsWith(suffix, Qt::CaseInsensitive)) {
+            path.chop(suffix.size());
+            break;
+        }
+    }
+    while (path.endsWith(QLatin1Char('/'))) path.chop(1);
+    QString base = endpoint.scheme() + QStringLiteral("://") + endpoint.host();
+    if (endpoint.port() > 0) base += QLatin1Char(':') + QString::number(endpoint.port());
+    return base + path + QStringLiteral("/user/balance");
+}
+
+QString ChatBot::formatBalance(const QByteArray& body) const {
+    // 只解析金额字段；调用方保证原始响应不落日志（可能含账户信息）。
+    const QJsonObject object = QJsonDocument::fromJson(body).object();
+    if (object.isEmpty()) return QString();
+    QStringList balances;
+    for (const QJsonValue& value : object.value(QLatin1String("balance_infos")).toArray()) {
+        const QJsonObject info  = value.toObject();
+        const QString     total = info.value(QLatin1String("total_balance")).toVariant().toString();
+        if (total.isEmpty()) continue;
+        const QString currency = info.value(QLatin1String("currency")).toString();
+        balances << (currency.isEmpty() ? total : total + QLatin1Char(' ') + currency);
+    }
+    if (balances.isEmpty()) {
+        // 其它网关常见格式：{"balance":12.34,"currency":"USD"}，或包在 data 里。
+        const QJsonObject data    = object.value(QLatin1String("data")).toObject();
+        const QJsonObject source  = data.isEmpty() ? object : data;
+        const QString     balance = source.value(QLatin1String("balance")).toVariant().toString();
+        if (balance.isEmpty()) return QString();
+        const QString currency = source.value(QLatin1String("currency")).toString();
+        return currency.isEmpty() ? balance : balance + QLatin1Char(' ') + currency;
+    }
+    QString text = balances.join(QStringLiteral(" / "));
+    const QJsonValue available = object.value(QLatin1String("is_available"));
+    if (available.isBool() && !available.toBool()) text += QStringLiteral("（不可用）");
+    return text;
+}
+
+void ChatBot::refreshBalance() {
+    if (m_balanceReply) return; // 已有一次查询在途，重复点击不叠加请求
+    const QString url = balanceEndpoint();
+    if (url.isEmpty() || m_apiKey.isEmpty()) {
+        if (m_balanceText != QStringLiteral("未获取到") || m_balanceLoading) {
+            m_balanceText    = QStringLiteral("未获取到");
+            m_balanceLoading = false;
+            emit balanceChanged();
+        }
+        return;
+    }
+
+    QNetworkRequest request{QUrl(url)};
+    request.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(m_apiKey).toUtf8());
+    request.setRawHeader("Accept", "application/json");
+    request.setRawHeader("User-Agent", "PenMods ChatBot/1.0");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+
+    m_balanceLoading = true;
+    emit balanceChanged();
+    m_balanceReply = m_networkManager->get(request);
+    auto* reply    = m_balanceReply;
+    // 10 秒超时：余额只是展示信息，不能拖住页面或堆积请求。
+    QTimer::singleShot(10000, reply, [reply] {
+        if (!reply->isFinished()) reply->abort();
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        if (m_balanceReply != reply) {
+            reply->deleteLater();
+            return;
+        }
+        m_balanceReply   = nullptr;
+        m_balanceLoading = false;
+        const bool    ok        = reply->error() == QNetworkReply::NoError;
+        const QString errorText = reply->errorString();
+        const QString text      = ok ? formatBalance(reply->readAll()) : QString();
+        reply->deleteLater();
+        // 失败静默：界面显示“未获取到”，日志最多留一条 debug（不含密钥/响应体）。
+        if (!ok) debug("余额查询失败: {}", errorText.toStdString());
+        m_balanceText = text.isEmpty() ? QStringLiteral("未获取到") : text;
+        emit balanceChanged();
+    });
+}
+
+void ChatBot::noteFirstToken() {
+    if (m_firstTokenMs >= 0 || !m_requestTimer.isValid()) return;
+    m_firstTokenMs = m_requestTimer.elapsed();
+}
+
 void ChatBot::recordApiUsage(const QJsonObject& usage) {
     quint64 input = static_cast<quint64>(usage["prompt_tokens"].toVariant().toULongLong());
     if (input == 0) input = static_cast<quint64>(usage["input_tokens"].toVariant().toULongLong());
@@ -148,6 +299,45 @@ void ChatBot::recordApiUsage(const QJsonObject& usage) {
     if (cacheRead > 0 || cacheCreation > 0) {
         cached  = cacheRead;
         input  += cacheRead + cacheCreation;
+    }
+
+    // usageStats 属性：输出 token 从 completion_tokens（Chat Completions）或
+    // output_tokens（Responses / Anthropic 兼容）解析；tokPerSec 用"首个 token 之后"
+    // 的生成耗时算，避免把网络等待算进速度里。input 为 0 的网关也要记录输出。
+    quint64 output = static_cast<quint64>(usage["completion_tokens"].toVariant().toULongLong());
+    if (output == 0) output = static_cast<quint64>(usage["output_tokens"].toVariant().toULongLong());
+    if (input != 0 || cached != 0 || output != 0) {
+        const quint64 inputForStats = input > cached ? input : cached;
+        quint64       hit           = cacheHit;
+        quint64       miss          = cacheMiss;
+        if (hit == 0 && miss == 0) {
+            hit  = cached;
+            miss = inputForStats > cached ? inputForStats - cached : 0;
+        }
+        // 按会话累计：记录挂在发起该请求的会话上（请求期间切会话也不会记错）。
+        const QString usageSessionId = m_responseSessionId.isEmpty() ? m_currentSessionId : m_responseSessionId;
+        auto&         sessionUsage   = m_sessionUsage[usageSessionId];
+        const qint64  elapsed = m_requestTimer.isValid() ? static_cast<qint64>(m_requestTimer.elapsed()) : 0;
+        const qint64  generation =
+            (m_firstTokenMs >= 0 && elapsed > m_firstTokenMs) ? elapsed - m_firstTokenMs : elapsed;
+
+        sessionUsage.lastInputTokens     = inputForStats;
+        sessionUsage.lastOutputTokens    = output;
+        sessionUsage.lastCachedTokens    = cached;
+        sessionUsage.lastCacheHitTokens  = hit;
+        sessionUsage.lastCacheMissTokens = miss;
+        sessionUsage.lastContextTokens   = inputForStats;
+        sessionUsage.tokPerSec           = (generation > 0 && output > 0)
+                                               ? static_cast<double>(output) * 1000.0 / static_cast<double>(generation)
+                                               : 0.0;
+        sessionUsage.lastDurationMs      = elapsed;
+        if (!m_usageRequestRecorded) {
+            sessionUsage.sessionInputTokens  += inputForStats;
+            sessionUsage.sessionOutputTokens += output;
+            sessionUsage.sessionCachedTokens += cached;
+            m_usageRequestRecorded = true;
+        }
+        if (usageSessionId == m_currentSessionId) emit usageStatsChanged();
     }
 
     if (input == 0 && cached == 0) return;
@@ -262,6 +452,7 @@ ChatBot::ChatBot()
         const QString renderMode = QString::fromStdString(aiCfg.value("bubble_render_mode", std::string("full")));
         if (renderMode == "full" || renderMode == "basic" || renderMode == "plain") m_bubbleRenderMode = renderMode;
     }
+    initAssistantPreferences();
 
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         context->setContextProperty("chatbot", this);
@@ -338,6 +529,7 @@ void ChatBot::applyAiConfigReload() {
             emit bubbleRenderModeChanged();
         }
     }
+    initAssistantPreferences();
 
     initModels();
     initPrompts();
@@ -367,6 +559,7 @@ void ChatBot::sanitizeConfig() {
         m_isStreaming = aiCfg.value("streaming", true);
         if (old != m_isStreaming) emit isStreamingChanged();
     }
+    initAssistantPreferences();
 
     initModels();
     initPrompts();
@@ -386,22 +579,180 @@ void ChatBot::sanitizeConfig() {
 }
 
 // -----------------------------------------------------------------------
+// 助手偏好（工具开关 / 简洁模式 / reasoning effort）
+// -----------------------------------------------------------------------
+
+void ChatBot::initAssistantPreferences() {
+    json aiCfg = mod::Config::getInstance().read("ai");
+    if (!aiCfg.is_object()) aiCfg = json::object();
+    // 缺 key 一律用默认值（旧配置没有这两项时保持原行为：工具开启、详细模式），
+    // 不用 value() 以免配置节损坏时抛异常。
+    bool toolsEnabled = true;
+    const auto toolsIt = aiCfg.find("tools_enabled");
+    if (toolsIt != aiCfg.end() && toolsIt->is_boolean()) toolsEnabled = toolsIt->get<bool>();
+    bool compactMode = false;
+    const auto compactIt = aiCfg.find("compact_mode");
+    if (compactIt != aiCfg.end() && compactIt->is_boolean()) compactMode = compactIt->get<bool>();
+
+    if (m_toolsEnabled != toolsEnabled) {
+        m_toolsEnabled = toolsEnabled;
+        emit toolsEnabledChanged();
+    }
+    if (m_compactMode != compactMode) {
+        m_compactMode = compactMode;
+        emit compactModeChanged();
+    }
+}
+
+void ChatBot::persistAssistantPreferences() {
+    json aiCfg = mod::Config::getInstance().read("ai");
+    if (!aiCfg.is_object()) aiCfg = json::object();
+    // 只覆盖这两个 key，其余 ai 配置（模型/搜索/Shell 等）原样保留。
+    aiCfg["tools_enabled"] = m_toolsEnabled;
+    aiCfg["compact_mode"]  = m_compactMode;
+    if (!mod::Config::getInstance().write("ai", aiCfg)) {
+        warn("助手偏好写入失败（ai 配置节不可写），本次修改仅保留在内存中");
+    }
+}
+
+void ChatBot::setToolsEnabled(bool enabled) {
+    if (m_toolsEnabled == enabled) return;
+    m_toolsEnabled = enabled;
+    persistAssistantPreferences();
+    emit toolsEnabledChanged();
+    info("工具调用总开关已{}（只影响后续请求，已有历史不变）", enabled ? "开启" : "关闭");
+}
+
+void ChatBot::setCompactMode(bool compact) {
+    if (m_compactMode == compact) return;
+    m_compactMode = compact;
+    persistAssistantPreferences();
+    emit compactModeChanged();
+    info("对话展示模式已切换为{}", compact ? "简洁" : "详细");
+}
+
+
+// -----------------------------------------------------------------------
 // 消息序列化（OpenAI 格式）
 // -----------------------------------------------------------------------
+
+namespace {
+
+// 工具调用参数必须是合法 JSON 对象字符串。流式中断/旧版本落库可能留下空串或半截 JSON，
+// 严格实现的服务端（DeepSeek 官方、部分中转网关）会校验历史里的 arguments 并直接回
+// 400 bad request——而且这条历史会让该会话永远发不出去。这里统一成可发送的形式：
+// 解析不了就退化成 "{}"（唯一语义中性的合法参数），保住这条调用和它的工具结果。
+QString normalizedToolArguments(const QJsonValue& value, bool* repaired) {
+    QString text;
+    if (value.isString()) {
+        text = value.toString();
+    } else if (value.isObject()) {
+        text = QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact));
+        if (repaired) *repaired = true;
+    } else if (value.isArray()) {
+        text = QString::fromUtf8(QJsonDocument(value.toArray()).toJson(QJsonDocument::Compact));
+        if (repaired) *repaired = true;
+    } else if (value.isDouble() || value.isBool()) {
+        text = value.toVariant().toString();
+        if (repaired) *repaired = true;
+    }
+    if (text.trimmed().isEmpty()) {
+        if (repaired) *repaired = true;
+        return QStringLiteral("{}");
+    }
+    QJsonParseError     parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(text.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        if (repaired) *repaired = true;
+        return QStringLiteral("{}");
+    }
+    return QString::fromUtf8(document.toJson(QJsonDocument::Compact));
+}
+
+// tool_calls 条目按 OpenAI 规范只保留 id/type/function，并逐项校验：空 id 无法和
+// tool 结果配对，空函数名会被严格服务端拒绝，服务端附加字段（index 等）也会让按
+// schema 校验的网关 400。返回清理后的数组，repaired 记录改动次数（只用于日志）。
+QJsonArray normalizedToolCalls(const QJsonArray& calls, int* repaired) {
+    QJsonArray    result;
+    QSet<QString> ids;
+    for (const QJsonValue& value : calls) {
+        const QJsonObject call     = value.toObject();
+        const QString     id       = call.value(QLatin1String("id")).toString().trimmed();
+        const QJsonObject function = call.value(QLatin1String("function")).toObject();
+        const QString     name     = function.value(QLatin1String("name")).toString().trimmed();
+        if (id.isEmpty() || name.isEmpty() || ids.contains(id)) {
+            if (repaired) ++(*repaired);
+            continue;
+        }
+        ids.insert(id);
+        bool          argumentsRepaired = false;
+        const QString arguments =
+            normalizedToolArguments(function.value(QLatin1String("arguments")), &argumentsRepaired);
+        if (argumentsRepaired && repaired) ++(*repaired);
+        if (repaired
+            && (call.size() != 3 || call.value(QLatin1String("type")).toString() != QLatin1String("function")))
+            ++(*repaired);
+        result.append(
+            QJsonObject{
+                {"id",       id                                                       },
+                {"type",     "function"                                               },
+                {"function",
+                 QJsonObject{{"name", name}, {"arguments", arguments}}}
+        }
+        );
+    }
+    return result;
+}
+
+// tool 结果只接受字符串；空结果补一句占位（空的 tool content 有些服务端不接受，
+// 也会让模型以为工具没返回任何东西）。数组/对象形式的历史结果折叠成文本。
+QString normalizedToolContent(const QJsonValue& value, bool* repaired) {
+    QString text;
+    if (value.isString()) {
+        text = value.toString();
+    } else if (value.isArray()) {
+        for (const QJsonValue& partValue : value.toArray()) {
+            const QJsonObject part = partValue.toObject();
+            if (part.value(QLatin1String("type")).toString() == QLatin1String("text")) {
+                text += part.value(QLatin1String("text")).toString();
+            } else if (!text.isEmpty()) {
+                text += QLatin1Char('\n');
+            }
+        }
+        if (repaired) *repaired = true;
+    } else if (value.isObject()) {
+        text = QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact));
+        if (repaired) *repaired = true;
+    } else if (value.isDouble() || value.isBool()) {
+        text = value.toVariant().toString();
+        if (repaired) *repaired = true;
+    }
+    if (text.isEmpty()) return QStringLiteral("[工具没有返回内容]");
+    return text;
+}
+
+} // namespace
 
 QJsonObject ChatBot::messageToJson(const MessageData& msg) const {
     QJsonObject obj;
     obj["role"] = msg.role;
 
     if (msg.role == "tool") {
-        obj["tool_call_id"] = msg.toolCallId;
-        obj["content"]      = msg.content;
+        // tool 消息只按规范带 tool_call_id/content；缺 id 的条目会在
+        // normalizeToolMessageSequence 里作为孤立结果丢弃（历史本身不动）。
+        obj["tool_call_id"] = msg.toolCallId.trimmed();
+        obj["content"]      = normalizedToolContent(QJsonValue(msg.content), nullptr);
         return obj;
     }
 
     if (!msg.toolCallsJson.isEmpty()) {
-        QJsonDocument tcDoc = QJsonDocument::fromJson(msg.toolCallsJson.toUtf8());
-        if (tcDoc.isArray()) obj["tool_calls"] = tcDoc.array();
+        const QJsonDocument tcDoc = QJsonDocument::fromJson(msg.toolCallsJson.toUtf8());
+        if (tcDoc.isArray()) {
+            int              repaired = 0;
+            const QJsonArray calls    = normalizedToolCalls(tcDoc.array(), &repaired);
+            // 空数组不是合法的 tool_calls 字段值：部分网关会对 "tool_calls": [] 直接 400。
+            if (!calls.isEmpty()) obj["tool_calls"] = calls;
+        }
     }
 
     if (msg.isMultimodal() && msg.role == "user") {
@@ -3273,12 +3624,14 @@ void ChatBot::emitContentChunk(const QString& content) {
 
 void ChatBot::appendReasoningChunk(const QString& text) {
     if (text.isEmpty()) return;
+    noteFirstToken();
     m_currentReasoningBuffer += text;
     emit reasoningChunk(text);
 }
 
 void ChatBot::appendAnswerChunk(const QString& text) {
     if (text.isEmpty()) return;
+    noteFirstToken();
     m_currentStreamBuffer += text;
     emit streamChunk(text);
 }
@@ -3390,6 +3743,13 @@ void ChatBot::makeApiRequest(const QJsonArray& messages) {
     m_responseToolItemIndexes.clear();
     m_serverToolCallActive = false;
     m_serverToolCallName.clear();
+    m_lastSanitizeRepairs  = 0; // 本轮请求的本地清洗计数，postApiRequest 会重新写入
+
+    // 用量统计：只重置本轮的“已累计”标记和计时；对外数值保持上一轮完成值
+    // （生成过程中查看用量显示的是上一轮缓存/速率，不会跳 0），本轮 usage 到达后再更新。
+    m_requestTimer.start();
+    m_firstTokenMs         = -1;
+    m_usageRequestRecorded = false;
 
     if (m_apiKey.isEmpty()) {
         emit errorOccurred("API 密钥未设置\n请进入「设置」页面配置有效的 API 密钥后重试");
@@ -3762,33 +4122,180 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
     sendApiRequest(requestBody, seq, hasPdf || deepseekAdapter, requestNativeTitle);
 }
 
+namespace {
+
+// 各家的 usage 字段不一致：OpenAI 的 prompt_tokens_details.cached_tokens、DeepSeek 的
+// prompt_cache_hit_tokens/prompt_cache_miss_tokens、Anthropic 的 cache_read_input_tokens/
+// cache_creation_input_tokens。压缩摘要请求只需要往日志里写一行"这次复用掉多少"，所以单独解析，
+// 不改主对话的 recordApiUsage（API 缓存统计仍只统计主请求，语义不变）。
+void usageInputCached(const QJsonObject& usage, quint64* input, quint64* cached) {
+    quint64 in  = static_cast<quint64>(usage["prompt_tokens"].toVariant().toULongLong());
+    if (in == 0) in = static_cast<quint64>(usage["input_tokens"].toVariant().toULongLong());
+
+    quint64 hit =
+        static_cast<quint64>(usage["prompt_tokens_details"].toObject()["cached_tokens"].toVariant().toULongLong());
+    if (hit == 0)
+        hit = static_cast<quint64>(usage["input_tokens_details"].toObject()["cached_tokens"].toVariant().toULongLong());
+
+    const quint64 cacheHit  = static_cast<quint64>(usage["prompt_cache_hit_tokens"].toVariant().toULongLong());
+    const quint64 cacheMiss = static_cast<quint64>(usage["prompt_cache_miss_tokens"].toVariant().toULongLong());
+    if (cacheHit > 0 || cacheMiss > 0) {
+        hit = cacheHit;
+        in  = cacheHit + cacheMiss;
+    }
+
+    const quint64 cacheRead     = static_cast<quint64>(usage["cache_read_input_tokens"].toVariant().toULongLong());
+    const quint64 cacheCreation = static_cast<quint64>(usage["cache_creation_input_tokens"].toVariant().toULongLong());
+    if (cacheRead > 0 || cacheCreation > 0) {
+        hit = cacheRead;
+        in += cacheRead + cacheCreation;
+    }
+    if (in < hit) in = hit;
+    *input  = in;
+    *cached = hit;
+}
+
+} // namespace
+
+// 前缀指纹日志：缓存只认"与上次请求字节一致的前缀"。命中率异常时要能一眼看出是从第几条
+// 消息开始失效、原因是 system prompt / 工具定义变了，还是历史被改写（压缩、编辑、重发）。
+// 只打条数、估算 token 和 8 位短哈希，不含任何消息正文，也不影响请求内容。
+// 写成成员函数是因为 info/warn/debug 来自 ChatBot 继承的 Logger（spdlog::logger），
+// 匿名命名空间的自由函数里没有这些名字。
+void ChatBot::logCachePrefix(const QJsonObject& requestBody) {
+    const QJsonArray wireMessages = requestBody.value(usesResponsesApi() ? "input" : "messages").toArray();
+    const PrefixDiff diff         = m_prefixTracker.observe(
+        m_currentSessionId,
+        m_apiProtocol + QLatin1Char('|') + m_model,
+        wireMessages,
+        requestBody.value(QLatin1String("tools"))
+    );
+    const bool expectedRewrite = m_prefixRewriteExpected;
+    m_prefixRewriteExpected    = false;
+
+    if (!diff.hasPrevious) {
+        debug("[CachePrefix] 首次请求，无可复用前缀（{} 条消息，≈{} tok）", diff.totalCount, diff.totalTokens);
+        return;
+    }
+    const qint64 lostTokens = qMax<qint64>(0, diff.totalTokens - diff.reusableTokens);
+    if (expectedRewrite) {
+        info(
+            "[CachePrefix] 压缩后前缀重建（预期）：其后约 {} tok 不在缓存内（共 {} 条消息）",
+            lostTokens,
+            diff.totalCount
+        );
+        return;
+    }
+    if (diff.systemChanged) {
+        warn(
+            "[CachePrefix] system prompt 变化（{} -> {}），本轮前缀缓存全部失效",
+            diff.previousSystemHash.toStdString(),
+            diff.systemHash.toStdString()
+        );
+        return;
+    }
+    if (diff.toolsChanged) {
+        warn(
+            "[CachePrefix] 工具定义变化（{} -> {}），本轮前缀缓存全部失效（开关切换或换模型）",
+            diff.previousToolsHash.toStdString(),
+            diff.toolsHash.toStdString()
+        );
+        return;
+    }
+    if (diff.identical) {
+        info("[CachePrefix] 与上次请求完全一致（重发），前缀可全复用 ≈ {} tok", diff.totalTokens);
+        return;
+    }
+    if (diff.appendOnly) {
+        double rate = 0.0;
+        if (diff.totalTokens > 0)
+            rate = 100.0 * static_cast<double>(diff.reusableTokens) / static_cast<double>(diff.totalTokens);
+        info(
+            "[CachePrefix] msgs={} 尾部追加 {} 条，可复用前缀 {}/{} 条 ≈ {}/{} tok（{:.1f}%）",
+            diff.totalCount,
+            diff.totalCount - diff.previousCount,
+            diff.reusableCount,
+            diff.previousCount,
+            diff.reusableTokens,
+            diff.totalTokens,
+            rate
+        );
+        return;
+    }
+    warn(
+        "[CachePrefix] 前缀在第 {} 条消息处分叉（历史被改写），其后约 {} tok 无法命中",
+        diff.firstBreak,
+        lostTokens
+    );
+}
+
+// 压缩前先让模型把"较早的对话"总结成摘要。这里的关键是**摘要请求本身要复用主请求的前缀**：
+// replayInput 是上一次主请求的真实开头（system + 旧摘要 + 本次要压缩的区间），我们只在它末尾
+// 追加一条 user 指令。服务端上下文缓存按前缀命中，于是这次调用几乎全部是缓存读，只有指令和
+// 输出是新 token；旧实现另起 system prompt 重新发整段历史，压缩越频繁浪费越大（首轮压缩可能
+// 要把整个窗口重新计费一次），而且分块合并会发多次请求。参考 dsh-compaction-basic 的
+// "Summarization reuses the provider's warm prefix" 设计。
 void ChatBot::requestContextSummary(const std::shared_ptr<ContextRequest>& context) {
-    const auto previous = context->plan.summary.text;
-    const auto chunk    = context->plan.chunks.takeFirst();
-    const QString input = previous.isEmpty() ? chunk : "已有摘要：\n" + previous + "\n\n新增记录：\n" + chunk;
-    const QJsonArray messages{
-        QJsonObject{{"role", "system"}, {"content", contextSummaryPrompt()}},
-        QJsonObject{{"role", "user"}, {"content", input}}
-    };
-    const auto model = context->body.value("model").toString();
-    QJsonObject body{{"model", model}, {"stream", false}};
-    if (context->responses) {
-        body["input"] = messages;
-        body["store"] = false;
-        body["max_output_tokens"] = context->plan.outputTokens;
-    } else {
-        body["messages"] = messages;
-        const bool completionLimit = model.startsWith("o1") || model.startsWith("o3")
-                                  || model.startsWith("o4") || model.startsWith("gpt-5");
-        body[completionLimit ? "max_completion_tokens" : "max_tokens"] = context->plan.outputTokens;
-    }
-    for (const auto field : {"provider", "service_tier"}) {
-        if (context->body.contains(field)) body[field] = context->body.value(field);
-    }
-    if (prepareContext(body, context->responses, context->maxTokens, {}).status == ContextCompaction::TooLarge) {
+    const QJsonArray prefix = context->plan.replayInput;
+    if (prefix.isEmpty()) {
+        // 没有可复用的前缀（理论上只会在没有历史时触发）：退回旧行为，直接用现有上下文。
         handleContextSummaryFailure(*context);
         return;
     }
+
+    const auto  model = context->body.value("model").toString();
+    QJsonObject body{{"model", model}, {"stream", false}};
+    for (const auto field : {"provider", "service_tier"}) {
+        if (context->body.contains(field)) body[field] = context->body.value(field);
+    }
+
+    // 工具定义排在前缀最前面，摘要调用必须原样带上才能命中缓存；但只有客户端 function 工具能
+    // 靠 tool_choice=none 保证不被调用。服务端工具（DeepSeek 联网/读链接、OpenAI web_search、
+    // image_generation 等）可能真的去联网/生图，宁可不带（前缀缺一段，消息部分仍然是热的）。
+    const QJsonValue toolsValue = context->body.value("tools");
+    bool             clientToolsOnly = toolsValue.isArray() && !toolsValue.toArray().isEmpty();
+    for (const auto& toolValue : toolsValue.toArray()) {
+        if (toolValue.toObject().value("type").toString() != QLatin1String("function")) {
+            clientToolsOnly = false;
+            break;
+        }
+    }
+    if (clientToolsOnly) {
+        body["tools"]       = toolsValue;
+        body["tool_choice"] = QStringLiteral("none");
+    } else if (toolsValue.isArray() && !toolsValue.toArray().isEmpty()) {
+        info("[Cache] 摘要请求未复用工具定义：含服务端工具 {} 个，避免压缩期间触发联网/生图",
+             toolsValue.toArray().size());
+    }
+
+    const QString instruction = contextSummaryInstruction();
+    if (context->responses) {
+        QJsonArray input = prefix;
+        input.append(
+            QJsonObject{
+                {"type",    "message"                                            },
+                {"role",    "user"                                               },
+                {"content", QJsonArray{QJsonObject{{"type", "input_text"}, {"text", instruction}}}}
+        }
+        );
+        body["input"]             = input;
+        body["store"]             = false;
+        body["max_output_tokens"] = context->plan.outputTokens;
+    } else {
+        QJsonArray messages = prefix;
+        messages.append(QJsonObject{{"role", "user"}, {"content", instruction}});
+        body["messages"] = messages;
+        const bool completionLimit = model.startsWith("o1") || model.startsWith("o3") || model.startsWith("o4")
+                                  || model.startsWith("gpt-5");
+        body[completionLimit ? "max_completion_tokens" : "max_tokens"] = context->plan.outputTokens;
+    }
+
+    info(
+        "[Cache] 上下文压缩：摘要请求复用主请求前缀 {} 条（估算 {} tok），输出上限 {} tok",
+        prefix.size(),
+        estimateContextTokens(QJsonValue(prefix)),
+        context->plan.outputTokens
+    );
 
     QNetworkRequest request{QUrl(context->endpoint)};
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
@@ -3818,6 +4325,14 @@ void ChatBot::requestContextSummary(const std::shared_ptr<ContextRequest>& conte
             || context->streaming != m_isStreaming) {
             emit errorOccurred("压缩期间对话或模型设置已更改，请重试。");
             return;
+        }
+
+        if (response.value("usage").isObject()) {
+            quint64 input = 0;
+            quint64 cached = 0;
+            usageInputCached(response.value("usage").toObject(), &input, &cached);
+            const double rate = input > 0 ? 100.0 * static_cast<double>(cached) / static_cast<double>(input) : 0.0;
+            info("[Cache] 压缩摘要请求: 缓存 {}/{} tokens ({:.1f}%)", cached, input, rate);
         }
 
         QString summary;
@@ -5280,6 +5795,33 @@ void ChatBot::saveModels() {
     mod::Config::getInstance().write("ai", aiCfg);
 }
 
+void ChatBot::setReasoningEffort(const QString& effort) {
+    // 值域与模型设置页 ModelDetailPage.qml 的 reasoningEffortLabel 完全一致：
+    // ""（默认）/ none（关闭）/ minimal（极低）/ low（低）/ medium（中）/ high（高）/ xhigh（极高）。
+    static const QStringList allowed = {
+        QString(),       QStringLiteral("none"), QStringLiteral("minimal"), QStringLiteral("low"),
+        QStringLiteral("medium"), QStringLiteral("high"), QStringLiteral("xhigh")
+    };
+    if (!allowed.contains(effort)) {
+        warn("忽略非法的 reasoningEffort: {}", effort.toStdString());
+        return;
+    }
+    if (m_reasoningEffort == effort) return;
+    m_reasoningEffort = effort;
+    // 只写当前活动模型：多个模型各留各的 effort，切换模型后按各自配置生效。
+    const std::string activeId = readString(m_modelsData, "activeModelId", "");
+    bool              updated  = false;
+    for (auto& model : m_modelsData["models"]) {
+        if (!model.is_object() || readString(model, "id", "") != activeId) continue;
+        model["reasoningEffort"] = effort.toStdString();
+        updated                  = true;
+        break;
+    }
+    if (updated) saveModels();
+    emit reasoningEffortChanged();
+    info("活动模型的 reasoningEffort 已设为: {}", effort.toStdString());
+}
+
 // 单个模型归一化：缺字段补默认、错类型转默认，并兼容旧格式（extraParams 字符串、
 // capabilities 缺失/字符串数组、旧 nativeWebSearch 键名等）。必须幂等。
 json ChatBot::normalizeModel(const json& raw, const std::string& fallbackId, std::string& warning) const {
@@ -5481,6 +6023,8 @@ void ChatBot::applyModelConfig(const json& modelObj) {
         m_capMetaMarker     = readBool(cap, "metaMarker", false);
     }
     emit activeModelCapabilitiesChanged();
+    // reasoningEffort 是活动模型的字段，切模型后 QML 的绑定要跟着刷新。
+    emit reasoningEffortChanged();
     if (oldProxyVisionModelId != m_proxyVisionModelId || oldProxyVisionPrompt != m_proxyVisionPrompt)
         emit proxyVisionSettingsChanged();
 }
@@ -6376,6 +6920,8 @@ bool ChatBot::switchSession(const QString& sessionId) {
     saveSessions();
     emit messagesChanged();
     emit sessionSwitched(sessionId);
+    // 用量统计跟着会话走：切换到该会话自己的累计值（没有记录就是 0）。
+    emit usageStatsChanged();
     // #21-3：切会话后后台预热该会话历史图片缓存。
     warmAttachmentCache(m_sessions[sessionId]);
     info("已切换到会话: {}", sessionId.toStdString());
@@ -6385,6 +6931,9 @@ bool ChatBot::switchSession(const QString& sessionId) {
 QString ChatBot::createSession(const QString& title) {
     if (m_sessions.contains(m_currentSessionId) && currentMessages().isEmpty()) {
         cancelRequest();
+        // 复用同一个空会话开新对话：用量统计同样归零（“新会话”语义）。
+        m_sessionUsage.remove(m_currentSessionId);
+        emit usageStatsChanged();
         return m_currentSessionId;
     }
     cancelTitleRequest();
@@ -6401,10 +6950,13 @@ QString ChatBot::createSession(const QString& title) {
 
     m_sessions.insert(session.id, session);
     m_currentSessionId = session.id;
+    // 新会话从零开始统计用量。
+    m_sessionUsage.remove(session.id);
     saveSessions();
     emit messagesChanged();
     emit sessionsChanged();
     emit sessionSwitched(session.id);
+    emit usageStatsChanged();
     info("已创建新会话: {} ({})", session.title.toStdString(), session.id.toStdString());
     return session.id;
 }
@@ -6424,6 +6976,7 @@ bool ChatBot::deleteSession(const QString& sessionId) {
     }
     m_observedMessages.remove(sessionId);
     m_sessions.remove(sessionId);
+    m_sessionUsage.remove(sessionId);
     AttachmentManager::removeSession(QFileInfo(sessionsFilePath()).absolutePath(), sessionId);
     if (m_currentSessionId == sessionId) {
         cancelTitleRequest();
@@ -6432,6 +6985,7 @@ bool ChatBot::deleteSession(const QString& sessionId) {
         emit messagesChanged();
         emit sessionSwitched(m_currentSessionId);
     }
+    emit usageStatsChanged();
     saveSessions();
     emit sessionsChanged();
     info("已删除会话: {}", sessionId.toStdString());
@@ -6772,6 +7326,10 @@ void ChatBot::setTavilyConfig(const QString& configJson) {
 }
 
 void ChatBot::injectToolDefinitions(QJsonObject& requestBody) {
+    // 工具总开关关闭：一个工具都不声明（含服务端工具）。历史里已有的 tool_calls/tool
+    // 结果保持原样，请求结构依然自洽；模型只能改用文字回答。
+    if (!m_toolsEnabled) return;
+
     QJsonArray tools;
 
     const bool deepseekAdapter = deepseekAdapterActive();
@@ -6897,6 +7455,46 @@ void ChatBot::injectToolDefinitions(QJsonObject& requestBody) {
     }
 }
 
+// 工具总开关关闭后到达的工具调用：修好 id、建卡片、写入明确失败结果，然后立刻带着这些
+// 结果继续对话。这样历史里不会留下悬空的 tool_calls（那才是 400 的来源），也不会执行
+// 任何工具；已有消息与工具卡片不受影响。
+void ChatBot::rejectDisabledToolCalls(QJsonArray& calls, const QString& reason) {
+    if (calls.isEmpty()) return;
+    m_toolCallBatch.clear();
+    QSet<QString> ids;
+    for (int i = 0; i < calls.size(); ++i) {
+        QJsonObject call = calls.at(i).toObject();
+        QString     id   = call.value(QLatin1String("id")).toString();
+        if (id.isEmpty() || ids.contains(id)) {
+            id                        = m_responseMessageId + QStringLiteral("_disabled_") + QString::number(i);
+            call[QLatin1String("id")] = id;
+            calls.replace(i, call);
+        }
+        ids.insert(id);
+        prepareTool(i, json::parse(QJsonDocument(call).toJson(QJsonDocument::Compact).toStdString()));
+        m_toolCallBatch.append(
+            {id,
+             call.value(QLatin1String("function")).toObject().value(QLatin1String("name")).toString(),
+             true,
+             reason}
+        );
+    }
+    // 修好的 id 落回本轮 assistant 消息，保证每个 tool 结果都能和它的调用配对。
+    const QString normalized = QString::fromUtf8(QJsonDocument(calls).toJson(QJsonDocument::Compact));
+    for (auto& message : currentMessages()) {
+        if (message.messageId != m_responseMessageId) continue;
+        message.toolCallsJson = normalized;
+        message.toolStates    = m_responseToolStates;
+    }
+    for (const auto& entry : m_toolCallBatch)
+        updateTool(entry.id, QStringLiteral("error"), QStringLiteral("工具调用已被关闭"), entry.result);
+    emit toolCallReceived(normalized);
+    emit messagesChanged();
+    saveSessions();
+    // 立刻带着失败结果继续对话（本轮不声明任何工具，模型会改用文字回答）。
+    tryFlushToolBatch();
+}
+
 void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
     if (m_cancelled) return;
     const auto doc = QJsonDocument::fromJson(toolCallsJson.toUtf8());
@@ -6907,6 +7505,12 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
         return;
     }
     auto calls = doc.array();
+    if (!m_toolsEnabled) {
+        // 总开关关闭后模型仍可能照旧发起工具调用（历史里带着工具结果，或服务端工具）。
+        // 这里统一拒绝并写入失败结果，而不是留下没有结果的 tool_calls（那才是 400 的来源）。
+        rejectDisabledToolCalls(calls, QStringLiteral("工具调用已被用户关闭，本次没有执行。"));
+        return;
+    }
     m_toolCallBatch.clear();
     QSet<QString> ids;
     QSet<QString> invalidIds;

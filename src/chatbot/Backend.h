@@ -30,6 +30,7 @@
 using json = nlohmann::json;
 
 #include "chatbot/ContextBudget.h"
+#include "chatbot/PromptPrefix.h"
 #include "common/service/Logger.h"
 #include "shell/ShellCommandPolicy.h"
 
@@ -533,6 +534,8 @@ private:
     void requestContextSummary(const std::shared_ptr<ContextRequest>& request);
     void handleContextSummaryFailure(const ContextRequest& request);
     void sendApiRequest(const QJsonObject& body, int seq, bool restrictRedirect, bool nativeTitle);
+    // 前缀指纹诊断（只写日志）：逐条比较与上一次请求的短哈希，指出缓存前缀能复用多少。
+    void logCachePrefix(const QJsonObject& requestBody);
     void       handleNetworkReply(QNetworkReply* reply, bool isStream);
     void       finishStream(bool success);
     void       emitContentChunk(const QString& content);

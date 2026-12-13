@@ -3512,13 +3512,11 @@ void ChatBot::requestContextSummary(const std::shared_ptr<ContextRequest>& conte
         }
         context->plan.summary.text = splitEmbeddedContent(summary).answer.trimmed();
         if (!context->plan.summary.text.isEmpty() && context->plan.summary.text.toUtf8().size() <= 64 * 1024) {
-            if (!context->plan.chunks.isEmpty()) {
-                requestContextSummary(context);
-                return;
-            }
             if (applyContextSummary(context->body, context->responses, context->maxTokens, context->plan)) {
                 m_sessions[context->sessionId].contextSummary = context->plan.summary;
                 saveSessions();
+                // 压缩后主请求的前缀必然重建（摘要换了），前缀日志里标成"预期"，不当成异常。
+                m_prefixRewriteExpected = true;
                 sendApiRequest(context->body, context->seq, context->restrictRedirect, context->nativeTitle);
                 return;
             }

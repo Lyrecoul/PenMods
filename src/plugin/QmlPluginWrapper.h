@@ -25,6 +25,14 @@ public:
     Q_INVOKABLE void        uninstallPlugin(const QString& pluginName);
     Q_INVOKABLE void        requestPluginList();
 
+    // ---- 单个插件锁（返回码见 PluginManager::PluginLockCode / PluginOpenState）----
+    Q_INVOKABLE bool    hasLockerPassword() const;
+    Q_INVOKABLE bool    isPluginLocked(const QString& pluginName) const;
+    Q_INVOKABLE int     pluginOpenState(const QString& pluginName) const;
+    Q_INVOKABLE int     verifyPluginPassword(const QString& pluginName, const QString& password);
+    Q_INVOKABLE int     setPluginLocked(const QString& pluginName, bool locked, const QString& password);
+    Q_INVOKABLE QString getPluginMainQml(const QString& pluginName);
+
 signals:
     void pluginListUpdated();
     void pluginStateChanged(const QString& pluginName, bool newState);

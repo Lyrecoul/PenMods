@@ -65,6 +65,10 @@ menu = "\n".join(re.findall(
     r"^            (?:searchEnabled|searchConfigured|nativeSearchActive):.*$", source, re.M
 ))
 menu += "\n" + block("onWebSearchToggled:")
+# 第三轮：快捷面板内的用量统计子视图。把面板信号到弹层 show() 的连接也搬过来，
+# 才能断言“打开子视图不关闭面板、关闭子视图后面板仍在”。
+menu += "\n" + next(line for line in source.splitlines()
+                     if line.strip().startswith("onUsageStatsRequested:"))
 
 tests = r'''
 import QtQuick 2.15
@@ -78,6 +82,15 @@ Item {
     property var keyBoard: ({autoSendScan: true, autoSendScanConfig: true, scanBehavior: "send", scanInterceptConfig: true})
     property var cameraCapture: ({captureEnabled: true, emittedSeq: 0, lastImageSeq: function() { return this.emittedSeq; }})
     property var id_pop_container: ({count: 0, closeAllPages: function() {}, show: function(page) { openedCapturePages++; }})
+    // 需求 7/12 新增：页面里引用的弹层与活动打点函数在抽取片段时没有实现，这里给空桩。
+    property var id_usage_popup: ({visible: false, show: function() { this.visible = true; },
+                                   hide: function() { this.visible = false; }, refresh: function() {}})
+    function _touchTurnActivity() {}
+    // 需求 12：compactMode 是 readonly property（抽取器只搬可写的 property 行），补一个 false 桩走详细模式。
+    property bool compactMode: false
+    function _compactApplyModeChange() {}
+    // 需求 14：工具状态回调会补判一次发送态；抽取片段里只保留发送态判定本身。
+    function _tryResolveSendState(reason) {}
     property var mod: ({pendingAiFollowupContext: ""})
     property var qmlGlobal: ({inputPageShowing: false, hideDictPage: function() {}})
     property int openedCapturePages: 0
@@ -210,6 +223,37 @@ Item {
             for (var i = 0; i < item.children.length; ++i)
                 if (findText(item.children[i], text)) return true;
             return false;
+        }
+        function test_subViewsDoNotCloseMenu() {
+            // 第三轮验收：面板内部子视图（用量统计/模型选择）打开或关闭都不能把整个面板关掉；
+            // 只有“离开当前上下文”的动作（引用文件/拍摄图片/新对话）才收起面板。
+            id_more_menu.show();
+            tryCompare(id_more_menu, "opacity", 1);
+            // 用量统计：打开时面板仍在，弹层自己显示
+            id_more_menu.handleItem("usage");
+            compare(id_more_menu.opacity, 1);
+            compare(id_usage_popup.visible, true);
+            // 关闭弹层（等价于点 ✕/背景）→ 回到快捷面板，面板不消失
+            id_usage_popup.hide();
+            compare(id_more_menu.opacity, 1);
+            // 模型选择列表：打开/关闭也不影响面板
+            id_more_menu.handleItem("model");
+            compare(id_more_menu.opacity, 1);
+            id_more_menu.handleItem("tools");
+            compare(id_more_menu.opacity, 1);
+            // 离开上下文的动作仍收起面板
+            id_more_menu.handleItem("file");
+            compare(id_more_menu.opacity, 0);
+            // 离开 AI 页面时快捷面板与用量弹层仍然一起收起（保留 ChatAssistant 原有逻辑）
+            id_more_menu.show();
+            id_more_menu.handleItem("usage");
+            compare(id_usage_popup.visible, true);
+            id_chat_assistant_page.visible = false;
+            visibilityChanged();
+            compare(id_more_menu.opacity, 0);
+            compare(id_usage_popup.visible, false);
+            id_chat_assistant_page.visible = true;
+            visibilityChanged();
         }
         function test_historyKeepsToolBetweenAnswerSegments() {
             chatbot.toolStates = [state("done")];

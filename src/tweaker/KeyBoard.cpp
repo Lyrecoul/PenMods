@@ -7,6 +7,7 @@
 #include "tweaker/KeyBoard.h"
 
 #include "common/Event.h"
+#include "filemanager/player/MusicPlayer.h"
 #include "mod/Config.h"
 #include "system/input/ScreenManager.h"
 #include "tweaker/AsrService.h"
@@ -275,6 +276,12 @@ void KeyBoard::setScanBehavior(const QString& value) {
 }
 
 bool KeyBoard::startVoiceInput(QObject* speechManager) {
+    // 需求 5：两条语音路径（DeepSeek 接管 / 厂商 startAsrRecord）在录音前都会
+    // `YSoundCenter::forceStop()` 掉与音乐共用的解码器，播放状态和 sound 进程会被清理。
+    // 录音开始前先记录播放现场（不删临时软链接、不碰进程），停止录音后恢复。
+    auto& player = mod::filemanager::MusicPlayer::getInstance();
+    player.rememberVoiceInterrupt();
+
     // 需求 10：DeepSeek 语音识别接管（默认关闭，只接管这个键盘语音键）。
     // 关闭时 beginVoiceCapture() 立刻返回 false，这里不会碰麦克风，下面的原厂流程与以前
     // 一模一样；开启且条件满足时由 AsrService 自己录音并返回 true，这时不调用厂商的
@@ -283,7 +290,11 @@ bool KeyBoard::startVoiceInput(QObject* speechManager) {
 
     auto* startAsrRecord = PEN_SYM("_ZN14YSpeechManager14startAsrRecordEv");
     auto* setAsrResult   = PEN_SYM("_ZN14YSpeechManager12setAsrResultERK7QString");
-    if (speechManager == nullptr || startAsrRecord == nullptr || setAsrResult == nullptr) return false;
+    if (speechManager == nullptr || startAsrRecord == nullptr || setAsrResult == nullptr) {
+        // 一条路都没真正开始：丢掉现场，避免兜底定时器过一会儿去"恢复"一次没被打断的播放。
+        player.forgetVoiceInterrupt();
+        return false;
+    }
 
     const QString emptyResult;
     reinterpret_cast<void (*)(void*, const QString&)>(setAsrResult)(speechManager, emptyResult);
@@ -295,14 +306,21 @@ bool KeyBoard::startVoiceInput(QObject* speechManager) {
 }
 
 bool KeyBoard::stopVoiceInput(QObject* speechManager) {
+    auto& player = mod::filemanager::MusicPlayer::getInstance();
+
     // 同上：接管中的停止由 AsrService 负责（停止采集 → 上传 → 注入文本 / 失败回退）。
     // 长按语音那条路不经过这里，仍然完全由厂商处理。
     if (mod::AsrService::getInstance().endVoiceCapture(speechManager)) return true;
 
     auto* stopAsrRecord = PEN_SYM("_ZN14YSpeechManager13stopAsrRecordEv");
-    if (speechManager == nullptr || stopAsrRecord == nullptr) return false;
+    if (speechManager == nullptr || stopAsrRecord == nullptr) {
+        player.forgetVoiceInterrupt();
+        return false;
+    }
 
     reinterpret_cast<void (*)(void*)>(stopAsrRecord)(speechManager);
+    // 厂商可能在 stopAsrRecord 返回后才释放音频会话。
+    player.scheduleVoiceRestore(300);
     return true;
 }
 
@@ -310,7 +328,36 @@ bool KeyBoard::stopVoiceInput(QObject* speechManager) {
 
 PEN_HOOK(uint64, _ZN7YGlobal14showSpeechPageEv, uint64 self) {
     if (mod::KeyBoard::getInstance().isStartingVoiceInput()) return 0;
+    // task-14：长按呼出的厂商语音助手页是另一条 ASR 路径（录音由厂商在页面显示时启动，
+    // 不经过 KeyBoard::startVoiceInput）。在页面/录音真正打开之前记录播放现场，
+    // 识别结束由 YSpeechPage.qml + setAsrResult/stopAsrRecord 的边界恢复。
+    mod::filemanager::MusicPlayer::getInstance().rememberVoiceInterrupt();
     return origin(self);
+}
+
+// 需求 5：厂商语音识别把结果写回这里就说明这次会话已经结束 —— 包括用户没有第二次按语音键，
+// 由厂商自己超时/自动结束的路径（那条路不会经过 KeyBoard::stopVoiceInput()）。
+// 先放行原函数（结果注入不能被打断），再排队恢复被 forceStop 打断的播放：
+// 用队列而不是直接调用，避免在厂商的结果回调栈里重入播放/状态机。
+PEN_HOOK(void, _ZN14YSpeechManager12setAsrResultERK7QString, void* self, QString const& result) {
+    origin(self, result);
+    if (result.trimmed().isEmpty()) return; // 起播前清空旧结果的那次调用，不是会话结束
+    mod::filemanager::MusicPlayer::getInstance().scheduleVoiceRestore(300);
+}
+
+// task-14：厂商 ASR 的录音开始/结束是长按语音助手页（以及其它非键盘入口）共同的边界。
+// 与 KeyBoard 的成对调用是幂等的：remember 已有现场时保留最早一份，restore 只生效一次，
+// 所以键盘路径回归不受影响；长按路径则靠这两个 hook 覆盖厂商自己发起的录音。
+PEN_HOOK(void, _ZN14YSpeechManager14startAsrRecordEv, void* self) {
+    mod::filemanager::MusicPlayer::getInstance().rememberVoiceInterrupt();
+    origin(self);
+}
+
+PEN_HOOK(void, _ZN14YSpeechManager13stopAsrRecordEv, void* self) {
+    origin(self);
+    // 厂商 stop 的音频会话收尾（停止采集、释放音频引用）可能是排队的：延迟一拍再恢复，
+    // 避免恢复后被随后到来的清理再次打断。restore 幂等：键盘路径已恢复过就什么都不做。
+    mod::filemanager::MusicPlayer::getInstance().scheduleVoiceRestore(300);
 }
 
 static bool shouldBlockScan() {

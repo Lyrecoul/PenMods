@@ -94,6 +94,15 @@ MusicPlayer::MusicPlayer() : Logger("MusicPlayer") {
         cancelShutdownTimer();
         ScreenManager::getInstance().requestPowerOff();
     });
+    mVoiceRestoreTimer.setSingleShot(true);
+    connect(&mVoiceRestoreTimer, &QTimer::timeout, this, &MusicPlayer::restoreAfterVoiceInterrupt);
+    // 厂商流程漏发结束通知时兜底恢复。
+    mVoiceInterruptGuardTimer.setSingleShot(true);
+    connect(&mVoiceInterruptGuardTimer, &QTimer::timeout, this, [this]() {
+        if (!mVoiceInterrupt.valid) return;
+        warn("语音识别超时仍未收到结束通知，兜底恢复播放");
+        restoreAfterVoiceInterrupt();
+    });
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         qmlRegisterType<LyricClock>("com.github.penuniverse", 1, 0, "LyricClock");
         qmlRegisterType<LyricLineItem>("com.github.penuniverse", 1, 0, "LyricLineItem");
@@ -164,6 +173,8 @@ void MusicPlayer::play(size_t idx, bool showPlayerUi, std::optional<qint64> sele
 
 void MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file, bool showPlayerUi, qint64 resumePosition) {
     mResumeTimer.stop();
+    // 新曲目开始：上一次语音打断留下的现场已经失效（不能再把旧曲目/旧进度恢复回来）。
+    forgetVoiceInterrupt();
     mResumePosition = resumePosition;
     mProgressMedia  = PlaybackProgress::MediaFile::identify(file->absoluteFilePath());
     cancelOnlineLyrics();
@@ -387,6 +398,166 @@ void MusicPlayer::recoverIfPlayFailed() {
         warn("宿主播放未能恢复，重新起播: {}", mCurrentPlaying.mFile->fileName().toStdString());
         _play(mCurrentPlaying.mFile, false, mResumePosition);
     }
+}
+
+// ─────────────── 需求 5：语音识别打断播放后的现场记录 / 恢复 ───────────────
+//
+// 键盘语音识别（厂商 `YSpeechManager::startAsrRecord`，或 PenMods 的 DeepSeek 接管
+// `AsrCapture::start`）在打开麦克风前都会 `YSoundCenter::forceStop()`。这个调用会停掉
+// 与音乐共用的解码器并清理 sound 子进程 —— 录音本身依赖它（厂商唯一已知可行的路径，
+// 见 AudioRecorder），所以不能简单去掉，只能"先记录现场、识别结束再恢复"：
+//
+//  - 绝不删除临时 .mp3 软链接（见 AGENTS.md 的 Music Player Temporary .mp3 Links），
+//    也不在这里停止/清理任何播放进程，只读状态；
+//  - 恢复时优先复用宿主现有实体：补回软链接 + onClickedPlay（其 hook 会走
+//    recoverIfPlayFailed）；只有宿主实体被清空（forceStop 的常见结果）才整首重放并把
+//    进度打回记录位置；
+//  - 恢复失败不会阻塞 UI，最差回到本次修复之前的状态（用户再点一次播放即可）。
+
+void MusicPlayer::rememberVoiceInterrupt() {
+    mVoiceRestoreTimer.stop();
+    if (mVoiceInterrupt.valid) {
+        // 新录音可能在上一次释放音频会话前开始，沿用最初的播放现场。
+        mVoiceInterruptGuardTimer.start();
+        return;
+    }
+
+    auto*         manager  = YPointer<YMediaPlayerManager>::getInstance();
+    const QString hostFile = manager ? hostLocalFile(manager) : QString();
+    const bool    takeOver = mIsTakeOver && !mCurrentPlaying.mIsEnd && mCurrentPlaying.mFile;
+    if (!takeOver && hostFile.isEmpty()) return; // 没有正在进行的播放：不需要记录
+
+    mVoiceInterrupt.valid      = true;
+    mVoiceInterrupt.wasPlaying = isHostPlaying();
+    mVoiceInterrupt.takeOver   = takeOver;
+    mVoiceInterrupt.file       = mCurrentPlaying.mFile;
+    mVoiceInterrupt.hostFile   = hostFile.isEmpty() ? mProgressHostFile : hostFile;
+    mVoiceInterrupt.position =
+        manager ? PEN_CALL(qint64, "_ZNK19YMediaPlayerManager10currentPosEv", void*)(manager) : 0;
+
+    if (mVoiceInterrupt.wasPlaying) saveProgress();
+    // 兜底上限取单次录音的最长时长（115s）+ 识别超时余量；正常结束会提前 stop。
+    mVoiceInterruptGuardTimer.start(150 * 1000);
+    info(
+        "语音识别打断播放：记录现场 file={} pos={} playing={} takeOver={}",
+        mVoiceInterrupt.hostFile.toStdString(),
+        mVoiceInterrupt.position,
+        mVoiceInterrupt.wasPlaying,
+        mVoiceInterrupt.takeOver
+    );
+}
+
+void MusicPlayer::scheduleVoiceRestore(int delayMs) {
+    if (mVoiceInterrupt.valid) mVoiceRestoreTimer.start(delayMs);
+}
+
+void MusicPlayer::forgetVoiceInterrupt() {
+    mVoiceRestoreTimer.stop();
+    mVoiceInterruptGuardTimer.stop();
+    if (!mVoiceInterrupt.valid) return;
+    mVoiceInterrupt = VoiceInterrupt{};
+}
+
+void MusicPlayer::restoreAfterVoiceInterrupt() {
+    mVoiceRestoreTimer.stop();
+    mVoiceInterruptGuardTimer.stop();
+    if (!mVoiceInterrupt.valid) return; // 没有现场：识别没有打断到播放，什么都不做
+
+    const VoiceInterrupt snapshot = mVoiceInterrupt;
+    mVoiceInterrupt               = VoiceInterrupt{};
+    _recoverInterruptedPlayback(snapshot);
+}
+
+void MusicPlayer::_recoverInterruptedPlayback(const VoiceInterrupt& snapshot) {
+    auto* manager = YPointer<YMediaPlayerManager>::getInstance();
+    if (!manager) return;
+
+    const bool&     wasPlaying = snapshot.wasPlaying;
+    const bool&     takeOver   = snapshot.takeOver;
+    const PlayFile& file       = snapshot.file;
+    const QString&  hostFile   = snapshot.hostFile;
+    const qint64&   position   = snapshot.position;
+
+    // 扫描暂停期间不动播放：那是用户/扫描流程主动暂停的，恢复会打乱扫描保护。
+    if (mPausedByScan) {
+        info("语音识别结束：当前处于扫描暂停，不恢复播放");
+        return;
+    }
+    // 识别期间用户自己结束了播放（stop()/QML 释放）：尊重用户操作，不恢复。
+    if (takeOver && (mCurrentPlaying.mIsEnd || !mCurrentPlaying.mFile)) {
+        info("语音识别结束：播放会话已被用户结束，不恢复");
+        return;
+    }
+    // 本来就没在播（暂停/停止）：保持暂停，只把临时软链接补回来，
+    // 避免之后按播放键时宿主 fileExists 失败、变成"按了没反应"。
+    if (!wasPlaying) {
+        if (repairTempAudioLink()) debug("语音识别结束：已补回临时软链接（保持暂停）");
+        info("语音识别结束：播放本来已暂停，保持暂停");
+        return;
+    }
+
+    repairTempAudioLink();
+    const QString hostNow = hostLocalFile(manager);
+    if (hostNow.isEmpty()) {
+        // forceStop 把宿主的媒体实体一起清掉了：只能整首重放，再由 mResumeTimer 打到记录位置。
+        if (takeOver && file) {
+            warn("语音识别结束：宿主播放实体已被清理，按记录进度重新起播");
+            _play(file, false, position);
+        } else {
+            info("语音识别结束：宿主已无播放实体，无可恢复");
+        }
+        return;
+    }
+    if (hostNow != hostFile) {
+        // 宿主已经换成别的曲目：用户的选择优先，不覆盖。
+        info("语音识别结束：宿主当前媒体已变化，不恢复旧曲目");
+        return;
+    }
+
+    const bool playing = _resumeHostPlayback(hostFile, position);
+    if (!playing && takeOver && file) {
+        warn("语音识别结束：宿主播放未能恢复，整首重放并跳回记录进度");
+        _play(file, false, position);
+        return;
+    }
+    if (playing) {
+        mProgressTimer.start();
+        info("语音识别结束：播放已恢复 pos={}", position);
+    }
+}
+
+bool MusicPlayer::_resumeHostPlayback(const QString& hostFile, qint64 position) {
+    Q_UNUSED(hostFile);
+    auto* manager = YPointer<YMediaPlayerManager>::getInstance();
+    if (!manager) return false;
+    auto* soundCenter = YPointer<YSoundCenter>::getInstance();
+
+    if (!isHostPlaying()) {
+        // 暂停态：onClickedPlay 的 hook 里就是 recoverIfPlayFailed()，软链接缺失会先补链。
+        PEN_CALL(void, "_ZN19YMediaPlayerManager13onClickedPlayEv", void*)(manager);
+    } else if (!hostOwnsDecoder(soundCenter)) {
+        // forceStop 之后宿主 playState 可能还停在 PLAYING（旧序列号），但解码器已经被清掉：
+        // 先走一次厂商自己的暂停，让状态机和序列号对齐，再正常起播。
+        info("语音识别结束：宿主状态为 PLAYING 但解码器已失效，先暂停再起播");
+        PEN_CALL(void, "_ZN19YMediaPlayerManager14onClickedPauseEv", void*)(manager);
+        PEN_CALL(void, "_ZN19YMediaPlayerManager13onClickedPlayEv", void*)(manager);
+    }
+
+    if (!isHostPlaying()) return false;
+
+    // 进度恢复：正常暂停→播放会保留 currentPos；只有解码器从 0 重新起播时才需要跳回。
+    if (position > 0) {
+        const auto current = PEN_CALL(qint64, "_ZNK19YMediaPlayerManager10currentPosEv", void*)(manager);
+        if (current < position - 3000) {
+            const auto duration = PEN_CALL(qint64, "_ZNK19YMediaPlayerManager8durationEv", void*)(manager);
+            if (duration <= 0 || position < duration) {
+                seekToPosition(position);
+                // 快进/快退槽位会 suspend 播放，需要再点一次播放让解码器应用新位置。
+                if (!isHostPlaying()) PEN_CALL(void, "_ZN19YMediaPlayerManager13onClickedPlayEv", void*)(manager);
+            }
+        }
+    }
+    return isHostPlaying();
 }
 
 void MusicPlayer::clickNext(bool showPlayerUi) {

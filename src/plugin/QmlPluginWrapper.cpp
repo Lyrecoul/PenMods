@@ -28,10 +28,14 @@ QJsonObject QmlPluginWrapper::getPluginInfo(int index) {
     // UI 开关状态绑定到 isEnabled (偏好)，但如果 isLoaded 为 false 且 isEnabled 为 true，UI 应该知道出错了
     obj["enabled"] = plugin.isEnabled;
     obj["loaded"]  = plugin.isLoaded;
+    obj["locked"]  = plugin.isLocked;
     obj["icon"]    = plugin.icon.isEmpty() ? "settings/plugin" : plugin.icon;
 
-    // 转换路径为 URL 格式供 QML 使用
-    obj["mainQmlUrl"] = QUrl::fromLocalFile(plugin.mainQml).toString();
+    // 已上锁的插件通过密码校验后，用 getPluginMainQml() 单独获取入口。
+    if (plugin.isLocked)
+        obj["mainQmlUrl"] = QString();
+    else
+        obj["mainQmlUrl"] = QUrl::fromLocalFile(plugin.mainQml).toString();
 
     return obj;
 }
@@ -49,6 +53,30 @@ void QmlPluginWrapper::uninstallPlugin(const QString& pluginName) {
 
 void QmlPluginWrapper::requestPluginList() {
     m_pluginManager->scanAndLoadAll();
+}
+
+bool QmlPluginWrapper::hasLockerPassword() const { return m_pluginManager->hasLockerPassword(); }
+
+bool QmlPluginWrapper::isPluginLocked(const QString& pluginName) const {
+    return m_pluginManager->isPluginLocked(resolvePluginId(pluginName));
+}
+
+int QmlPluginWrapper::pluginOpenState(const QString& pluginName) const {
+    return m_pluginManager->pluginOpenState(resolvePluginId(pluginName));
+}
+
+int QmlPluginWrapper::verifyPluginPassword(const QString& pluginName, const QString& password) {
+    return m_pluginManager->verifyPluginPassword(resolvePluginId(pluginName), password);
+}
+
+int QmlPluginWrapper::setPluginLocked(const QString& pluginName, bool locked, const QString& password) {
+    // 成功时 PluginManager 会发 pluginsChanged（已在构造函数里转发成 pluginListUpdated），
+    // 这里不再重复发一次，避免列表被连续重建两遍。
+    return m_pluginManager->setPluginLocked(resolvePluginId(pluginName), locked, password);
+}
+
+QString QmlPluginWrapper::getPluginMainQml(const QString& pluginName) {
+    return m_pluginManager->getPluginMainQml(resolvePluginId(pluginName));
 }
 
 void QmlPluginWrapper::onPluginsChanged() {

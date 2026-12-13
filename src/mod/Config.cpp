@@ -121,9 +121,17 @@ Config::Config() : Logger("Config") {
             {"auto_detect", true},
             {"handle_volume", true}
         }},
+        // 已配对蓝牙耳机的主动重连：BlueZ 5.x 不会为主机侧经典（BR/EDR）耳机主动发起
+        // 连接，只能在 UI 就绪后按配对记录调 Device1.Connect()。false 完全关闭该行为。
+        {"bt", {
+            {"auto_reconnect", true}
+        }},
         {"locker", {
             {"enabled", false},
             {"password", "abcd"},
+            // 用户是否主动设置过密码：出厂默认 "abcd" 不算设置过，插件单锁等场景据此
+            // 提示“请先在 设置-安全 中设置密码”；旧配置没有该键时按密码是否仍为 "abcd" 回退判断。
+            {"password_set", false},
             {"scene", {
                 {"screen_on", false},
                 {"restart", true},
@@ -184,6 +192,12 @@ Config::Config() : Logger("Config") {
             {"speech_assistant", false},
             {"streaming", true},
             {"bubble_render_mode", "full"},
+            // 简洁/详细对话模式：简洁模式把连续的“思考 + 工具调用”折叠成一行，
+            // 只影响展示层，不改变会话存储与请求内容。旧配置没有这个 key 时按详细模式。
+            {"compact_mode", false},
+            // 工具调用总开关：关闭后本次会话不再向模型提供任何工具（搜索/Shell 等），
+            // 只影响后续请求，不影响已经产生的历史消息。
+            {"tools_enabled", true},
             {"models", json::array({
                 json{
                     {"id",          "deepseek-flash"},

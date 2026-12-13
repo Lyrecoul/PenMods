@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <QElapsedTimer>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -30,6 +31,7 @@
 using json = nlohmann::json;
 
 #include "chatbot/ContextBudget.h"
+#include "chatbot/PromptPrefix.h"
 #include "common/service/Logger.h"
 #include "shell/ShellCommandPolicy.h"
 
@@ -108,6 +110,25 @@ class ChatBot : public QObject, public Singleton<ChatBot>, private Logger {
         int autoTitleFrequency READ getAutoTitleFrequency WRITE setAutoTitleFrequency NOTIFY autoTitleSettingsChanged
     )
     Q_PROPERTY(QVariantMap apiCacheStats READ getApiCacheStats NOTIFY apiCacheStatsChanged)
+
+    // 工具调用总开关（持久化 ai.tools_enabled，默认 true）。关闭后不再向模型声明任何工具，
+    // 并且拒绝之后新到的工具调用；已经产生的历史消息与工具卡片保持原样。
+    Q_PROPERTY(bool toolsEnabled READ getToolsEnabled WRITE setToolsEnabled NOTIFY toolsEnabledChanged)
+    // 当前活动模型的 reasoning effort，值域与模型设置页一致：
+    // ""（默认）| none（关闭）| minimal（极低）| low（低）| medium（中）| high（高）| xhigh（极高）。
+    // 写入后落盘到当前活动模型配置。
+    Q_PROPERTY(
+        QString reasoningEffort READ getReasoningEffort WRITE setReasoningEffort NOTIFY reasoningEffortChanged
+    )
+    // 本轮请求/响应的 token 统计：per-request 字段每次请求重置，total* 在进程内累计。
+    // tokPerSec 用输出 token / 生成耗时；contextTokens 是最近一次请求的上下文占用。
+    Q_PROPERTY(QVariantMap usageStats READ getUsageStats NOTIFY usageStatsChanged)
+    // OpenAI 协议通用余额：DeepSeek 官方用 GET /user/balance，其它 endpoint 从 baseUrl 推断。
+    // 未获取到时 balanceText 为“未获取到”；失败静默，不打印密钥与响应体。
+    Q_PROPERTY(QString balanceText READ getBalanceText NOTIFY balanceChanged)
+    Q_PROPERTY(bool balanceLoading READ getBalanceLoading NOTIFY balanceChanged)
+    // 简洁/详细对话模式（持久化 ai.compact_mode，默认 false）。只做存储与通知，展示逻辑在 QML。
+    Q_PROPERTY(bool compactMode READ getCompactMode WRITE setCompactMode NOTIFY compactModeChanged)
 
     // 当前活动模型的能力标志（只读，随模型切换更新）
     Q_PROPERTY(bool capText READ getCapText NOTIFY activeModelCapabilitiesChanged)
@@ -283,6 +304,18 @@ public:
     QVariantList getToolStates() const;
     QVariantMap  getApiCacheStats() const;
 
+    // 助手偏好（工具开关 / 简洁模式 / reasoning effort）与余额、用量统计
+    bool        getToolsEnabled() const { return m_toolsEnabled; }
+    void        setToolsEnabled(bool enabled);
+    QString     getReasoningEffort() const { return m_reasoningEffort; }
+    void        setReasoningEffort(const QString& effort);
+    QVariantMap getUsageStats() const;
+    Q_INVOKABLE void refreshBalance();
+    QString     getBalanceText() const { return m_balanceText; }
+    bool        getBalanceLoading() const { return m_balanceLoading; }
+    bool        getCompactMode() const { return m_compactMode; }
+    void        setCompactMode(bool compact);
+
     bool getCapText() const { return m_capText; }
     bool getCapVision() const { return m_capVision; }
     bool getCapPdf() const;
@@ -365,6 +398,11 @@ signals:
     void isStreamingChanged();
     void messagesChanged();
     void apiCacheStatsChanged();
+    void toolsEnabledChanged();
+    void reasoningEffortChanged();
+    void usageStatsChanged();
+    void balanceChanged();
+    void compactModeChanged();
     void modelsChanged();
     void promptsChanged();
     void autoTitleSettingsChanged();
@@ -466,6 +504,10 @@ private:
 
     QVector<MessageData>&       currentMessages();
     const QVector<MessageData>& currentMessages() const;
+    // 会话历史不设条数上限：旧版的 MAX_HISTORY_SIZE = 100 与十几处 removeFirst() 已在
+    // 04878a7（按 token 压缩上下文）里删除。超过模型上下文时只压缩"发出去的请求体"
+    // （ContextBudget::prepareContext），session.messages 始终保留完整历史；保存/加载
+    // 也不得按条数截断。历史列表里的对话数由 getSessions() 按实际对话消息统计。
 
     // 会话管理
     QMap<QString, SessionData> m_sessions;
@@ -529,6 +571,8 @@ private:
     void requestContextSummary(const std::shared_ptr<ContextRequest>& request);
     void handleContextSummaryFailure(const ContextRequest& request);
     void sendApiRequest(const QJsonObject& body, int seq, bool restrictRedirect, bool nativeTitle);
+    // 前缀指纹诊断（只写日志）：逐条比较与上一次请求的短哈希，指出缓存前缀能复用多少。
+    void logCachePrefix(const QJsonObject& requestBody);
     void       handleNetworkReply(QNetworkReply* reply, bool isStream);
     void       finishStream(bool success);
     void       emitContentChunk(const QString& content);
@@ -537,10 +581,17 @@ private:
     void       flushEmbeddedContent();
     void       reclassifyFinalAnswer();
     QJsonArray buildApiMessagesFromHistory();
-    void       recordApiUsage(const QJsonObject& usage);
+    // 流式网关可能在每个 chunk 里都带 usage（且中途的值是临时的）：先暂存最新快照，
+    // 等本轮请求成功完成后再一次性提交，避免界面在生成中跳动或只累计第一份临时值。
+    void       stageApiUsage(const QJsonObject& usage);
+    void       commitApiUsage();
     bool       usesResponsesApi() const;
     QJsonArray messagesToResponsesInput(const QJsonArray& messages) const;
     void       abortActiveReplies();
+    // 除余额查询/标题请求外的前台回复（用于会话切换与工具状态展示）。
+    bool hasForegroundReplies() const;
+    // 取消在途余额查询并清空展示；账号（endpoint/key）变化时调用。
+    void invalidateBalance();
     // 重读 ai 配置（供 reloadConfig/resetService 复用；不新增 connect，不构造第二个 ChatBot）
     void applyAiConfigReload();
 
@@ -559,6 +610,52 @@ private:
     quint64            m_totalCachedTokens = 0;
     quint64            m_lastInputTokens   = 0;
     quint64            m_lastCachedTokens  = 0;
+
+    // 发送前本地清洗/校验的统计与"历史结构摘要"。只用于 400 时打日志定位问题：
+    // 只有条数、工具调用数、协议、模型 id 与 payload 字节数，绝不含密钥或消息正文。
+    int     m_lastSanitizeRepairs = 0;
+    QString m_lastRequestFacts;
+
+    // 缓存前缀诊断：逐条比较与上一次请求的短哈希，只用于日志（不改动请求内容）。
+    // 缓存只在"与上次请求字节一致的前缀"上命中，命中率异常时要靠它指出从第几条开始失效。
+    PromptPrefixTracker m_prefixTracker;
+    // 压缩后重建前缀属于预期（摘要文本必然变化），日志降级为 info，不当成异常告警。
+    bool m_prefixRewriteExpected = false;
+
+    // 工具调用总开关（ai.tools_enabled）与简洁模式（ai.compact_mode）：只影响后续请求/展示，
+    // 都不改动已有会话历史。
+    bool m_toolsEnabled = true;
+    bool m_compactMode  = false;
+
+    // 用量统计按“当前会话”语义：每个会话各记各的，usageStats 只暴露当前会话。
+    // last* 是最近一次已完成请求的值（生成过程中保持上一轮，拿到 usage 才更新，界面不会
+    // 在生成中跳成 0）；session* 是该会话累计。耗时用单调时钟，tokPerSec 不受系统时间影响。
+    struct SessionUsage {
+        quint64 lastInputTokens     = 0;
+        quint64 lastOutputTokens    = 0;
+        quint64 lastCachedTokens    = 0;
+        quint64 lastCacheHitTokens  = 0;
+        quint64 lastCacheMissTokens = 0;
+        quint64 lastContextTokens   = 0;
+        quint64 sessionInputTokens  = 0;
+        quint64 sessionOutputTokens = 0;
+        quint64 sessionCachedTokens = 0;
+        double  tokPerSec           = 0.0;
+        qint64  lastDurationMs      = 0;
+    };
+    QHash<QString, SessionUsage> m_sessionUsage;
+    // 有的网关每个 chunk 都带 usage：只暂存最新快照，成功完成时提交一次。
+    QJsonObject   m_pendingUsage;
+    bool          m_usageCommitted = false;
+    QElapsedTimer m_requestTimer;
+    qint64        m_firstTokenMs = -1; // 首个内容/思维链 chunk 的到达时间，-1 表示还没到
+
+    // 余额查询（异步、静默失败）。文本只在 UI 展示，不写日志。
+    QString        m_balanceText    = QStringLiteral("未获取到");
+    bool           m_balanceLoading = false;
+    QNetworkReply* m_balanceReply   = nullptr;
+    // 在途请求对应的 endpoint + key；账号切换后旧结果不再发布。
+    QString        m_balanceReplyKey;
 
     // 多模型管理
     json m_modelsData;
@@ -596,6 +693,17 @@ private:
     QString m_searchTavilyDepth = "advanced";
     QString m_searchDeepseekKey;
     QString m_searchDeepseekBaseUrl = "https://api.deepseek.com";
+
+    // 工具总开关 / 简洁模式：读 ai.tools_enabled、ai.compact_mode；写回配置时只覆盖这两个 key。
+    void initAssistantPreferences();
+    void persistAssistantPreferences();
+    // 工具总开关关闭后到达的调用统一步骤：写失败结果、修 id、结束本轮工具卡片并继续对话。
+    void rejectDisabledToolCalls(QJsonArray& calls, const QString& reason);
+    // 余额查询：endpoint 推断、响应格式化（不含日志输出）。
+    QString balanceEndpoint() const;
+    QString formatBalance(const QByteArray& body) const;
+    // 记录首个内容/思维链 chunk 的到达时刻，供 tokPerSec 用（只算生成阶段）。
+    void noteFirstToken();
 
     void    initSearch();
     void    saveSearchConfig();

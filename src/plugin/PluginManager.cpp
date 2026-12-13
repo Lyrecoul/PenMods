@@ -2,6 +2,7 @@
 #include "PluginSDK.h"
 #include "QmlPluginWrapper.h"
 #include "common/Event.h"
+#include "locker/Locker.h"
 #include "media/MediaSession.h"
 #include <QDir>
 #include <QFile>
@@ -11,6 +12,7 @@
 #include <QLibrary>
 #include <QQmlContext>
 #include <QQuickView>
+#include <QUrl>
 
 namespace mod {
 
@@ -106,6 +108,7 @@ void PluginManager::scanAndLoadAll() {
         if (parseMetadata(fullPath, info)) {
             QFile disabledFlag(fullPath + "/.disabled");
             QFile loadingFlag(fullPath + "/.loading");
+            QFile lockedFlag(fullPath + "/.locked");
 
             // --- 崩溃自愈 ---
             if (loadingFlag.exists()) {
@@ -117,11 +120,15 @@ void PluginManager::scanAndLoadAll() {
                 info.isEnabled = !disabledFlag.exists();
             }
 
+            // 单个插件锁：没有 .locked 文件 = 未上锁（兼容旧版本数据）
+            info.isLocked = lockedFlag.exists();
+
             spdlog::info(
-                "Found plugin: {} (ID: {}, Enabled: {})",
+                "Found plugin: {} (ID: {}, Enabled: {}, Locked: {})",
                 info.name.toStdString(),
                 info.id.toStdString(),
-                info.isEnabled
+                info.isEnabled,
+                info.isLocked
             );
 
             if (info.isEnabled && !info.mainSo.isEmpty()) {
@@ -143,6 +150,14 @@ void PluginManager::scanAndLoadAll() {
     }
 
     m_scanning = false;
+
+    // 插件移除后，丢弃尚未使用的入口授权。
+    for (auto it = m_pluginOpenGrants.begin(); it != m_pluginOpenGrants.end();) {
+        if (findPlugin(*it))
+            ++it;
+        else
+            it = m_pluginOpenGrants.erase(it);
+    }
 
     emit pluginsChanged();
 }
@@ -314,11 +329,107 @@ bool PluginManager::togglePlugin(QString pluginId, bool enable) {
     return false;
 }
 
-QString PluginManager::getPluginMainQml(const QString& pluginId) {
-    for (const auto& plugin : m_plugins) {
-        if (plugin.id == pluginId) return plugin.mainQml;
+// ------------------------------------------------------------------
+// 单个插件锁
+// ------------------------------------------------------------------
+
+PluginInfo* PluginManager::findPlugin(const QString& pluginId) {
+    for (auto& plugin : m_plugins)
+        if (plugin.id == pluginId) return &plugin;
+    return nullptr;
+}
+
+const PluginInfo* PluginManager::findPlugin(const QString& pluginId) const {
+    for (const auto& plugin : m_plugins)
+        if (plugin.id == pluginId) return &plugin;
+    return nullptr;
+}
+
+QString PluginManager::lockedFlagPath(const PluginInfo& info) { return info.path + "/.locked"; }
+
+bool PluginManager::isPluginLocked(const QString& pluginId) const {
+    const PluginInfo* plugin = findPlugin(pluginId);
+    return plugin && plugin->isLocked;
+}
+
+bool PluginManager::hasLockerPassword() const { return Locker::getInstance().hasPassword(); }
+
+int PluginManager::setPluginLocked(const QString& pluginId, bool locked, const QString& password) {
+    PluginInfo* plugin = findPlugin(pluginId);
+    if (!plugin) return PluginLockNotFound;
+
+    auto&         locker   = Locker::getInstance();
+    const QString flagPath = lockedFlagPath(*plugin);
+
+    if (locked) {
+        if (!locker.hasPassword()) return PluginLockNoPassword;
+        if (!locker.verifyPassword(password)) return PluginLockWrongPassword;
+
+        if (!plugin->isLocked) {
+            QFile flag(flagPath);
+            if (!flag.open(QIODevice::WriteOnly)) {
+                spdlog::error("Cannot create .locked flag for plugin {}", plugin->id.toStdString());
+                return PluginLockIoError;
+            }
+            flag.close();
+            plugin->isLocked = true;
+            spdlog::info("Plugin {} locked.", plugin->id.toStdString());
+        }
+
+        // 重新上锁时撤销尚未使用的入口授权。
+        m_pluginOpenGrants.remove(plugin->id);
+        emit pluginsChanged();
+        return PluginLockOk;
     }
-    return "";
+
+    // 解锁同样要求密码校验；未设置密码时锁本身无法被打开，留着只会把插件永久锁死，
+    // 所以这种情况允许直接解除（此时也没有可被冒用的密码）。
+    if (plugin->isLocked) {
+        if (locker.hasPassword() && !locker.verifyPassword(password)) return PluginLockWrongPassword;
+        if (QFile::exists(flagPath) && !QFile::remove(flagPath)) {
+            spdlog::error("Cannot remove .locked flag for plugin {}", plugin->id.toStdString());
+            return PluginLockIoError;
+        }
+        plugin->isLocked = false;
+        spdlog::info("Plugin {} unlocked.", plugin->id.toStdString());
+    }
+
+    m_pluginOpenGrants.remove(plugin->id);
+    emit pluginsChanged();
+    return PluginLockOk;
+}
+
+int PluginManager::pluginOpenState(const QString& pluginId) const {
+    const PluginInfo* plugin = findPlugin(pluginId);
+    if (!plugin) return PluginOpenNotFound;
+    if (!plugin->isLocked) return PluginOpenReady;
+    // 已上锁但用户从未设置过密码：提示去 设置-安全 设置，不能凭出厂默认密码打开
+    if (!Locker::getInstance().hasPassword()) return PluginOpenNoPassword;
+    return PluginOpenNeedsPassword;
+}
+
+int PluginManager::verifyPluginPassword(const QString& pluginId, const QString& password) {
+    PluginInfo* plugin = findPlugin(pluginId);
+    if (!plugin) return PluginLockNotFound;
+
+    auto& locker = Locker::getInstance();
+    if (!locker.hasPassword()) return PluginLockNoPassword;
+    if (!locker.verifyPassword(password)) return PluginLockWrongPassword;
+
+    if (plugin->isLocked) m_pluginOpenGrants.insert(plugin->id);
+    return PluginLockOk;
+}
+
+QString PluginManager::getPluginMainQml(const QString& pluginId) {
+    const PluginInfo* plugin = findPlugin(pluginId);
+    if (!plugin) return QString();
+    // 创建失败、取消或关闭页面后，再次获取入口仍需重新校验密码。
+    if (plugin->isLocked && !m_pluginOpenGrants.remove(plugin->id)) return QString();
+    // 必须返回 file:// URL 而不是本地绝对路径：QML 里 YDynamicPageStack.show() 会把以 "/"
+    // 开头的字符串当"绝对 URL"原样交给 Qt.createComponent()，组件基址是 qrc:/，于是
+    // "/userdisk/..." 被解析成 "qrc:/userdisk/..."，createComponent 直接 Error，页面永远打不开
+    // （表现为输对密码也没反应）。QUrl::fromLocalFile 给出 YDynamicPageStack 能识别的 file: URL。
+    return QUrl::fromLocalFile(plugin->mainQml).toString();
 }
 
 bool PluginManager::uninstallPlugin(QString pluginId) {
@@ -326,6 +437,7 @@ bool PluginManager::uninstallPlugin(QString pluginId) {
         if (it->id == pluginId) {
             if (it->isEnabled) togglePlugin(pluginId, false);
             unloadSo(pluginId);
+            m_pluginOpenGrants.remove(pluginId);
 
             QDir pluginDir(it->path);
             if (pluginDir.exists()) {

@@ -567,6 +567,49 @@ private:
     quint64            m_lastInputTokens   = 0;
     quint64            m_lastCachedTokens  = 0;
 
+    // 发送前本地清洗/校验的统计与"历史结构摘要"。只用于 400 时打日志定位问题：
+    // 只有条数、工具调用数、协议、模型 id 与 payload 字节数，绝不含密钥或消息正文。
+    int     m_lastSanitizeRepairs = 0;
+    QString m_lastRequestFacts;
+
+    // 缓存前缀诊断：逐条比较与上一次请求的短哈希，只用于日志（不改动请求内容）。
+    // 缓存只在"与上次请求字节一致的前缀"上命中，命中率异常时要靠它指出从第几条开始失效。
+    PromptPrefixTracker m_prefixTracker;
+    // 压缩后重建前缀属于预期（摘要文本必然变化），日志降级为 info，不当成异常告警。
+    bool m_prefixRewriteExpected = false;
+
+    // 工具调用总开关（ai.tools_enabled）与简洁模式（ai.compact_mode）：只影响后续请求/展示，
+    // 都不改动已有会话历史。
+    bool m_toolsEnabled = true;
+    bool m_compactMode  = false;
+
+    // 用量统计按“当前会话”语义：每个会话各记各的，usageStats 只暴露当前会话。
+    // last* 是最近一次已完成请求的值（生成过程中保持上一轮，拿到 usage 才更新，界面不会
+    // 在生成中跳成 0）；session* 是该会话累计。耗时用单调时钟，tokPerSec 不受系统时间影响。
+    struct SessionUsage {
+        quint64 lastInputTokens     = 0;
+        quint64 lastOutputTokens    = 0;
+        quint64 lastCachedTokens    = 0;
+        quint64 lastCacheHitTokens  = 0;
+        quint64 lastCacheMissTokens = 0;
+        quint64 lastContextTokens   = 0;
+        quint64 sessionInputTokens  = 0;
+        quint64 sessionOutputTokens = 0;
+        quint64 sessionCachedTokens = 0;
+        double  tokPerSec           = 0.0;
+        qint64  lastDurationMs      = 0;
+    };
+    QHash<QString, SessionUsage> m_sessionUsage;
+    // 有的网关每个 chunk 都带 usage：会话累计只加一次，last* 仍取最后一次的值。
+    bool          m_usageRequestRecorded = false;
+    QElapsedTimer m_requestTimer;
+    qint64        m_firstTokenMs = -1; // 首个内容/思维链 chunk 的到达时间，-1 表示还没到
+
+    // 余额查询（异步、静默失败）。文本只在 UI 展示，不写日志。
+    QString        m_balanceText    = QStringLiteral("未获取到");
+    bool           m_balanceLoading = false;
+    QNetworkReply* m_balanceReply   = nullptr;
+
     // 多模型管理
     json m_modelsData;
 

@@ -698,7 +698,6 @@ private:
     // 工具（Shell）总开关 / 简洁模式：读 ai.tools_enabled、ai.compact_mode；写回配置时只覆盖这两个 key。
     void initAssistantPreferences();
     void persistAssistantPreferences();
-    // 工具总开关关闭后到达的调用统一步骤：写失败结果、修 id、结束本轮工具卡片并继续对话。
     // 余额查询：endpoint 推断、响应格式化（不含日志输出）。
     QString balanceEndpoint() const;
     QString formatBalance(const QByteArray& body) const;

@@ -4157,13 +4157,19 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
             requestBody.remove(QStringLiteral("tool_choice"));
         } else {
             requestBody[QStringLiteral("tools")] = filtered;
+            const auto choice = requestBody.value(QStringLiteral("tool_choice")).toObject();
+            if (choice.value(QStringLiteral("name")).toString() == QLatin1String("shell_exec")
+                || choice.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString()
+                       == QLatin1String("shell_exec")) {
+                requestBody.remove(QStringLiteral("tool_choice"));
+            }
         }
     }
 
     // 注入本地函数工具和服务端工具。
     // DeepSeek 适配下服务端联网由 deepseek_web_search/deepseek_read_url 承担，
     // 官方明确不允许它们与 web_search / image_generation 同时声明，所以这几种组合互斥。
-    if (searchToolAvailable() || (m_capToolCall && m_shellToolEnabled)
+    if (searchToolAvailable() || (m_toolsEnabled && m_capToolCall && m_shellToolEnabled)
         || (!deepseekAdapter && getNativeSearchActive() && m_nativeSearchEnabled)
         || (!deepseekAdapter && usesResponsesApi() && m_capImageGeneration)
         || (deepseekAdapter && (m_capNativeWebTools || m_capReadUrl))) {
@@ -7624,9 +7630,6 @@ void ChatBot::injectToolDefinitions(QJsonObject& requestBody) {
     }
 }
 
-// 工具总开关关闭后到达的工具调用：修好 id、建卡片、写入明确失败结果，然后立刻带着这些
-// 结果继续对话。这样历史里不会留下悬空的 tool_calls（那才是 400 的来源），也不会执行
-// 任何工具；已有消息与工具卡片不受影响。
 void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
     if (m_cancelled) return;
     const auto doc = QJsonDocument::fromJson(toolCallsJson.toUtf8());

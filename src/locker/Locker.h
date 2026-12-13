@@ -31,6 +31,17 @@ public:
 
     Q_INVOKABLE bool authorize(const QString& scene, const QString& password = {}) const;
 
+    /**
+     * 用户是否真的设置过密码。
+     *
+     * 出厂默认密码 "abcd" 不算"已设置"：插件锁不能让一个所有人都知道的默认值来保护。
+     * 老配置没有 password_set 字段时，密码不是默认值就认为用户设置过（升级兼容）。
+     */
+    Q_INVOKABLE bool hasPassword() const;
+
+    /** 校验密码（只在 C++ 里比较，不经过 QML，也不记录明文）。未设置密码时恒为 false。 */
+    Q_INVOKABLE bool verifyPassword(const QString& password) const;
+
 signals:
 
     void passwordChanged();
@@ -48,6 +59,7 @@ private:
 
     QString mPassword;
     bool    mEnabled;
+    bool    mPasswordSet = false;
 };
 
 } // namespace mod

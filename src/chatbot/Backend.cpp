@@ -6003,10 +6003,20 @@ void ChatBot::completedRound() {
     auto& session = m_sessions[m_currentSessionId];
     if (session.messages.isEmpty()) return;
     const auto& answer = session.messages.last();
+    // “完成一轮”的严格口径：用户发了一条消息，且这一轮以最终 assistant 回答结束。
+    // 工具续轮（assistant 只带 tool_calls）不算；同一轮里完成回调可能来多次，靠下面按
+    // user messageId 的 completedUserIds 去重——模型多调几次工具、多说几句话都不会多计一轮。
     if (answer.role != "assistant" || answer.messageId != m_responseMessageId
         || (!answer.toolCallsJson.isEmpty() && answer.toolCallsJson != "[]")
         || (answer.content.isEmpty() && answer.parts.isEmpty()))
         return;
+    // 工具结果还没提交（批处理未 flush）说明这一轮没结束，不能计轮。
+    if (!m_toolCallBatch.isEmpty()) return;
+    for (const auto& value : m_responseToolStates) {
+        const auto state = value.toMap();
+        // 服务端工具由模型侧执行，最终回答到达时状态可能仍是 running，不参与判定。
+        if (!state.value("server").toBool() && !toolTerminal(state.value("state").toString())) return;
+    }
     QString userId;
     for (auto it = session.messages.crbegin(); it != session.messages.crend(); ++it) {
         if (it->role == "user") {
@@ -6014,7 +6024,18 @@ void ChatBot::completedRound() {
             break;
         }
     }
-    if (userId.isEmpty() || session.completedUserIds.contains(userId)) return;
+    if (userId.isEmpty()) {
+        debug("Round not counted: session={} 找不到用户消息", m_currentSessionId.toStdString());
+        return;
+    }
+    if (session.completedUserIds.contains(userId)) {
+        debug(
+            "Round not counted: session={} 该用户消息已计过轮次 (user={})",
+            m_currentSessionId.toStdString(),
+            userId.toStdString()
+        );
+        return;
+    }
     session.completedUserIds.insert(userId);
     session.lastCompletedUserId = userId;
     ++session.completedRounds;
@@ -6042,8 +6063,13 @@ void ChatBot::completedRound() {
     saveSessions();
     const auto id  = m_currentSessionId;
     const int  seq = m_requestSeq;
-    info("Auto-title round completed: session={}, round={}, user={}", id.toStdString(), session.completedRounds,
-         userId.toStdString());
+    info(
+        "Round completed: session={}, round={}, frequency={}, user={}",
+        id.toStdString(),
+        session.completedRounds,
+        getAutoTitleFrequency(),
+        userId.toStdString()
+    );
     QTimer::singleShot(0, this, [this, id, seq] { requestAutoTitle(id, seq); });
 }
 
@@ -6060,9 +6086,28 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
     auto&     session   = m_sessions[sessionId];
     const int round     = session.completedRounds;
     const int frequency = getAutoTitleFrequency();
-    if (session.manualTitle || round <= session.titleAttemptRound
-        || (frequency == 0 ? round != 1 : round % frequency != 0))
+    const int attempt   = session.titleAttemptRound;
+    // 刷新条件只看“用户与 AI 完成了几轮互动”：frequency == 0 表示只在首轮生成，
+    // 否则第 frequency、2*frequency… 轮刷新；且同一轮只尝试一次（attempt 兜住失败重试）。
+    const bool due = frequency == 0 ? round == 1 : (round > 0 && round % frequency == 0);
+    if (session.manualTitle || round <= attempt || !due) {
+        debug(
+            "Auto-title skipped: session={}, round={}, frequency={}, attempt={}, manualTitle={}",
+            sessionId.toStdString(),
+            round,
+            frequency,
+            attempt,
+            session.manualTitle
+        );
         return;
+    }
+    info(
+        "Auto-title due: session={}, round={}, frequency={}, attempt={}",
+        sessionId.toStdString(),
+        round,
+        frequency,
+        attempt
+    );
     const auto modelId = getAutoTitleModelId().toStdString();
     json       model;
     for (const auto& candidate : m_modelsData["models"])
@@ -6082,21 +6127,44 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
         return;
     }
 
-    // Plain text only: never resolve attachments or copy inline image/audio payloads.
-    QString transcript;
-    for (const auto& message : session.messages) {
-        if (message.role != "user" && message.role != "assistant") continue;
-        if (!message.toolCallsJson.isEmpty() && message.toolCallsJson != "[]") continue;
+    // 标题只需要“用户问什么 + 助手答什么”：整段历史（尤其工具结果）既费 token，又容易
+    // 把话题带偏。这里只取首条用户输入、最近一条用户输入、本轮最终回答，各自截断，
+    // 总长控制在 ~1200 字符以内（纯文本、不含附件内容）。
+    const auto extractText = [](const MessageData& message) {
         QString text = message.content;
         for (const auto& part : message.parts)
-            if (part.type == "text") text += "\n" + part.text;
-        if (text.contains("data:", Qt::CaseInsensitive) || text.contains("base64", Qt::CaseInsensitive)) continue;
-        transcript += message.role + ": " + text.left(1024) + "\n";
-        if (transcript.size() > 8000) transcript = transcript.right(8000);
+            if (part.type == "text") text += QLatin1Char('\n') + part.text;
+        // data:/base64 是机器载荷（历史里的内联图可能仍在），不能进标题 prompt。
+        if (text.contains("data:", Qt::CaseInsensitive) || text.contains("base64", Qt::CaseInsensitive))
+            return QString();
+        return text.simplified();
+    };
+    QString firstUserText;
+    QString lastUserText;
+    QString finalAnswerText;
+    for (const auto& message : session.messages) {
+        if (message.role != "user") continue;
+        const QString text = extractText(message);
+        if (text.isEmpty()) continue;
+        if (firstUserText.isEmpty()) firstUserText = text.left(240);
+        lastUserText = text.left(400);
     }
-    if (transcript.trimmed().isEmpty()) return;
-    const QString prompt =
-        "请根据以下对话生成一个简短标题，不超过16个汉字。只输出标题，不要解释、引号或工具调用。\n\n" + transcript;
+    for (auto it = session.messages.crbegin(); it != session.messages.crend(); ++it) {
+        if (it->role != "assistant") continue;
+        if (!it->toolCallsJson.isEmpty() && it->toolCallsJson != "[]") continue;
+        finalAnswerText = extractText(*it).left(400);
+        if (!finalAnswerText.isEmpty()) break;
+    }
+    if (firstUserText.isEmpty() && lastUserText.isEmpty() && finalAnswerText.isEmpty()) return;
+
+    QString prompt = QStringLiteral(
+        "请综合用户的问题和助手的回答，概括这段对话的主题，生成一个不超过16个汉字的标题。"
+        "只输出标题，不要解释、引号、标点列表或工具调用。\n\n"
+    );
+    if (!firstUserText.isEmpty()) prompt += QStringLiteral("用户：") + firstUserText + QLatin1Char('\n');
+    if (!lastUserText.isEmpty() && lastUserText != firstUserText)
+        prompt += QStringLiteral("用户（最近）：") + lastUserText + QLatin1Char('\n');
+    if (!finalAnswerText.isEmpty()) prompt += QStringLiteral("助手（最近回复）：") + finalAnswerText;
     const bool  responses = model.value("apiProtocol", "chat_completions") == "responses";
     const bool  anthropic = !responses && endpoint.contains("/messages");
     QJsonObject body;
@@ -6128,10 +6196,19 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
         body.remove(field);
     body["model"]  = QString::fromStdString(model.value("modelId", ""));
     body["stream"] = false;
+    // 标题最多 16 个汉字：非推理模型 64 个输出 token 足够（原来是 256，纯浪费）；推理模型
+    // 的思维链也算输出 token，保留 128 的余量，否则可能只吐思考、不吐标题。字段名仍按各家
+    // 规范（o1/o3/o4/gpt-5 走 max_completion_tokens，其它走 max_tokens）。
+    const QString titleModelName = QString::fromStdString(model.value("modelId", ""));
+    const bool    reasoningTitleModel =
+        titleModelName.startsWith("o1") || titleModelName.startsWith("o3") || titleModelName.startsWith("o4")
+        || titleModelName.startsWith("gpt-5") || titleModelName.contains("reasoner", Qt::CaseInsensitive)
+        || titleModelName.contains("thinking", Qt::CaseInsensitive);
+    const int titleTokenLimit = reasoningTitleModel ? 128 : 64;
     if (responses) {
         body["input"]             = prompt;
         body["store"]             = false;
-        body["max_output_tokens"] = 256;
+        body["max_output_tokens"] = titleTokenLimit;
     } else {
         body["messages"] = QJsonArray{
             QJsonObject{{"role", "user"}, {"content", prompt}}
@@ -6140,7 +6217,7 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
         const bool completionLimit =
             !anthropic
             && (name.startsWith("o1") || name.startsWith("o3") || name.startsWith("o4") || name.startsWith("gpt-5"));
-        body[completionLimit ? "max_completion_tokens" : "max_tokens"] = 256;
+        body[completionLimit ? "max_completion_tokens" : "max_tokens"] = titleTokenLimit;
     }
     QNetworkRequest request{QUrl(endpoint)};
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
@@ -6156,8 +6233,15 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
     auto*      reply = m_networkManager->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     m_titleReply     = reply;
     m_activeReplies.append(reply); // Track every reply; title work emits no foreground stream signals.
-    info("Auto-title request started: session={}, round={}, protocol={}", sessionId.toStdString(), round,
-         responses ? "responses" : (anthropic ? "anthropic" : "chat-completions"));
+    info(
+        "Auto-title request started: session={}, round={}, frequency={}, attempt={}, protocol={}, promptChars={}",
+        sessionId.toStdString(),
+        round,
+        frequency,
+        attempt,
+        responses ? "responses" : (anthropic ? "anthropic" : "chat-completions"),
+        prompt.size()
+    );
     auto payload = std::make_shared<QByteArray>();
     connect(reply, &QNetworkReply::readyRead, this, [reply, payload] {
         if (payload->size() + reply->bytesAvailable() > 64 * 1024) {
@@ -6228,7 +6312,18 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
             }
             title = splitEmbeddedContent(title).answer.simplified();
             if (title.isEmpty() || title.size() > 80 || title.contains("data:", Qt::CaseInsensitive)) return;
-            target.title     = title.left(32);
+            const QString candidate = title.left(32);
+            // 标题没变就不要写盘、也不要发 sessionsChanged（列表重排/闪烁都来自多余的通知）。
+            if (candidate == target.title) {
+                debug(
+                    "Auto-title unchanged: session={}, round={}, title={}",
+                    sessionId.toStdString(),
+                    round,
+                    candidate.toStdString()
+                );
+                return;
+            }
+            target.title     = candidate;
             target.updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
             saveSessions();
             emit sessionsChanged();

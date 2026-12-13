@@ -111,8 +111,9 @@ class ChatBot : public QObject, public Singleton<ChatBot>, private Logger {
     )
     Q_PROPERTY(QVariantMap apiCacheStats READ getApiCacheStats NOTIFY apiCacheStatsChanged)
 
-    // 工具调用总开关（持久化 ai.tools_enabled，默认 true）。关闭后不再向模型声明任何工具，
-    // 并且拒绝之后新到的工具调用；已经产生的历史消息与工具卡片保持原样。
+    // 工具调用（Shell）总开关（持久化 ai.tools_enabled，默认 true）。关闭后不再向模型声明
+    // 本地 shell_exec，并拒绝之后新到的 shell 调用；联网搜索等其它工具不受影响，
+    // 已经产生的历史消息与工具卡片保持原样。
     Q_PROPERTY(bool toolsEnabled READ getToolsEnabled WRITE setToolsEnabled NOTIFY toolsEnabledChanged)
     // 当前活动模型的 reasoning effort，值域与模型设置页一致：
     // ""（默认）| none（关闭）| minimal（极低）| low（低）| medium（中）| high（高）| xhigh（极高）。
@@ -694,11 +695,10 @@ private:
     QString m_searchDeepseekKey;
     QString m_searchDeepseekBaseUrl = "https://api.deepseek.com";
 
-    // 工具总开关 / 简洁模式：读 ai.tools_enabled、ai.compact_mode；写回配置时只覆盖这两个 key。
+    // 工具（Shell）总开关 / 简洁模式：读 ai.tools_enabled、ai.compact_mode；写回配置时只覆盖这两个 key。
     void initAssistantPreferences();
     void persistAssistantPreferences();
     // 工具总开关关闭后到达的调用统一步骤：写失败结果、修 id、结束本轮工具卡片并继续对话。
-    void rejectDisabledToolCalls(QJsonArray& calls, const QString& reason);
     // 余额查询：endpoint 推断、响应格式化（不含日志输出）。
     QString balanceEndpoint() const;
     QString formatBalance(const QByteArray& body) const;

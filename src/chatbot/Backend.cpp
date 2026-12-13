@@ -4140,11 +4140,24 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
         }
     }
 
-    // 工具总开关必须作用于最终请求体：extraParams 可能自带 tools/tool_choice，
-    // 关掉开关时不能只在注入函数里提前返回。
+    // 工具（Shell）总开关只作用于 shell_exec：extraParams 可能自带 tools/tool_choice，
+    // 这里在最终请求体上过滤一遍，但不能把联网搜索等其它工具一起删掉。
     if (!m_toolsEnabled) {
-        requestBody.remove(QStringLiteral("tools"));
-        requestBody.remove(QStringLiteral("tool_choice"));
+        QJsonArray filtered;
+        const QJsonArray tools = requestBody.value(QStringLiteral("tools")).toArray();
+        for (const auto& toolValue : tools) {
+            const QJsonObject tool = toolValue.toObject();
+            QString name = tool.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
+            if (name.isEmpty()) name = tool.value(QStringLiteral("name")).toString();
+            if (name == QLatin1String("shell_exec")) continue;
+            filtered.append(tool);
+        }
+        if (filtered.isEmpty()) {
+            requestBody.remove(QStringLiteral("tools"));
+            requestBody.remove(QStringLiteral("tool_choice"));
+        } else {
+            requestBody[QStringLiteral("tools")] = filtered;
+        }
     }
 
     // 注入本地函数工具和服务端工具。
@@ -7482,10 +7495,10 @@ void ChatBot::setTavilyConfig(const QString& configJson) {
 }
 
 void ChatBot::injectToolDefinitions(QJsonObject& requestBody) {
-    // 工具总开关关闭：一个工具都不声明（含服务端工具）。历史里已有的 tool_calls/tool
-    // 结果保持原样，请求结构依然自洽；模型只能改用文字回答。
-    if (!m_toolsEnabled) return;
-
+    // 工具总开关只管“本地可执行工具”（shell_exec）：关闭后不再向模型声明 shell，
+    // 但联网搜索（Tavily / DeepSeek 原生联网 / OpenAI web_search）和其它服务端工具
+    // 仍由各自的开关决定，不能被这个开关连带关掉。历史里已有的 tool_calls/tool 结果
+    // 保持原样，请求结构依然自洽。
     QJsonArray tools;
 
     const bool deepseekAdapter = deepseekAdapterActive();
@@ -7557,7 +7570,7 @@ void ChatBot::injectToolDefinitions(QJsonObject& requestBody) {
         }
     }
 
-    if (m_capToolCall && m_shellMode != mod::shell::ToolMode::Off) {
+    if (m_toolsEnabled && m_capToolCall && m_shellMode != mod::shell::ToolMode::Off) {
         QJsonObject funcParam;
         funcParam["type"] = "object";
 
@@ -7614,43 +7627,6 @@ void ChatBot::injectToolDefinitions(QJsonObject& requestBody) {
 // 工具总开关关闭后到达的工具调用：修好 id、建卡片、写入明确失败结果，然后立刻带着这些
 // 结果继续对话。这样历史里不会留下悬空的 tool_calls（那才是 400 的来源），也不会执行
 // 任何工具；已有消息与工具卡片不受影响。
-void ChatBot::rejectDisabledToolCalls(QJsonArray& calls, const QString& reason) {
-    if (calls.isEmpty()) return;
-    m_toolCallBatch.clear();
-    QSet<QString> ids;
-    for (int i = 0; i < calls.size(); ++i) {
-        QJsonObject call = calls.at(i).toObject();
-        QString     id   = call.value(QLatin1String("id")).toString();
-        if (id.isEmpty() || ids.contains(id)) {
-            id                        = m_responseMessageId + QStringLiteral("_disabled_") + QString::number(i);
-            call[QLatin1String("id")] = id;
-            calls.replace(i, call);
-        }
-        ids.insert(id);
-        prepareTool(i, json::parse(QJsonDocument(call).toJson(QJsonDocument::Compact).toStdString()));
-        m_toolCallBatch.append(
-            {id,
-             call.value(QLatin1String("function")).toObject().value(QLatin1String("name")).toString(),
-             true,
-             reason}
-        );
-    }
-    // 修好的 id 落回本轮 assistant 消息，保证每个 tool 结果都能和它的调用配对。
-    const QString normalized = QString::fromUtf8(QJsonDocument(calls).toJson(QJsonDocument::Compact));
-    for (auto& message : currentMessages()) {
-        if (message.messageId != m_responseMessageId) continue;
-        message.toolCallsJson = normalized;
-        message.toolStates    = m_responseToolStates;
-    }
-    for (const auto& entry : m_toolCallBatch)
-        updateTool(entry.id, QStringLiteral("error"), QStringLiteral("工具调用已被关闭"), entry.result);
-    emit toolCallReceived(normalized);
-    emit messagesChanged();
-    saveSessions();
-    // 立刻带着失败结果继续对话（本轮不声明任何工具，模型会改用文字回答）。
-    tryFlushToolBatch();
-}
-
 void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
     if (m_cancelled) return;
     const auto doc = QJsonDocument::fromJson(toolCallsJson.toUtf8());
@@ -7661,12 +7637,8 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
         return;
     }
     auto calls = doc.array();
-    if (!m_toolsEnabled) {
-        // 总开关关闭后模型仍可能照旧发起工具调用（历史里带着工具结果，或服务端工具）。
-        // 这里统一拒绝并写入失败结果，而不是留下没有结果的 tool_calls（那才是 400 的来源）。
-        rejectDisabledToolCalls(calls, QStringLiteral("工具调用已被用户关闭，本次没有执行。"));
-        return;
-    }
+    // 工具总开关关闭后模型仍可能照旧发起 Shell 调用（历史里带着工具结果）：逐条拒绝并
+    // 写入失败结果，不留悬空 tool_calls；但联网搜索等其它工具按各自开关继续执行。
     m_toolCallBatch.clear();
     QSet<QString> ids;
     QSet<QString> invalidIds;
@@ -7706,6 +7678,8 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
         if (invalidIds.contains(id) || !args.isObject() || !argument.isString()
             || argument.toString().trimmed().isEmpty())
             failure = "工具调用参数无效或不完整，本次没有执行。";
+        else if (shell && !m_toolsEnabled)
+            failure = "工具调用（Shell）已被用户关闭，本次没有执行。";
         else if (!(search && searchToolAvailable()) && !(shell && m_capToolCall && m_shellToolEnabled))
             failure = "工具 " + name + " 当前不可用或未启用，本次没有执行。";
         // Shell 命令一律先经过结构解析 + 策略判定（off 模式在上面已按“工具不可用”拦截）。

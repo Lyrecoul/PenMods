@@ -121,9 +121,17 @@ Config::Config() : Logger("Config") {
             {"auto_detect", true},
             {"handle_volume", true}
         }},
+        // 已配对蓝牙耳机的主动重连：BlueZ 5.x 不会为主机侧经典（BR/EDR）耳机主动发起
+        // 连接，只能在 UI 就绪后按配对记录调 Device1.Connect()。false 完全关闭该行为。
+        {"bt", {
+            {"auto_reconnect", true}
+        }},
         {"locker", {
             {"enabled", false},
             {"password", "abcd"},
+            // 用户是否主动设置过密码：出厂默认 "abcd" 不算设置过，插件单锁等场景据此
+            // 提示“请先在 设置-安全 中设置密码”；旧配置没有该键时按密码是否仍为 "abcd" 回退判断。
+            {"password_set", false},
             {"scene", {
                 {"screen_on", false},
                 {"restart", true},

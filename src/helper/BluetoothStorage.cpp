@@ -2,6 +2,7 @@
 #include "helper/BluetoothStorage.h"
 
 #include "common/Event.h"
+#include "helper/BluetoothReconnect.h"
 
 #include <QFile>
 #include <QProcess>
@@ -62,6 +63,12 @@ void BluetoothStorage::install() {
 #ifdef PL_QEMU
     return;
 #endif
+    // 主动重连与 /var 持久化无关，但这里（UI 初始化阶段必然执行、且不属于蓝牙单元测试的编译单元）
+    // 是启动它的最稳妥位置：tools/test_bluetooth_battery.py 只编译 BluetoothBattery/HfpBattery，
+    // 把重连编排塞进 BluetoothBattery 会破坏该宿主机回归测试；本类不参与该测试。
+    // 重连管理器自身只订阅 D-Bus 并在 UI 完成后才动作，不会在 early-boot 阶段动蓝牙。
+    BluetoothReconnect::startOnce(QDBusConnection::systemBus());
+
     QFile            current(QString::fromLatin1(kInitPath));
     const QByteArray script(kInitScript);
     const bool       matches = current.open(QIODevice::ReadOnly) && current.readAll() == script;

@@ -151,12 +151,12 @@ void PluginManager::scanAndLoadAll() {
 
     m_scanning = false;
 
-    // 已卸载的插件不应继续留在"本次运行已解锁"集合里
-    for (auto it = m_unlockedPlugins.begin(); it != m_unlockedPlugins.end();) {
+    // 插件移除后，丢弃尚未使用的入口授权。
+    for (auto it = m_pluginOpenGrants.begin(); it != m_pluginOpenGrants.end();) {
         if (findPlugin(*it))
             ++it;
         else
-            it = m_unlockedPlugins.erase(it);
+            it = m_pluginOpenGrants.erase(it);
     }
 
     emit pluginsChanged();
@@ -352,8 +352,6 @@ bool PluginManager::isPluginLocked(const QString& pluginId) const {
     return plugin && plugin->isLocked;
 }
 
-bool PluginManager::isPluginUnlocked(const QString& pluginId) const { return m_unlockedPlugins.contains(pluginId); }
-
 bool PluginManager::hasLockerPassword() const { return Locker::getInstance().hasPassword(); }
 
 int PluginManager::setPluginLocked(const QString& pluginId, bool locked, const QString& password) {
@@ -378,8 +376,8 @@ int PluginManager::setPluginLocked(const QString& pluginId, bool locked, const Q
             spdlog::info("Plugin {} locked.", plugin->id.toStdString());
         }
 
-        // 上锁后本次运行内的临时解锁立即失效，下次打开必须重新输入密码
-        m_unlockedPlugins.remove(plugin->id);
+        // 重新上锁时撤销尚未使用的入口授权。
+        m_pluginOpenGrants.remove(plugin->id);
         emit pluginsChanged();
         return PluginLockOk;
     }
@@ -396,7 +394,7 @@ int PluginManager::setPluginLocked(const QString& pluginId, bool locked, const Q
         spdlog::info("Plugin {} unlocked.", plugin->id.toStdString());
     }
 
-    m_unlockedPlugins.remove(plugin->id);
+    m_pluginOpenGrants.remove(plugin->id);
     emit pluginsChanged();
     return PluginLockOk;
 }
@@ -404,7 +402,7 @@ int PluginManager::setPluginLocked(const QString& pluginId, bool locked, const Q
 int PluginManager::pluginOpenState(const QString& pluginId) const {
     const PluginInfo* plugin = findPlugin(pluginId);
     if (!plugin) return PluginOpenNotFound;
-    if (!plugin->isLocked || m_unlockedPlugins.contains(plugin->id)) return PluginOpenReady;
+    if (!plugin->isLocked) return PluginOpenReady;
     // 已上锁但用户从未设置过密码：提示去 设置-安全 设置，不能凭出厂默认密码打开
     if (!Locker::getInstance().hasPassword()) return PluginOpenNoPassword;
     return PluginOpenNeedsPassword;
@@ -418,22 +416,15 @@ int PluginManager::verifyPluginPassword(const QString& pluginId, const QString& 
     if (!locker.hasPassword()) return PluginLockNoPassword;
     if (!locker.verifyPassword(password)) return PluginLockWrongPassword;
 
-    m_unlockedPlugins.insert(plugin->id);
-    spdlog::info("Plugin {} unlocked for this session.", plugin->id.toStdString());
+    if (plugin->isLocked) m_pluginOpenGrants.insert(plugin->id);
     return PluginLockOk;
-}
-
-void PluginManager::relockPlugin(const QString& pluginId) {
-    if (m_unlockedPlugins.remove(pluginId) > 0)
-        spdlog::info("Plugin {} re-locked for this session.", pluginId.toStdString());
 }
 
 QString PluginManager::getPluginMainQml(const QString& pluginId) {
     const PluginInfo* plugin = findPlugin(pluginId);
     if (!plugin) return QString();
-    // 上锁的插件在本次运行通过密码校验之前不下发入口路径，
-    // 这样即使某个 QML 页面忘了判断，也拿不到可执行的入口。
-    if (plugin->isLocked && !m_unlockedPlugins.contains(plugin->id)) return QString();
+    // 创建失败、取消或关闭页面后，再次获取入口仍需重新校验密码。
+    if (plugin->isLocked && !m_pluginOpenGrants.remove(plugin->id)) return QString();
     // 必须返回 file:// URL 而不是本地绝对路径：QML 里 YDynamicPageStack.show() 会把以 "/"
     // 开头的字符串当"绝对 URL"原样交给 Qt.createComponent()，组件基址是 qrc:/，于是
     // "/userdisk/..." 被解析成 "qrc:/userdisk/..."，createComponent 直接 Error，页面永远打不开
@@ -446,7 +437,7 @@ bool PluginManager::uninstallPlugin(QString pluginId) {
         if (it->id == pluginId) {
             if (it->isEnabled) togglePlugin(pluginId, false);
             unloadSo(pluginId);
-            m_unlockedPlugins.remove(pluginId);
+            m_pluginOpenGrants.remove(pluginId);
 
             QDir pluginDir(it->path);
             if (pluginDir.exists()) {

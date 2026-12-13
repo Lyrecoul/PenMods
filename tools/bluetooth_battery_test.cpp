@@ -37,10 +37,10 @@ public:
     BluetoothObjects    objects;
     QByteArray          value = QByteArray(1, char(57));
     int                 reads = 0, notifications = 0, profileCalls = 0, disconnectCalls = 0;
-    bool                holdRead = false, holdSnapshot = false, holdProperties = false;
-    bool                failProfile = false, skipNewConnection = false;
+    bool                holdRead = false, holdSnapshot = false, holdProperties = false, holdProfile = false;
+    bool                failProfile = false, inProgressProfile = false, skipNewConnection = false;
     bool                failSnapshotOnce = false, failNotifyOnce = false;
-    QList<QDBusMessage> heldReads, heldSnapshots, heldProperties;
+    QList<QDBusMessage> heldReads, heldSnapshots, heldProperties, heldProfiles;
     QDBusConnection     bus;
     QString             profileOwner, profilePath;
     int                 headset = -1;
@@ -59,6 +59,14 @@ public:
             ++profileCalls;
             if (failProfile) {
                 connection.send(msg.createErrorReply("org.bluez.Error.Failed", "fixture profile failure"));
+                return true;
+            }
+            if (inProgressProfile) {
+                connection.send(msg.createErrorReply("org.bluez.Error.InProgress", "fixture profile busy"));
+                return true;
+            }
+            if (holdProfile) {
+                heldProfiles.append(msg);
                 return true;
             }
             if (!skipNewConnection) deliverNewConnection(dev);
@@ -722,6 +730,83 @@ int main(int argc, char** argv) {
     mock.changed(dev, deviceI, {{"RSSI", -61}});
     spin(150);
     check(battery.lastKnownTime(addr) == tsAfterSnapshot, "M11: 无关 publish 不刷新 last-known 时间戳");
+
+    // ================= P1：单飞槽与 DisconnectProfile 生命周期回归 =================
+    // 先确保 HFP 设备可入站，并重新建立一条测试通道。
+    mock.changed(
+        dev,
+        deviceI,
+        {{"Paired", true},
+         {"UUIDs", QStringList{"0000111e-0000-1000-8000-00805f9b34fb"}},
+         {"Connected", true},
+         {"ServicesResolved", true}}
+    );
+    spin(100);
+    mock.deliverNewConnection(dev);
+    spin(120);
+    check(mock.headset >= 0, "P1 setup: HFP 测试通道建立");
+
+    // (a) InProgress 也代表 ConnectProfile 已经真的发出：不能回滚会话预算，否则重复回调
+    // 会以 15s 间隔无限重发（旧实现每次 InProgress 都 attempts--）。
+    mock.inProgressProfile = true;
+    ::close(mock.headset);
+    mock.headset = -1;
+    spin(200);
+    spin(80); // 越过用户刷新的 10s/200 限速窗口
+    battery.refreshNow(); // 重置该 ACL 会话预算并立即发起一次
+    spin(60);
+    const int inProgressBase = mock.profileCalls;
+    spin(900); // 60s/200=300ms 间隔：预算用尽后不得再发
+    check(
+        mock.profileCalls - inProgressBase <= 2,
+        "P1: InProgress 计入会话预算，重复回调最多 2 次已发出 ConnectProfile"
+    );
+    mock.inProgressProfile = false;
+    mock.deliverNewConnection(dev);
+    spin(120);
+    check(mock.headset >= 0, "P1 setup: InProgress 用例后重新建立通道");
+
+    // (b) 别的模块持有 radioBusy 时，close(fd) 触发的 DisconnectProfile 必须排队；
+    // 旧实现在这里直接丢弃，BlueZ 残留 conn 会让后续 ConnectProfile EALREADY 死锁。
+    mock.failProfile = true; // 让排队清理完成后的自动重连失败，避免干扰后续断言
+    bluetooth::activity().radioBusy = true;
+    const int disconnectsBeforeBusy = mock.disconnectCalls;
+    ::close(mock.headset);
+    mock.headset = -1;
+    spin(120);
+    check(
+        mock.disconnectCalls == disconnectsBeforeBusy,
+        "P1: 无线电忙时 DisconnectProfile 延后而不是丢弃"
+    );
+    bluetooth::activity().radioBusy = false;
+    spin(80);
+    check(
+        mock.disconnectCalls == disconnectsBeforeBusy + 1,
+        "P1: 单飞槽空出后补发延后的 DisconnectProfile"
+    );
+    spin(250); // 让失败重试消耗掉，避免下一步 refreshNow 与自动重试竞争
+    mock.failProfile = false;
+
+    // (b) ConnectProfile 在途时 BlueZ Release()/reset 使 epoch 过期：迟到完成回调仍必须归还
+    // radioBusy（旧实现随 epoch 一起 return，槽永久卡死）。
+    mock.holdProfile = true;
+    spin(80); // 越过用户刷新的 10s/200 限速窗口
+    const int callsBeforeSlot = mock.profileCalls;
+    battery.refreshNow();
+    spin(100);
+    check(
+        mock.profileCalls > callsBeforeSlot && bluetooth::activity().radioBusy,
+        "P1: ConnectProfile 在途时持有单飞槽"
+    );
+    auto release = QDBusMessage::createMethodCall(mock.profileOwner, mock.profilePath, "org.bluez.Profile1", "Release");
+    clientBus.send(release); // 触发 HfpBattery::Release()：重置 epoch，丢弃在途调用结果
+    spin(30);
+    check(bluetooth::activity().radioBusy, "P1: reset 不提前释放仍在途的无线电槽");
+    mock.holdProfile = false;
+    for (const auto& request : mock.heldProfiles) serviceBus.send(request.createReply());
+    mock.heldProfiles.clear();
+    spin(120);
+    check(!bluetooth::activity().radioBusy, "P1: epoch 过期的完成回调仍释放无线电槽");
     QFile::remove(cachePath);
 
     qInfo() << "ALL BLUETOOTH BATTERY DBUS SMOKE CHECKS PASSED";

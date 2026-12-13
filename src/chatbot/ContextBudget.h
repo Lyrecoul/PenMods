@@ -36,6 +36,9 @@ struct ContextCompaction {
 // 估算一段请求内容（文本 / message / tools 数组）的 token 数。压缩判定与缓存前缀日志共用
 // 同一套估算口径，避免出现"日志说还能放、压缩却判超限"的分歧。
 qint64 estimateContextTokens(const QJsonValue& value);
+// 一个完整请求体（messages/input、tools、输出上限）是否还在 maxTokens 预算内。
+// 摘要请求复用主请求前缀前要先过这一关，超预算时回退到分块压缩。
+bool contextRequestFits(const QJsonObject& request, bool responses, int maxTokens);
 
 ContextCompaction prepareContext(QJsonObject& request, bool responses, int maxTokens, const ContextSummary& saved);
 QString           contextSummaryPrompt();

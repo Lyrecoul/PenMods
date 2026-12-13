@@ -51,8 +51,16 @@ constexpr qint64 kCapacityHoldMs = 240 * 1000;
 /// 充电"保持"窗口：最近一次充电证据之后这么久内，没有明确放电证据就不熄灭图标，
 /// 避免双 C 线电流采样偶尔跌破阈值时图标闪。窗口远小于拔线后放电证据出现的时间。
 constexpr qint64 kEvidenceHoldMs = 45000;
-/// |current_now| 阈值（mA）：低于它的采样视为"电流太小"，不参与符号判定。
-constexpr long kCurrentThresholdMa = 100;
+/// 电流检测门限（mA）：|current_now| 低于它视为静默/毛刺，不参与方向判定。
+/// 部分固件在 offline=0、status=Discharging 时只剩 +80mA 量级的真实充电电流，
+/// 若沿用 100mA 会漏判；50mA 覆盖该场景，同时把 ±十几 mA 的采样噪声挡在外面。
+constexpr long kCurrentDetectMa = 50;
+/// 放电方向的"明确"门限（mA）：低于它的负向采样不单独当作拔线证据（避免噪声误灭）。
+/// 充电方向不受它限制：+50~99mA 的有效充电电流也要在单个轮询周期内点亮。
+constexpr long kCurrentStrongMa = 100;
+/// 符号自校准门限（mA）：必须有明显电流，current_now 的正负约定才有区分度。
+/// 与检测门限独立：检测可以接受小电流，校准不能被小电流噪声带反。
+constexpr long kCurrentCalibrationMa = 150;
 /// 连续同号采样数（3 × 2s ≈ 6s）—— 满足时作为"稳定"证据（也用于保持/翻转换向）。
 constexpr int kStableSamples = 3;
 /// 采样保留窗口（趋势计算用）。
@@ -299,7 +307,7 @@ void BatteryInfo::_updateCurrentConvention() {
     // 1) 原厂 status=Charging：直接校准（最可靠、也最快）。
     if (mRawStatus == "Charging") {
         const long median = medianCurrent(now - 6000);
-        if (std::labs(median) >= 150) {
+        if (std::labs(median) >= kCurrentCalibrationMa) {
             const bool positiveMeansCharging = median > 0;
             if (!mConventionCalibrated || mCurrentPositiveMeansCharging != positiveMeansCharging) {
                 mCurrentPositiveMeansCharging = positiveMeansCharging;
@@ -324,7 +332,7 @@ void BatteryInfo::_updateCurrentConvention() {
     const long   delta = mSamples.last().counter - older->counter;
     if (dtMs < 25000) return;
     const long median = medianCurrent(older->ms);
-    if (std::labs(median) < 150) return;                 // 电流太小：符号没有区分度
+    if (std::labs(median) < kCurrentCalibrationMa) return; // 电流太小：符号没有区分度
     const long expect = std::labs(median) * dtMs / 3600; // µAh
     const long thr    = std::max<long>(1500, expect * 4 / 10);
     if (std::labs(delta) < thr) return; // 增量太小/正负抵消：这一轮不下结论
@@ -409,13 +417,16 @@ void BatteryInfo::_refreshCharging() {
     if (sample.currentValid) {
         currentForLog      = sample.currentMa;
         currentForLogValid = true;
-        if (std::labs(sample.currentMa) >= kCurrentThresholdMa) {
+        if (std::labs(sample.currentMa) >= kCurrentDetectMa) {
+            // 充电方向：检测门限即可作为单采样强证据。lying firmware（offline=0、
+            // status=Discharging）可能只剩 +80mA 的真实充电电流，必须在 2s 轮询内点亮。
+            // 放电方向：仍要求 >=100mA 才算“明确放电”，避免把低幅值噪声当成拔线。
             if ((sample.currentMa > 0) == mCurrentPositiveMeansCharging) {
                 ++mCurrentChargingStreak;
                 mCurrentDischargingStreak = 0;
                 mLastCurrentChargingMs    = now;
                 currentChargingNow        = true;
-            } else {
+            } else if (std::labs(sample.currentMa) >= kCurrentStrongMa) {
                 ++mCurrentDischargingStreak;
                 mCurrentChargingStreak    = 0;
                 mLastCurrentDischargingMs = now;
@@ -475,7 +486,7 @@ void BatteryInfo::_refreshCharging() {
             const auto& s = mSamples.at(i);
             if (!s.currentValid) continue;
             ++checked;
-            if (std::labs(s.currentMa) >= kCurrentThresholdMa && ((s.currentMa > 0) == mCurrentPositiveMeansCharging)) {
+            if (std::labs(s.currentMa) >= kCurrentDetectMa && ((s.currentMa > 0) == mCurrentPositiveMeansCharging)) {
                 anyCharging = true;
             }
         }

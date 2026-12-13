@@ -91,9 +91,8 @@ public:
     /// restoreAfterVoiceInterrupt() 按现场恢复。可重入/幂等（已有现场时保留最早那份）。
     Q_INVOKABLE void rememberVoiceInterrupt();
 
-    /// 识别结束（停止录音）后恢复播放现场；没有现场 / 本来就没在播时是空操作。
-    /// KeyBoard（键盘语音键）、厂商语音助手页（YSpeechPage.qml）都会调用；幂等。
-    Q_INVOKABLE void restoreAfterVoiceInterrupt();
+    /// 录音结束后留出音频会话收尾时间，再恢复播放。
+    Q_INVOKABLE void scheduleVoiceRestore(int delayMs);
 
     /// 识别没有真正开始（回落失败、被取消）时丢弃现场，避免兜底定时器过一会儿误恢复。
     void forgetVoiceInterrupt();
@@ -243,6 +242,8 @@ private:
     } mVoiceInterrupt;
     /// 兜底：识别流程异常结束（超时、页面被销毁、不经过 stopVoiceInput）时仍然恢复播放。
     QTimer mVoiceInterruptGuardTimer;
+    QTimer mVoiceRestoreTimer;
+    void   restoreAfterVoiceInterrupt();
     void   _recoverInterruptedPlayback(const VoiceInterrupt& snapshot);
     /// 把宿主从"被杀掉的解码器"恢复到播放态；成功返回 true。
     bool _resumeHostPlayback(const QString& hostFile, qint64 position);

@@ -31,10 +31,7 @@ QJsonObject QmlPluginWrapper::getPluginInfo(int index) {
     obj["locked"]  = plugin.isLocked;
     obj["icon"]    = plugin.icon.isEmpty() ? "settings/plugin" : plugin.icon;
 
-    // 转换路径为 URL 格式供 QML 使用。
-    // 已上锁的插件一律不下发入口 URL（即使本次运行已经通过过密码校验）：打开动作只能先调
-    // verifyPluginPassword()，校验通过后用 getPluginMainQml() 取。这样即使某个页面
-    // （例如首页抽屉）拿到的是旧模型，也不可能绕过密码直接打开。
+    // 已上锁的插件通过密码校验后，用 getPluginMainQml() 单独获取入口。
     if (plugin.isLocked)
         obj["mainQmlUrl"] = QString();
     else
@@ -76,10 +73,6 @@ int QmlPluginWrapper::setPluginLocked(const QString& pluginName, bool locked, co
     // 成功时 PluginManager 会发 pluginsChanged（已在构造函数里转发成 pluginListUpdated），
     // 这里不再重复发一次，避免列表被连续重建两遍。
     return m_pluginManager->setPluginLocked(resolvePluginId(pluginName), locked, password);
-}
-
-void QmlPluginWrapper::relockPlugin(const QString& pluginName) {
-    m_pluginManager->relockPlugin(resolvePluginId(pluginName));
 }
 
 QString QmlPluginWrapper::getPluginMainQml(const QString& pluginName) {

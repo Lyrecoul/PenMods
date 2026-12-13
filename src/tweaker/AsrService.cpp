@@ -8,7 +8,7 @@
 
 #include "common/Event.h"
 #include "common/Utils.h"
-
+#include "filemanager/player/MusicPlayer.h"
 #include "tweaker/AsrCapture.h"
 #include "tweaker/AsrWav.h"
 #include "tweaker/DeepSeekAsr.h"
@@ -417,8 +417,10 @@ void AsrService::_abortSession(const QString& reason) {
 void AsrService::_setVoiceState(VoiceState state, const QString& status) {
     const bool activeChanged = (mVoiceState == VoiceState::Idle) != (state == VoiceState::Idle);
     const bool statusChanged = mVoiceStatus != status;
+    const bool captureEnded  = mVoiceState == VoiceState::Listening && state != VoiceState::Listening;
     mVoiceState              = state;
     mVoiceStatus             = status;
+    if (captureEnded) filemanager::MusicPlayer::getInstance().scheduleVoiceRestore(0);
     if (activeChanged || statusChanged) emit voiceChanged();
 }
 

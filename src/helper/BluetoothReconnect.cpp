@@ -96,7 +96,10 @@ BluetoothReconnect::BluetoothReconnect(const QDBusConnection& bus)
     }
 }
 
-BluetoothReconnect::~BluetoothReconnect() = default;
+BluetoothReconnect::~BluetoothReconnect() {
+    // 对象销毁后 Connect 的完成回调不会再跑；若仍持有单飞槽，必须在这里归还。
+    if (mRadioOwner != 0) bluetooth::activity().radioBusy = false;
+}
 
 void BluetoothReconnect::startOnce(const QDBusConnection& bus) {
     static BluetoothReconnect* instance = nullptr;
@@ -535,7 +538,8 @@ void BluetoothReconnect::attempt(const QString& path) {
     }
 
     ++mAttemptEpoch;
-    const quint64 token = mAttemptEpoch;
+    const quint64 token      = mAttemptEpoch;
+    const quint64 radioOwner = ++mRadioOwner;
     device.inFlight      = true;
     device.nextAttempt   = 0;
     mInFlightPath        = path;
@@ -552,11 +556,20 @@ void BluetoothReconnect::attempt(const QString& path) {
 
     auto* watcher =
         new QDBusPendingCallWatcher(mBus->asyncCall(bluezCall(path, kDevice, QStringLiteral("Connect"))), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, path, token](QDBusPendingCallWatcher* pending) {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, path, token, radioOwner](QDBusPendingCallWatcher* pending) {
         QDBusPendingReply<> reply = *pending;
         pending->deleteLater();
+        // 单飞槽必须由发起本次 Connect 的完成回调释放：逻辑取消后 token 已过期，
+        // 若跟着提前 return 会让 radioBusy 永久卡住。owner 校验避免误清后来者的槽。
+        if (radioOwner == mRadioOwner) {
+            mRadioOwner                     = 0;
+            bluetooth::activity().radioBusy = false;
+        }
         // 已被逻辑取消（适配器关闭/设备移除/超时/连接成功/新一轮）：丢弃迟到回复。
-        if (token != mAttemptEpoch || mInFlightPath != path) return;
+        if (token != mAttemptEpoch || mInFlightPath != path) {
+            arm();
+            return;
+        }
         mInFlightPath.clear();
         bluetooth::activity().reconnectBusy = false;
         auto found = mDevices.find(path);

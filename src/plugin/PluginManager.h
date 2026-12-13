@@ -51,10 +51,8 @@ public:
     Q_INVOKABLE bool isPluginLocked(const QString& pluginId) const;
     // 打开前的状态判定（0/1/2/3 见 PluginOpenState）
     Q_INVOKABLE int  pluginOpenState(const QString& pluginId) const;
-    // 打开前校验密码；通过后在本次运行内记住该插件已解锁（回退页面时由 relockPlugin() 撤销）
+    // 校验成功后授权获取一次插件入口。
     Q_INVOKABLE int  verifyPluginPassword(const QString& pluginId, const QString& password);
-    Q_INVOKABLE void relockPlugin(const QString& pluginId);
-    Q_INVOKABLE bool isPluginUnlocked(const QString& pluginId) const;
     // 是否在 设置-安全 里主动设置过密码（出厂默认 "abcd" 不算）
     Q_INVOKABLE bool hasLockerPassword() const;
 
@@ -63,8 +61,7 @@ public:
     QQmlEngine* engine() const { return m_engine; }
 
     // 获取特定插件的 QML 入口 URL（file:// 形式，YDynamicPageStack 需要的格式）。
-    // 已上锁且本次运行尚未通过密码校验时返回空串：入口不下发给 QML，
-    // 打开动作必须走 verifyPluginPassword()。
+    // 已上锁时消耗一次密码校验授权，授权不存在则返回空串。
     Q_INVOKABLE QString getPluginMainQml(const QString& pluginId);
 
 signals:
@@ -74,7 +71,7 @@ private:
     const QString            m_defaultDir = "/userdisk/PenMods/plugins";
     QList<PluginInfo>        m_plugins;
     QMap<QString, QLibrary*> m_loadedLibraries;
-    QSet<QString>            m_unlockedPlugins; // 本次运行内已通过密码校验的插件
+    QSet<QString>            m_pluginOpenGrants;
     QQmlEngine*              m_engine   = nullptr;
     bool                     m_scanning = false;
 

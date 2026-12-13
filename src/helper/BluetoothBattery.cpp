@@ -94,6 +94,13 @@ BluetoothBattery::BluetoothBattery() = default;
 BluetoothBattery::~BluetoothBattery() {
     // 退出前把尚未落盘的 last-known 写掉（最多一批，5s 节流内的改动）。
     if (mSaveTimer.isActive()) saveLastKnown();
+    // mHfp 声明在 mHfpLevels/mHfpAt 之前，按成员逆序析构会在两个 map 之后才销毁它；
+    // HfpBattery 析构会同步发 batteryChanged(-1)，届时 lambda 访问已销毁的 map 就是 UB。
+    // 先断开信号并显式销毁 mHfp，保证所有上报都发生在 map 生命周期内。
+    if (mHfp) {
+        QObject::disconnect(mHfp.get(), nullptr, this, nullptr);
+        mHfp.reset();
+    }
 }
 
 void BluetoothBattery::start(const QDBusConnection& bus) {

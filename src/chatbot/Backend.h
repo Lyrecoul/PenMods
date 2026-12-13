@@ -581,10 +581,17 @@ private:
     void       flushEmbeddedContent();
     void       reclassifyFinalAnswer();
     QJsonArray buildApiMessagesFromHistory();
-    void       recordApiUsage(const QJsonObject& usage);
+    // 流式网关可能在每个 chunk 里都带 usage（且中途的值是临时的）：先暂存最新快照，
+    // 等本轮请求成功完成后再一次性提交，避免界面在生成中跳动或只累计第一份临时值。
+    void       stageApiUsage(const QJsonObject& usage);
+    void       commitApiUsage();
     bool       usesResponsesApi() const;
     QJsonArray messagesToResponsesInput(const QJsonArray& messages) const;
     void       abortActiveReplies();
+    // 除余额查询/标题请求外的前台回复（用于会话切换与工具状态展示）。
+    bool hasForegroundReplies() const;
+    // 取消在途余额查询并清空展示；账号（endpoint/key）变化时调用。
+    void invalidateBalance();
     // 重读 ai 配置（供 reloadConfig/resetService 复用；不新增 connect，不构造第二个 ChatBot）
     void applyAiConfigReload();
 
@@ -637,8 +644,9 @@ private:
         qint64  lastDurationMs      = 0;
     };
     QHash<QString, SessionUsage> m_sessionUsage;
-    // 有的网关每个 chunk 都带 usage：会话累计只加一次，last* 仍取最后一次的值。
-    bool          m_usageRequestRecorded = false;
+    // 有的网关每个 chunk 都带 usage：只暂存最新快照，成功完成时提交一次。
+    QJsonObject   m_pendingUsage;
+    bool          m_usageCommitted = false;
     QElapsedTimer m_requestTimer;
     qint64        m_firstTokenMs = -1; // 首个内容/思维链 chunk 的到达时间，-1 表示还没到
 
@@ -646,6 +654,8 @@ private:
     QString        m_balanceText    = QStringLiteral("未获取到");
     bool           m_balanceLoading = false;
     QNetworkReply* m_balanceReply   = nullptr;
+    // 在途请求对应的 endpoint + key；账号切换后旧结果不再发布。
+    QString        m_balanceReplyKey;
 
     // 多模型管理
     json m_modelsData;

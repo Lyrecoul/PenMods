@@ -110,6 +110,7 @@ private:
     QTimer                           mIdleTimer;      ///< 低频兜底：消费用户刷新事件/补排程，不访问 D-Bus
     QString                          mInFlightPath;      ///< 同一时刻只允许一个 Connect
     quint64                          mAttemptEpoch  = 0; ///< 逻辑取消在途 Connect 的代号
+    quint64                          mRadioOwner    = 0; ///< 当前持有 activity().radioBusy 的尝试代号
     quint64                          mEpoch         = 0;
     qint64                           mPoweredSince  = 0; ///< Powered=true 的起始时间
     qint64                           mArmedTargetMs    = 0; ///< 当前单次定时器的绝对目标时间

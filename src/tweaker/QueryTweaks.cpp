@@ -26,7 +26,6 @@ namespace {
 
 // 查词历史墓碑文件。放在可变状态目录（/userdata/PenMods），不随 update 代际变化。
 constexpr auto kHiddenHistoryFileName = "/history_hidden.json";
-constexpr int  kHiddenHistoryLimit    = 4096;
 // 与 QML 侧 rowKey() 保持一致：content + U+001F + srcLang + U+001F + dstLang。
 constexpr ushort kHiddenHistorySeparator = 0x1F;
 
@@ -106,38 +105,29 @@ bool QueryTweaks::historyIsHidden(const QString& content, const QString& srcLang
 }
 
 int QueryTweaks::hideHistoryKeys(const QStringList& keys) {
-    int added = 0;
+    auto hidden = mHiddenHistory;
     for (const auto& key : keys) {
-        if (key.isEmpty() || mHiddenHistory.contains(key)) {
-            continue;
-        }
-        mHiddenHistory.insert(key);
-        ++added;
+        if (!key.isEmpty()) hidden.insert(key);
     }
 
-    if (0 == added) {
-        return 0;
-    }
+    const int added = hidden.size() - mHiddenHistory.size();
+    if (added == 0) return 0;
+    if (!_saveHiddenHistory(hidden)) return -1;
 
-    // 墓碑只会随着删除增长；超过上限时丢一部分（QSet 无序，这里只是防止文件无限膨胀）。
-    while (kHiddenHistoryLimit < mHiddenHistory.size()) {
-        mHiddenHistory.erase(mHiddenHistory.begin());
-    }
-
-    _saveHiddenHistory();
+    mHiddenHistory.swap(hidden);
     ++mHistoryRevision;
     emit hiddenHistoryChanged();
     return added;
 }
 
-void QueryTweaks::clearHiddenHistory() {
-    if (mHiddenHistory.isEmpty()) {
-        return;
-    }
+bool QueryTweaks::clearHiddenHistory() {
+    if (mHiddenHistory.isEmpty()) return true;
+    if (!_saveHiddenHistory({})) return false;
+
     mHiddenHistory.clear();
-    _saveHiddenHistory();
     ++mHistoryRevision;
     emit hiddenHistoryChanged();
+    return true;
 }
 
 QStringList QueryTweaks::historyVisibleKeys(QObject* model) const {
@@ -215,25 +205,23 @@ void QueryTweaks::_loadHiddenHistory() {
     spdlog::info("查词历史墓碑已载入 {} 条", mHiddenHistory.size());
 }
 
-void QueryTweaks::_saveHiddenHistory() {
+bool QueryTweaks::_saveHiddenHistory(const QSet<QString>& hidden) {
     QJsonObject root;
     root[QStringLiteral("version")] = 1;
 
     QJsonArray keys;
-    for (const auto& key : mHiddenHistory) {
+    for (const auto& key : hidden) {
         keys.append(key);
     }
     root[QStringLiteral("keys")] = keys;
 
+    const auto bytes = QJsonDocument(root).toJson(QJsonDocument::Compact);
     QSaveFile file(hiddenHistoryPath());
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        spdlog::error("查词历史墓碑文件写入失败: {}", hiddenHistoryPath().toStdString());
-        return;
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+        spdlog::error("查词历史墓碑文件写入失败: {}", file.errorString().toStdString());
+        return false;
     }
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
-    if (!file.commit()) {
-        spdlog::error("查词历史墓碑文件提交失败: {}", hiddenHistoryPath().toStdString());
-    }
+    return true;
 }
 
 } // namespace mod

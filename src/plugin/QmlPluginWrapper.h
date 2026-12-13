@@ -31,7 +31,6 @@ public:
     Q_INVOKABLE int     pluginOpenState(const QString& pluginName) const;
     Q_INVOKABLE int     verifyPluginPassword(const QString& pluginName, const QString& password);
     Q_INVOKABLE int     setPluginLocked(const QString& pluginName, bool locked, const QString& password);
-    Q_INVOKABLE void    relockPlugin(const QString& pluginName);
     Q_INVOKABLE QString getPluginMainQml(const QString& pluginName);
 
 signals:

@@ -17,7 +17,6 @@
 #include <QDateTime>
 #include <QFile>
 #include <QQmlContext>
-#include <QTimer>
 
 #include <atomic>
 #include <cstring>
@@ -311,11 +310,7 @@ bool KeyBoard::stopVoiceInput(QObject* speechManager) {
 
     // 同上：接管中的停止由 AsrService 负责（停止采集 → 上传 → 注入文本 / 失败回退）。
     // 长按语音那条路不经过这里，仍然完全由厂商处理。
-    if (mod::AsrService::getInstance().endVoiceCapture(speechManager)) {
-        // 需求 5：采集已经停止、麦克风锁已释放，此时把被 forceStop 打断的播放恢复回来。
-        player.restoreAfterVoiceInterrupt();
-        return true;
-    }
+    if (mod::AsrService::getInstance().endVoiceCapture(speechManager)) return true;
 
     auto* stopAsrRecord = PEN_SYM("_ZN14YSpeechManager13stopAsrRecordEv");
     if (speechManager == nullptr || stopAsrRecord == nullptr) {
@@ -324,10 +319,8 @@ bool KeyBoard::stopVoiceInput(QObject* speechManager) {
     }
 
     reinterpret_cast<void (*)(void*)>(stopAsrRecord)(speechManager);
-    // 需求 5：厂商 stopAsrRecord 的音频会话收尾（停止采集、释放音频引用）可能是排队的，
-    // 立刻恢复会被随后的清理再次打断；延后一拍（250ms）再按识别前记录的现场恢复播放。
-    // 恢复函数自身是幂等的：没有现场、宿主已换曲或用户已停止时都不会动作。
-    QTimer::singleShot(250, &player, [&player]() { player.restoreAfterVoiceInterrupt(); });
+    // 厂商可能在 stopAsrRecord 返回后才释放音频会话。
+    player.scheduleVoiceRestore(300);
     return true;
 }
 
@@ -349,8 +342,7 @@ PEN_HOOK(uint64, _ZN7YGlobal14showSpeechPageEv, uint64 self) {
 PEN_HOOK(void, _ZN14YSpeechManager12setAsrResultERK7QString, void* self, QString const& result) {
     origin(self, result);
     if (result.trimmed().isEmpty()) return; // 起播前清空旧结果的那次调用，不是会话结束
-    auto& player = mod::filemanager::MusicPlayer::getInstance();
-    QTimer::singleShot(120, &player, [&player]() { player.restoreAfterVoiceInterrupt(); });
+    mod::filemanager::MusicPlayer::getInstance().scheduleVoiceRestore(300);
 }
 
 // task-14：厂商 ASR 的录音开始/结束是长按语音助手页（以及其它非键盘入口）共同的边界。
@@ -365,8 +357,7 @@ PEN_HOOK(void, _ZN14YSpeechManager13stopAsrRecordEv, void* self) {
     origin(self);
     // 厂商 stop 的音频会话收尾（停止采集、释放音频引用）可能是排队的：延迟一拍再恢复，
     // 避免恢复后被随后到来的清理再次打断。restore 幂等：键盘路径已恢复过就什么都不做。
-    auto& player = mod::filemanager::MusicPlayer::getInstance();
-    QTimer::singleShot(300, &player, [&player]() { player.restoreAfterVoiceInterrupt(); });
+    mod::filemanager::MusicPlayer::getInstance().scheduleVoiceRestore(300);
 }
 
 static bool shouldBlockScan() {

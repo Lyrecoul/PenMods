@@ -76,6 +76,8 @@ private:
     void scheduleRegister(int delayMs);
     void connectDevice(const QString& device);
     void requestDisconnectProfile(const QString& device);
+    void startDisconnectProfile(const QString& device);
+    void pumpRadio();
     void closeDevice(const QString& device, bool deviceGone);
     void armTimer();
     void onRetryTimer();
@@ -95,6 +97,7 @@ private:
     QSet<QString>                        mKnown;      ///< 已配对/已连接的 HFP 设备（接受入站）
     QSet<QString>                        mAttempted;  ///< 已尝试、等待 NewConnection/看门狗
     QSet<QString>                        mPending;    ///< ConnectProfile 在途
+    QSet<QString>                        mPendingDisconnects; ///< radioBusy 时排队、优先补发的 DisconnectProfile
     QMap<QString, Session>               mSessions;
     QMap<QString, int>                   mFailures;
     QMap<QString, QString>               mLastError;
@@ -105,6 +108,8 @@ private:
     QTimer                               mRetryTimer;
     QTimer                               mIdleTimer;
     QTimer                               mRegisterTimer;
+    QTimer                               mDisconnectTimer; ///< 单飞槽被其它模块占用时，稍后重试排队中的断开
+    bool                                 mRadioInFlight = false; ///< 本对象当前持有 activity().radioBusy
     // 诊断计数（供 [BT电量] 诊断与现场判断“是没建链还是没上报”）。
     int                                  mProfileAttempts = 0;
     int                                  mNewConnections  = 0;

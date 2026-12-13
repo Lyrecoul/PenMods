@@ -156,6 +156,11 @@ QStringList splitTranscript(const QString& text, int tokens) {
 
 qint64 estimateContextTokens(const QJsonValue& value) { return estimateTokens(value); }
 
+bool contextRequestFits(const QJsonObject& request, bool responses, int maxTokens) {
+    if (maxTokens <= 0) return true;
+    return estimateTokens(request.value(contextKey(responses))) <= inputBudget(request, responses, maxTokens);
+}
+
 QString contextSummaryPrompt() {
     return QStringLiteral(
         "把较早对话整理成供后续回答使用的简明摘要。合并已有摘要与新增记录，保留用户目标、"

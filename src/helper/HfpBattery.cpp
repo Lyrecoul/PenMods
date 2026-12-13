@@ -37,6 +37,9 @@ constexpr int kInboundQuietMs         = 30000;
 constexpr int kSlsWatchdogMs = 30000;
 // 全局无线电繁忙/重连在途时顺延。
 constexpr int kBusyDeferMs = 15000;
+// DisconnectProfile 是清残留 conn 的收尾动作，比连接尝试优先；单飞槽被别的模块占用时，
+// 用短间隔轮询（只读进程内 atomic，不产生 D-Bus 流量），槽一空就补发。
+constexpr int kRadioSlotPollMs = 1000;
 // Profile1 注册失败退避：bluetoothd 启动/重启窗口内快速重试，随后每分钟。
 constexpr int kRegisterBackoffMs[] = {2000, 4000, 8000, 16000, 30000, 60000};
 // BlueZ 主动 Release()/适配器重启后重新注册（否则 HFP 电量源永久缺失）。
@@ -387,6 +390,8 @@ HfpBattery::HfpBattery(const QDBusConnection& bus, QObject* parent) : QObject(pa
     connect(&mRetryTimer, &QTimer::timeout, this, [this]() { onRetryTimer(); });
     mRegisterTimer.setSingleShot(true);
     connect(&mRegisterTimer, &QTimer::timeout, this, [this]() { registerProfile(); });
+    mDisconnectTimer.setSingleShot(true);
+    connect(&mDisconnectTimer, &QTimer::timeout, this, [this]() { pumpRadio(); });
     // 低频兜底（纯进程内定时器，不访问 D-Bus）：只在“会话预算还没用完、但没有排程”时补一次。
     mIdleTimer.setInterval(60000);
     connect(&mIdleTimer, &QTimer::timeout, this, [this]() { idleScan(); });
@@ -399,9 +404,21 @@ HfpBattery::~HfpBattery() {
     mRetryTimer.stop();
     mIdleTimer.stop();
     mRegisterTimer.stop();
+    mDisconnectTimer.stop();
+    // 单飞槽由本对象持有：析构后完成回调不会再跑，必须在这里归还，否则全局 radioBusy 永久卡死。
+    if (mRadioInFlight) {
+        mRadioInFlight                  = false;
+        bluetooth::activity().radioBusy = false;
+    }
+    mPendingDisconnects.clear();
     const auto devices = mConnections.keys();
     for (const auto& device : devices) {
-        if (auto* connection = mConnections.take(device)) connection->stop(QStringLiteral("released"));
+        // 析构期间不再对外发 batteryChanged(-1)：上游可能已开始销毁自己的成员。
+        if (auto* connection = mConnections.take(device)) {
+            connection->measured = {};
+            connection->closed   = {};
+            connection->stop(QStringLiteral("released"));
+        }
     }
     qDeleteAll(mConnections);
     if (mRegistered) {
@@ -430,10 +447,12 @@ void HfpBattery::reset() {
     mAttempted.clear();
     mPending.clear();
     mAttemptTokens.clear();
+    mPendingDisconnects.clear();
     mFailures.clear();
     mLastError.clear();
     mDue.clear();
     mRegisterTimer.stop();
+    mDisconnectTimer.stop();
     mRegisterDue      = 0;
     mRegisterFailures = 0;
     mRegisterPending  = false;
@@ -514,6 +533,7 @@ void HfpBattery::sync(const QSet<QString>& connectable, const QSet<QString>& kno
         mAttempted.remove(device);
         mAttemptTokens.remove(device);
         mPending.remove(device);
+        mPendingDisconnects.remove(device); // 设备已消失：残留 conn 由 BlueZ 清理，断开请求作废
         // 设备真的断开/取消配对：BlueZ 会自己销毁 RFCOMM conn，不需要 DisconnectProfile。
         if (auto* connection = mConnections.value(device)) connection->stop(QStringLiteral("device-gone"));
         mConnections.remove(device);
@@ -582,7 +602,14 @@ void HfpBattery::connectDevice(const QString& device) {
     if (mAttempted.contains(device) || mPending.contains(device) || mConnections.contains(device)) return;
     if (!mDevices.contains(device)) return;
     if (bluetooth::activity().adapterOff) return;
-    if (bluetooth::activity().reconnectBusy || bluetooth::activity().radioBusy) {
+    // 收尾的 DisconnectProfile 优先于任何新连接：清不掉 BlueZ 残留 conn 的话，新 ConnectProfile
+    // 只会 EALREADY“成功”并再次卡死，所以先让断开队列排空。
+    if (!mPendingDisconnects.isEmpty()) {
+        mDue[device] = nowMs() + bluetooth::btScaled(kRadioSlotPollMs);
+        armTimer();
+        return;
+    }
+    if (mRadioInFlight || bluetooth::activity().reconnectBusy || bluetooth::activity().radioBusy) {
         mDue[device] = nowMs() + bluetooth::btScaled(kBusyDeferMs);
         armTimer();
         return;
@@ -605,6 +632,7 @@ void HfpBattery::connectDevice(const QString& device) {
     mPending.insert(device);
     mDue.remove(device);
     // 全局无线电动作单飞：HFP/重连任何时刻最多一个 Connect/ConnectProfile 在途。
+    mRadioInFlight                          = true;
     bluetooth::activity().radioBusy         = true;
     bluetooth::activity().lastHfpAttemptMs  = nowMs();
     qInfo(
@@ -624,7 +652,14 @@ void HfpBattery::connectDevice(const QString& device) {
             QDBusPendingReply<> reply = *pending;
             pending->deleteLater();
             mPending.remove(device);
-            bluetooth::activity().radioBusy = false;
+            // 单飞槽只由发起本次调用的完成回调释放：即使 epoch 已变（reset/Release）也要归还，
+            // 否则 radioBusy 会永久卡死；epoch 检查只负责丢弃过期的业务结果。
+            if (mRadioInFlight) {
+                mRadioInFlight                  = false;
+                bluetooth::activity().radioBusy = false;
+            }
+            pumpRadio(); // 排队的 DisconnectProfile 优先于后续连接尝试
+            armTimer();
             if (epoch != mEpoch) return;
             if (!reply.isError()) {
                 // M3：调用成功不代表 SLC 已建立；30s 看门狗等 NewConnection。
@@ -645,11 +680,14 @@ void HfpBattery::connectDevice(const QString& device) {
             mAttempted.remove(device);
             mAttemptTokens.remove(device);
             if (reply.error().name() == QStringLiteral("org.bluez.Error.InProgress")) {
-                // 别人正在连/SDP browse：不是失败，顺延，不消耗额外预算。
-                mSessions[device].attempts = std::max(0, mSessions.value(device).attempts - 1);
-                mDue[device]               = nowMs() + bluetooth::btScaled(kBusyDeferMs);
-                qInfo("[BT电量] ConnectProfile 被 InProgress 拒绝，%d ms 后再看", bluetooth::btScaled(kBusyDeferMs));
-                armTimer();
+                // 不是失败（别人正在连/SDP browse），但本次 ConnectProfile 已经真的发出，
+                // 必须计入会话预算；否则反复 InProgress 会无限重发、绕过 ≤2 次上限。
+                qInfo(
+                    "[BT电量] ConnectProfile 被 InProgress 拒绝（会话第 %d/%d 次，按已发出计数）",
+                    mSessions.value(device).attempts,
+                    kSessionMaxAttempts
+                );
+                scheduleNextAttemptIfAllowed(device, "InProgress");
                 return;
             }
             ++mFailures[device];
@@ -683,25 +721,68 @@ void HfpBattery::scheduleNextAttemptIfAllowed(const QString& device, const char*
 void HfpBattery::requestDisconnectProfile(const QString& device) {
     // A：自己 close(fd) 后必须清 BlueZ 侧 conn，否则下一次 ConnectProfile 会 EALREADY“成功”，
     // 永远等不到 NewConnection（电量永久未知的死锁）。这是清理动作，不占会话预算。
-    if (!mRegistered || bluetooth::activity().radioBusy) return;
+    // 不能在 radioBusy 时直接丢弃：那会把“清残留”永久漏掉。先入队，再让单飞调度器
+    // 在槽空出来时优先补发（connectDevice 也会为此让路）。
+    if (!mRegistered) return;
+    if (!mPendingDisconnects.contains(device)) {
+        mPendingDisconnects.insert(device);
+        if (mRadioInFlight || bluetooth::activity().radioBusy)
+            qInfo(
+                "[BT电量] DisconnectProfile 延后（无线电忙）: %s",
+                macFromPath(device).toUtf8().constData()
+            );
+    }
+    pumpRadio();
+}
+
+void HfpBattery::startDisconnectProfile(const QString& device) {
+    mPendingDisconnects.remove(device);
+    const auto epoch = mEpoch;
+    mRadioInFlight                  = true;
     bluetooth::activity().radioBusy = true;
+    qInfo("[BT电量] DisconnectProfile: %s", macFromPath(device).toUtf8().constData());
     auto  request = bluezCall(device, QStringLiteral("org.bluez.Device1"), QStringLiteral("DisconnectProfile"));
     request << hfUuid;
     auto* watcher = new QDBusPendingCallWatcher(mBus.asyncCall(request), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, device](QDBusPendingCallWatcher* pending) {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, device, epoch](QDBusPendingCallWatcher* pending) {
         QDBusPendingReply<> reply = *pending;
         pending->deleteLater();
-        bluetooth::activity().radioBusy = false;
-        if (!reply.isError()) {
-            qInfo("[BT电量] DisconnectProfile 完成: %s", macFromPath(device).toUtf8().constData());
-            return;
+        // 即使 reset/Release 让 epoch 过期，单飞槽也必须由本次完成回调归还。
+        if (mRadioInFlight) {
+            mRadioInFlight                  = false;
+            bluetooth::activity().radioBusy = false;
         }
-        const QString name = reply.error().name();
-        if (name.endsWith(QStringLiteral("DoesNotExist")) || name.endsWith(QStringLiteral("NotSupported"))
-            || name.endsWith(QStringLiteral("Failed")) || name.endsWith(QStringLiteral("InProgress")))
-            return; // 通道本来就是干净的/BlueZ 正在自己拆：正常
-        qInfo("[BT电量] DisconnectProfile 失败: %s（%s）", name.toUtf8().constData(), reply.error().message().toUtf8().constData());
+        if (epoch == mEpoch) {
+            if (!reply.isError()) {
+                qInfo("[BT电量] DisconnectProfile 完成: %s", macFromPath(device).toUtf8().constData());
+            } else {
+                const QString name = reply.error().name();
+                if (!name.endsWith(QStringLiteral("DoesNotExist")) && !name.endsWith(QStringLiteral("NotSupported"))
+                    && !name.endsWith(QStringLiteral("Failed")) && !name.endsWith(QStringLiteral("InProgress")))
+                    qInfo(
+                        "[BT电量] DisconnectProfile 失败: %s（%s）",
+                        name.toUtf8().constData(),
+                        reply.error().message().toUtf8().constData()
+                    );
+            }
+        }
+        pumpRadio();
+        armTimer();
     });
+}
+
+void HfpBattery::pumpRadio() {
+    mDisconnectTimer.stop();
+    if (!mRegistered) return;
+    if (mRadioInFlight || bluetooth::activity().radioBusy) {
+        // 槽被别的模块（重连）占用：稍后再试，不产生 D-Bus 流量。
+        if (!mPendingDisconnects.isEmpty()) mDisconnectTimer.start(bluetooth::btScaled(kRadioSlotPollMs));
+        return;
+    }
+    if (mPendingDisconnects.isEmpty()) return;
+    // 必须先拷贝：startDisconnectProfile 会先把该 key 从 set 里移除，引用随即失效。
+    const QString device = *mPendingDisconnects.begin();
+    startDisconnectProfile(device);
 }
 
 void HfpBattery::closeDevice(const QString& device, bool deviceGone) {
@@ -729,6 +810,11 @@ void HfpBattery::armTimer() {
 
 void HfpBattery::onRetryTimer() {
     if (!mRegistered) return;
+    // 清残留 conn 优先：排队未空时先补 DisconnectProfile，连接尝试留到断开完成后的 armTimer。
+    if (!mPendingDisconnects.isEmpty()) {
+        pumpRadio();
+        if (!mPendingDisconnects.isEmpty() || mRadioInFlight || bluetooth::activity().radioBusy) return;
+    }
     const qint64 now = nowMs();
     QStringList  due;
     for (auto it = mDue.cbegin(); it != mDue.cend(); ++it) {
@@ -764,11 +850,13 @@ void HfpBattery::Release() {
     mAttempted.clear();
     mPending.clear();
     mAttemptTokens.clear();
+    mPendingDisconnects.clear();
     mDue.clear();
     mSessions.clear();
     mRegistered = false;
     mOwner.clear();
     mRetryTimer.stop();
+    mDisconnectTimer.stop();
     qInfo("[BT电量] Profile1 被 BlueZ 释放，%d ms 后重新注册", bluetooth::btScaled(kReleaseReRegisterMs));
     scheduleRegister(bluetooth::btScaled(kReleaseReRegisterMs));
 }
@@ -804,6 +892,8 @@ void HfpBattery::NewConnection(
         sendErrorReply(QStringLiteral("org.bluez.Error.Rejected"), QStringLiteral("Cannot own RFCOMM socket"));
         return;
     }
+    // 新的通道已经建立：之前排队的 DisconnectProfile 会误拆这条连接，必须作废。
+    mPendingDisconnects.remove(path);
     if (auto* old = mConnections.take(path)) old->stop(QStringLiteral("replaced"));
     auto* connection = new HfpBatteryConnection(owned, macFromPath(path), this);
     mConnections.insert(path, connection);

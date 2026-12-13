@@ -94,9 +94,9 @@ MusicPlayer::MusicPlayer() : Logger("MusicPlayer") {
         cancelShutdownTimer();
         ScreenManager::getInstance().requestPowerOff();
     });
-    // 需求 5：语音识别打断播放的兜底恢复。正常路径由 KeyBoard 在停止录音后调用
-    // restoreAfterVoiceInterrupt()；识别流程如果异常结束（超时、输入页被销毁导致不经过
-    // stopVoiceInput），这里保证音乐不会一直停在被打断的状态。
+    mVoiceRestoreTimer.setSingleShot(true);
+    connect(&mVoiceRestoreTimer, &QTimer::timeout, this, &MusicPlayer::restoreAfterVoiceInterrupt);
+    // 厂商流程漏发结束通知时兜底恢复。
     mVoiceInterruptGuardTimer.setSingleShot(true);
     connect(&mVoiceInterruptGuardTimer, &QTimer::timeout, this, [this]() {
         if (!mVoiceInterrupt.valid) return;
@@ -415,7 +415,12 @@ void MusicPlayer::recoverIfPlayFailed() {
 //  - 恢复失败不会阻塞 UI，最差回到本次修复之前的状态（用户再点一次播放即可）。
 
 void MusicPlayer::rememberVoiceInterrupt() {
-    if (mVoiceInterrupt.valid) return; // 语音键连点：保留最早那份（更接近真实被打断的时刻）
+    mVoiceRestoreTimer.stop();
+    if (mVoiceInterrupt.valid) {
+        // 新录音可能在上一次释放音频会话前开始，沿用最初的播放现场。
+        mVoiceInterruptGuardTimer.start();
+        return;
+    }
 
     auto*         manager  = YPointer<YMediaPlayerManager>::getInstance();
     const QString hostFile = manager ? hostLocalFile(manager) : QString();
@@ -442,13 +447,19 @@ void MusicPlayer::rememberVoiceInterrupt() {
     );
 }
 
+void MusicPlayer::scheduleVoiceRestore(int delayMs) {
+    if (mVoiceInterrupt.valid) mVoiceRestoreTimer.start(delayMs);
+}
+
 void MusicPlayer::forgetVoiceInterrupt() {
+    mVoiceRestoreTimer.stop();
     mVoiceInterruptGuardTimer.stop();
     if (!mVoiceInterrupt.valid) return;
     mVoiceInterrupt = VoiceInterrupt{};
 }
 
 void MusicPlayer::restoreAfterVoiceInterrupt() {
+    mVoiceRestoreTimer.stop();
     mVoiceInterruptGuardTimer.stop();
     if (!mVoiceInterrupt.valid) return; // 没有现场：识别没有打断到播放，什么都不做
 

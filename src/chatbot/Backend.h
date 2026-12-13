@@ -466,6 +466,10 @@ private:
 
     QVector<MessageData>&       currentMessages();
     const QVector<MessageData>& currentMessages() const;
+    // 会话历史不设条数上限：旧版的 MAX_HISTORY_SIZE = 100 与十几处 removeFirst() 已在
+    // 04878a7（按 token 压缩上下文）里删除。超过模型上下文时只压缩"发出去的请求体"
+    // （ContextBudget::prepareContext），session.messages 始终保留完整历史；保存/加载
+    // 也不得按条数截断。历史列表里的对话数由 getSessions() 按实际对话消息统计。
 
     // 会话管理
     QMap<QString, SessionData> m_sessions;

@@ -1166,6 +1166,21 @@ void ChatBot::initSessions() {
             }
 
             info("已加载 {} 个会话", m_sessions.size());
+            // 历史不设条数上限（见 Backend.h）。把长会话的真实条数和界面会显示的对话数
+            // 打进日志：设备上遇到"记录消失"时可以直接核对，不用猜是不是又被砍到 100 条。
+            int totalHistory = 0;
+            for (auto it = m_sessions.constBegin(); it != m_sessions.constEnd(); ++it) {
+                const auto& messages = it.value().messages;
+                totalHistory += static_cast<int>(messages.size());
+                if (messages.size() <= 100) continue;
+                info(
+                    "会话 {}: 历史 {} 条（界面显示 {} 条对话），未受旧版 100 条上限影响",
+                    it.value().id.toStdString(),
+                    messages.size(),
+                    conversationMessageCount(messages)
+                );
+            }
+            info("会话历史共 {} 条（保存/加载均不截断，压缩只改请求体）", totalHistory);
             if (!m_retainedSessionFiles.isEmpty())
                 warn("有 {} 个会话文件没能完整加载，原文件已保留", m_retainedSessionFiles.size());
         } catch (const std::exception& e) {
@@ -3381,14 +3396,36 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
     }
 
     const auto session = m_sessions.constFind(m_currentSessionId);
+    // 历史不设上限、也不会因为压缩而丢：压缩只重写上面这份 requestBody 副本，
+    // session.messages 必须逐字节保持原样（列表/详情/重新生成都读它）。这里记下条数，
+    // 下面任何分支都不允许改动它——将来若有人把压缩做成"删历史"，日志会立刻指出来。
+    const int historyCountBeforeCompaction =
+        session == m_sessions.constEnd() ? 0 : static_cast<int>(session->messages.size());
     auto plan = prepareContext(requestBody, usesResponsesApi(), m_maxContextSize,
                                session == m_sessions.constEnd() ? ContextSummary{} : session->contextSummary);
+    if (session != m_sessions.constEnd()
+        && static_cast<int>(session->messages.size()) != historyCountBeforeCompaction) {
+        error(
+            "上下文压缩过程中会话历史条数发生变化: {} -> {}，已取消本次请求（历史应完整保留）",
+            historyCountBeforeCompaction,
+            session->messages.size()
+        );
+        emit errorOccurred("上下文压缩异常，本次请求已取消；对话历史未被改动。");
+        return;
+    }
     if (plan.status == ContextCompaction::TooLarge
         || (plan.status == ContextCompaction::Compact && session == m_sessions.constEnd() && !plan.fallbackFits)) {
         emit errorOccurred("估算上下文超出模型设置的 Token 上限。请缩短当前输入或调高上限。");
         return;
     }
     if (plan.status == ContextCompaction::Compact && session != m_sessions.constEnd()) {
+        // 压缩规模写进日志：回答变慢或命中率下降时，先确认是不是压缩变频繁了
+        // （每压缩一次，压缩后的主请求从 system 之后都要重新计费一次）。
+        info(
+            "[Cache] 上下文压缩触发：把较早的 {} 条消息换成摘要，保留 {} 条（含 system）",
+            plan.summary.coveredItems,
+            plan.retainedInput.size()
+        );
         auto request = std::make_shared<ContextRequest>(ContextRequest{
             std::move(requestBody), std::move(plan), session->messages, m_currentSessionId, m_apiEndpoint, m_apiKey,
             m_model, seq, m_maxContextSize, usesResponsesApi(), m_isStreaming, hasPdf || deepseekAdapter,

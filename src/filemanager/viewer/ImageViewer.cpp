@@ -290,9 +290,10 @@ QString ImageViewer::source() const {
         return "";
     
     // WebP 图片返回 provider 路径供静态预览
+    // 每次打开都带唯一 revision，避免不同 WebP 共用同一个 image:// 缓存 key 而显示旧图
     if (isWebP()) {
         const_cast<WebPImageProvider*>(m_webpProvider)->setCurrentWebPPath(fullPath());
-        return "image://webp/current";
+        return QString("image://webp/current?rev=%1").arg(m_sourceRevision);
     }
     
     return QString("file://%1").arg(fullPath());
@@ -341,6 +342,7 @@ bool ImageViewer::isAnimatedWebP() const {
 void ImageViewer::open(const QString &path) {
     m_absolutePath.clear();
     m_openingFileName = path;
+    ++m_sourceRevision;
     emit sourceChanged();
 }
 
@@ -353,6 +355,7 @@ bool ImageViewer::openAbsolute(const QString &path) {
 
     m_absolutePath = file.canonicalFilePath();
     m_openingFileName = file.fileName();
+    ++m_sourceRevision;
     emit sourceChanged();
     return true;
 }

@@ -90,6 +90,7 @@ private:
 
     QString m_openingFileName;
     QString m_absolutePath;
+    quint64 m_sourceRevision = 0;
     WebPImageProvider* m_webpProvider;
 };
 

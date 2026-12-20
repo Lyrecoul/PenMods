@@ -8,12 +8,14 @@
 
 #include "common/Event.h"
 #include "common/Utils.h"
+#include "common/util/System.h"
 
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QList>
 #include <QProcess>
 #include <QQmlContext>
 #include <QQuickView>
@@ -21,9 +23,12 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <memory>
 #include <mutex>
+#include <sys/stat.h>
 
 #include <unistd.h>
 
@@ -34,6 +39,13 @@ namespace {
 // fonts.conf 里唯一的 <dir>；真字体在 /usr/lib/fonts（见 AGENTS.md 的 MathJax 一节）。
 constexpr auto kFontDir       = "/usr/share/fonts";
 constexpr auto kFontDirSource = "/usr/lib/fonts";
+constexpr auto kCacheDir      = "/var/cache/fontconfig";
+constexpr auto kFontsConfDir  = "/etc/fonts";
+constexpr auto kFontsConfFile = "/etc/fonts/fonts.conf";
+
+// /var 是 tmpfs，每次开机清空；缓存以只读副本的形式落在持久化状态目录里，下次开机直接拷回去。
+// 名字和 /var/cache/fontconfig 保持一致，方便对照。
+constexpr auto kBackupSubdir = "fontconfig";
 
 // fontconfig 的 cache 文件：<hash8>-<machine>.cache-<格式版本>。空目录写出来的缓存只有几百字节，
 // 真扫到字体是几百 KB，所以用 1 KiB 当门槛，再校验文件头，避免把上次中断留下的残片当成"已就绪"。
@@ -77,7 +89,7 @@ bool fontDirLooksUsable() {
 // fc-cache 会写到哪个目录：编译进去的是 /var/cache/fontconfig（设备上 fc-cache -v 只 clean 这一个），
 // 另两个只是 $HOME 未设时 fc-cache 会退回到的位置，列上是为了不误判成"没有缓存"而白扫 40 秒。
 QStringList cacheDirCandidates() {
-    QStringList dirs{QStringLiteral("/var/cache/fontconfig")};
+    QStringList dirs{QString::fromLatin1(kCacheDir)};
     const auto  xdg = qEnvironmentVariable("XDG_CACHE_HOME");
     if (!xdg.isEmpty()) {
         dirs << xdg + QStringLiteral("/fontconfig");
@@ -86,6 +98,9 @@ QStringList cacheDirCandidates() {
     dirs << (home.isEmpty() ? QStringLiteral("/.cache/fontconfig") : home + QStringLiteral("/.cache/fontconfig"));
     return dirs;
 }
+
+// 缓存是只读副本，放持久化的状态目录；每次重启 /var 清空后从这里拷回。
+QString backupCacheDir() { return util::getStateDirectory() + QLatin1Char('/') + QLatin1String(kBackupSubdir); }
 
 bool looksLikeCacheFile(const QString& path) {
     const QFileInfo info(path);
@@ -100,23 +115,81 @@ bool looksLikeCacheFile(const QString& path) {
     return head.size() == 4 && std::memcmp(head.constData(), kCacheMagic, sizeof(kCacheMagic)) == 0;
 }
 
+qint64 newestCacheMTimeIn(const QString& dirPath) {
+    qint64     newest = 0;
+    const QDir dir(dirPath);
+    for (const auto& name : dir.entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot)) {
+        if (!name.contains(QStringLiteral(".cache-"))) {
+            continue;
+        }
+        const auto path = dir.filePath(name);
+        if (!looksLikeCacheFile(path)) {
+            continue;
+        }
+        newest = std::max(newest, QFileInfo(path).lastModified().toMSecsSinceEpoch());
+    }
+    return newest;
+}
+
 // 现有缓存的最新时间戳（0 = 一份都没有）。
 qint64 newestCacheMTime() {
     qint64 newest = 0;
     for (const auto& dirPath : cacheDirCandidates()) {
-        const QDir dir(dirPath);
-        for (const auto& name : dir.entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot)) {
-            if (!name.contains(QStringLiteral(".cache-"))) {
-                continue;
-            }
-            const auto path = dir.filePath(name);
-            if (!looksLikeCacheFile(path)) {
-                continue;
-            }
-            newest = std::max(newest, QFileInfo(path).lastModified().toMSecsSinceEpoch());
+        newest = std::max(newest, newestCacheMTimeIn(dirPath));
+    }
+    return newest;
+}
+
+// 影响 fontconfig 缓存内容的所有输入里最新的时间戳：字体目录 + 字体配置。
+// 只比字体目录的话，fonts.conf 改过之后旧缓存会被当成"仍然新鲜"而跳过重建。
+qint64 newestFontInputMTime() {
+    qint64 newest = 0;
+    for (const auto& path : {kFontDir, kFontsConfDir, kFontsConfFile}) {
+        const QFileInfo info(QString::fromLatin1(path));
+        if (info.exists()) {
+            newest = std::max(newest, info.lastModified().toMSecsSinceEpoch());
         }
     }
     return newest;
+}
+
+// 拷贝时间戳（POSIX futimens 保留文件系统允许的最高精度）。
+// 注意 /userdata 的 ext4 只有秒级时间戳，/var 的 tmpfs 有纳秒级：跨这两个目录比较 mtime 时
+// 不能要求毫秒级相等（备份上的 mtime 会被截到整秒），只按"是否有可用缓存"判断。
+bool copyFileMTime(const QString& src, const QString& dst) {
+    struct stat st {};
+    if (::stat(QFile::encodeName(src).constData(), &st) != 0) {
+        return false;
+    }
+    const int fd = ::open(QFile::encodeName(dst).constData(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    const struct timespec times[2] = {st.st_atim, st.st_mtim};
+    const bool            ok       = ::futimens(fd, times) == 0;
+    ::close(fd);
+    return ok;
+}
+
+// rename(2) 原子覆盖目标；QFile::rename 在目标已存在时会失败。
+bool replaceFile(const QString& from, const QString& to) {
+    return std::rename(QFile::encodeName(from).constData(), QFile::encodeName(to).constData()) == 0;
+}
+
+// 持久化副本里是否有与当前字体/配置匹配的可用缓存。
+bool hasValidBackup(qint64 inputMTime) {
+    const QString cacheDir = backupCacheDir();
+    const QDir    dir(cacheDir);
+    for (const auto& name : dir.entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot)) {
+        if (!name.contains(QStringLiteral(".cache-"))) {
+            continue;
+        }
+        const auto path = dir.filePath(name);
+        if (looksLikeCacheFile(path) && QFileInfo(path).lastModified().toMSecsSinceEpoch() >= inputMTime) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // rootfs 反正是 rw 的（Mod::onUiCompleted 也会 remount），只有真写不进去时才重挂一次。
@@ -171,11 +244,15 @@ void FontCache::_install() {
         }
 
         const auto   newest     = newestCacheMTime();
-        const qint64 fontsMTime = QFileInfo(QString::fromLatin1(kFontDir)).lastModified().toMSecsSinceEpoch();
+        const qint64 fontsMTime = newestFontInputMTime();
         mCacheReady             = newest > 0;
         const bool stale        = mCacheReady && fontsMTime > newest;
 
         if (mCacheReady && !stale && !mFontDirRepaired) {
+            // 第一次升级到带持久化的版本时 /var 里可能已经有刚建好的缓存：补一份备份，下次开机就不用等。
+            if (!hasValidBackup(fontsMTime) && _persistCache()) {
+                info("Saved fontconfig cache backup to {}", backupCacheDir().toStdString());
+            }
             info("fontconfig cache is ready, nothing to do");
             return;
         }
@@ -189,6 +266,12 @@ void FontCache::_install() {
             return;
         }
 
+        if (!mFontDirRepaired && !mCacheReady && _restoreCache(fontsMTime)) {
+            mCacheReady = true;
+            info("Restored fontconfig cache from {}, skipped fc-cache", backupCacheDir().toStdString());
+            return;
+        }
+
         if (mFontDirRepaired) {
             warn("Linked {} -> {}, building the fontconfig cache", kFontDir, kFontDirSource);
         } else if (!mCacheReady) {
@@ -198,6 +281,109 @@ void FontCache::_install() {
         }
         _rebuildCache();
     });
+}
+
+bool FontCache::_restoreCache(qint64 inputMTime) {
+    const QString backupPath = backupCacheDir();
+    const QDir    backupDir(backupPath);
+    if (!backupDir.exists()) {
+        return false;
+    }
+
+    const QDir cacheDir(QString::fromLatin1(kCacheDir));
+    if (!QDir().mkpath(cacheDir.absolutePath())) {
+        warn("Cannot create {}, cannot restore fontconfig cache", kCacheDir);
+        return false;
+    }
+
+    struct CacheEntry {
+        QString name;
+        qint64  mtime;
+    };
+    QList<CacheEntry> entries;
+    for (const auto& name : backupDir.entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot)) {
+        if (!name.contains(QStringLiteral(".cache-"))) {
+            continue;
+        }
+        const auto path = backupDir.filePath(name);
+        if (!looksLikeCacheFile(path)) {
+            continue;
+        }
+        const auto mtime = QFileInfo(path).lastModified().toMSecsSinceEpoch();
+        if (mtime < inputMTime) {
+            // 备份比字体/配置旧：跟 /var 里的过期缓存一样处理，交给 fc-cache 重建。
+            return false;
+        }
+        entries.append({name, mtime});
+    }
+    if (entries.isEmpty()) {
+        return false;
+    }
+
+    for (const auto& entry : entries) {
+        const QString dst = cacheDir.filePath(entry.name);
+        const QString tmp = cacheDir.filePath(QStringLiteral(".") + entry.name + QStringLiteral(".restore"));
+        QFile::remove(tmp);
+        if (!QFile::copy(backupDir.filePath(entry.name), tmp)) {
+            warn("Cannot copy {} from backup to {}", entry.name.toStdString(), kCacheDir);
+            QFile::remove(tmp);
+            return false;
+        }
+        if (!copyFileMTime(backupDir.filePath(entry.name), tmp)) {
+            warn("Cannot preserve mtime of restored cache {}", entry.name.toStdString());
+            QFile::remove(tmp);
+            return false;
+        }
+        if (!replaceFile(tmp, dst)) {
+            warn("Cannot move restored cache {} into place ({})", entry.name.toStdString(), std::strerror(errno));
+            QFile::remove(tmp);
+            return false;
+        }
+    }
+    return newestCacheMTimeIn(QString::fromLatin1(kCacheDir)) >= inputMTime;
+}
+
+bool FontCache::_persistCache() {
+    const QDir    cacheDir(QString::fromLatin1(kCacheDir));
+    const QString backupPath = backupCacheDir();
+    if (!QDir().mkpath(backupPath)) {
+        warn("Cannot create fontconfig backup directory {}", backupPath.toStdString());
+        return false;
+    }
+    const QDir backupDir(backupPath);
+
+    QStringList kept;
+    for (const auto& name : cacheDir.entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot)) {
+        if (!name.contains(QStringLiteral(".cache-"))) {
+            continue;
+        }
+        const auto src = cacheDir.filePath(name);
+        if (!looksLikeCacheFile(src)) {
+            continue;
+        }
+        const QString dst   = backupDir.filePath(name);
+        const QString tmp   = backupDir.filePath(QStringLiteral(".") + name + QStringLiteral(".tmp"));
+        QFile::remove(tmp);
+        if (!QFile::copy(src, tmp) || !copyFileMTime(src, tmp) || !replaceFile(tmp, dst)) {
+            warn("Cannot save fontconfig cache {} to {}", name.toStdString(), backupPath.toStdString());
+            QFile::remove(tmp);
+            return false;
+        }
+        kept << name;
+    }
+    if (kept.isEmpty()) {
+        return false;
+    }
+
+    // 清掉上一次留下的旧缓存/半成品，避免备份目录无限增长；第一次运行后备份就已存在，不会反复写盘。
+    for (const auto& name : backupDir.entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot)) {
+        const bool isCache = name.contains(QStringLiteral(".cache-"));
+        const bool isTemp  = name.endsWith(QStringLiteral(".tmp"));
+        if ((isCache && !kept.contains(name)) || isTemp) {
+            QFile::remove(backupDir.filePath(name));
+        }
+    }
+    return newestCacheMTimeIn(backupPath) > 0;
 }
 
 bool FontCache::_linkFontDir() {
@@ -266,6 +452,9 @@ void FontCache::_rebuildCache() {
                 mCacheReady = newestCacheMTime() > 0;
                 if (mCacheReady) {
                     info("fc-cache finished in {} ms, fontconfig cache is ready", elapsed->elapsed());
+                    if (_persistCache()) {
+                        info("Saved fontconfig cache backup to {}", backupCacheDir().toStdString());
+                    }
                 } else {
                     error("fc-cache exited 0 but no usable cache appeared in /var/cache/fontconfig");
                 }

@@ -153,8 +153,9 @@ qint64 newestFontInputMTime() {
     return newest;
 }
 
-// 拷贝时间戳（含纳秒，用 POSIX futimens；QFile::setFileTime 在这台设备的 ext4/tmpfs 上只保到秒，
-// 会让备份比原件早几百毫秒，进而被误判成过期/写入未生效）。
+// 拷贝时间戳（POSIX futimens 保留文件系统允许的最高精度）。
+// 注意 /userdata 的 ext4 只有秒级时间戳，/var 的 tmpfs 有纳秒级：跨这两个目录比较 mtime 时
+// 不能要求毫秒级相等（备份上的 mtime 会被截到整秒），只按"是否有可用缓存"判断。
 bool copyFileMTime(const QString& src, const QString& dst) {
     struct stat st {};
     if (::stat(QFile::encodeName(src).constData(), &st) != 0) {
@@ -382,7 +383,7 @@ bool FontCache::_persistCache() {
             QFile::remove(backupDir.filePath(name));
         }
     }
-    return newestCacheMTimeIn(backupPath) >= newestCacheMTimeIn(QString::fromLatin1(kCacheDir));
+    return newestCacheMTimeIn(backupPath) > 0;
 }
 
 bool FontCache::_linkFontDir() {

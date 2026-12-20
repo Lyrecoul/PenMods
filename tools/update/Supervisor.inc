@@ -94,7 +94,8 @@ int supervise(Store& store, char** argv) {
             fault("trial-armed");
         } else generationId = state.at("confirmed").get<std::string>();
         try {
-            store.validateGeneration(generationId);
+            // 候选（trial）必须全量哈希；已确认版本命中校验缓存时跳过重复哈希。
+            store.validateGeneration(generationId, !trial);
         } catch (const std::exception& error) {
             if (trial) {
                 rollback(store, state, std::string("candidate validation failed: ") + error.what());
@@ -103,11 +104,11 @@ int supervise(Store& store, char** argv) {
                 generationId = state.at("confirmed");
             }
             try {
-                store.validateGeneration(generationId);
+                store.validateGeneration(generationId, true);
             } catch (const std::exception&) {
                 if (!state["previous"].is_string()) throw;
                 generationId = state["previous"].get<std::string>();
-                store.validateGeneration(generationId);
+                store.validateGeneration(generationId, true);
                 state["confirmed"]  = generationId;
                 state["previous"]   = nullptr;
                 state["pending"]    = nullptr;

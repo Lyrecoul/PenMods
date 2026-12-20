@@ -169,8 +169,16 @@ symlink selects a full combination. Staging fsyncs files and directories before
 publishing a generation and pending journal entry. On launch the helper durably
 arms one trial before changing the pointer. An interrupted armed trial is rolled
 back rather than retried. A valid state backup recovers a corrupt JSON journal.
-Every referenced payload is rehashed before launching; a damaged confirmed
-generation can fall back to the retained previous generation. If the userdisk
+Every referenced payload is verified before launching; a damaged confirmed
+generation can fall back to the retained previous generation. Candidate (trial),
+`enable`, `init`, and emergency recovery paths always perform the full SHA-256
+rehash. A confirmed generation that passed a full rehash records a stamp under
+`verified/<generation>.json` (manifest SHA-256 plus each payload's size, mtime,
+ctime, inode and device); subsequent launches with the same stamp and metadata
+skip re-reading immutable payloads, which removes the multi-second startup hash
+on constrained devices. Any missing or changed file, manifest, or stamp falls
+back to the full rehash before rollback decisions are made;
+`PENMODS_UPDATE_FULL_VERIFY=1` forces it unconditionally. If the userdisk
 volume or both journals are unavailable, run alone validates and restores the
 independent userdata .pre-update-system core/resource backups, then supervises
 the original app without update environment variables. Before first migration,

@@ -303,6 +303,32 @@ for seq in range(20):
         self.call("run", "--", "/bin/true")
         self.assertEqual(self.status()["active"], self.baseline)
 
+    def test_verified_stamp_cache_skips_rehash_but_detects_metadata_change(self):
+        # 候选首次试运行仍做全量哈希，通过后写入校验缓存。
+        self.call("stage", *self.package())
+        self.call("run", "--", *self.app("healthy"))
+        active = self.status()["active"]
+        self.assertNotEqual(active, self.baseline)
+        stamp = self.root / "verified" / (active + ".json")
+        self.assertTrue(stamp.is_file())
+        self.assertEqual(json.loads(stamp.read_text())["generation"], active)
+        # 确认版启动命中缓存：不重写 stamp（保留手工加的 marker）。
+        data = json.loads(stamp.read_text()); data["marker"] = 1; stamp.write_text(json.dumps(data))
+        self.call("run", "--", "/bin/true")
+        self.assertEqual(json.loads(stamp.read_text()).get("marker"), 1)
+        # 显式要求全量校验时重新哈希并重写 stamp。
+        self.call("run", "--", "/bin/true", env={"PENMODS_UPDATE_FULL_VERIFY": "1"})
+        self.assertNotIn("marker", json.loads(stamp.read_text()))
+        # 同大小原地改一字节、还原 mtime：ctime 变化使 stamp 失效，全量哈希发现损坏并回退。
+        manifest = json.loads((self.root / "generations" / active / "manifest.json").read_text())
+        object_id = manifest["components"]["core"]["object"]
+        payload = self.root / "objects" / object_id / "libPenMods.so"
+        before = payload.stat()
+        raw = bytearray(payload.read_bytes()); raw[-1] ^= 1
+        payload.write_bytes(raw); os.utime(payload, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.call("run", "--", "/bin/true")
+        self.assertEqual(self.status()["active"], self.baseline)
+
     def test_launcher_installer_exact_backup_idempotence_and_rejection(self):
         launcher = self.prefix / "usr/bin/runDictPen"
         launcher.parent.mkdir(parents=True)

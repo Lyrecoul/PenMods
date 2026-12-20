@@ -108,6 +108,9 @@ private:
         int     ocrHeight{0};
         int     pass{0};
         bool    ocrEnabled{false};
+        // 只为推进输出序号而补的空结果：捕获开关在扫描结束时恰好关闭，
+        // 不向任一接收方发图/错误。
+        bool    suppressOutput{false};
     };
 
     struct LineImage {

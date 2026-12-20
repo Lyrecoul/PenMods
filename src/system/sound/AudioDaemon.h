@@ -21,7 +21,7 @@ namespace mod {
 enum class AudioSource {
     TTS,        ///< TTS 播放（扫描翻译朗读）
     MUSIC,      ///< 音乐播放（MusicPlayer）
-    FILE_PLAY,  ///< 文件音频播放
+    FILE_PLAY,  ///< 文件/内嵌视频音频播放
     SYSTEM,     ///< 系统音频（录音等）
 };
 
@@ -68,6 +68,18 @@ public:
     void setEnabled(bool enabled) { mEnabled = enabled; }
     bool isEnabled() const { return mEnabled; }
 
+    /// 确保系统音频输出处于打开状态。与 acquire 不同，这里不会改动引用计数；
+    /// 供已知音频路由切换或从息屏恢复后主动重新打开输出。
+    Q_INVOKABLE void ensureOutput(const QString& reason);
+
+    /// 强制重建一次系统音频输出（关闭后重新打开）。用于蓝牙耳机切换、亮屏恢复等
+    /// 时候底层设备已经失效但厂商状态仍认为打开的场合；没有活动音频时不做任何事。
+    Q_INVOKABLE void recoverOutput(const QString& reason);
+
+    /// QML 视频等不经过宿主播放器的音频输出持有/释放。
+    Q_INVOKABLE void acquireFilePlayback();
+    Q_INVOKABLE void releaseFilePlayback();
+
     // --- hook 决策辅助接口 ---
     bool shouldOpenAudioOutput();
     void notifyOpenDone();
@@ -100,6 +112,7 @@ private:
     void _onCloseTimeout();
     void _onCleanupTick();
     void _scheduleWakeLockCheck();
+    void _performOutputRecovery();
 
     // --- 状态 ---
     AudioDaemonState mState{AudioDaemonState::IDLE};
@@ -117,6 +130,8 @@ private:
     QTimer* mCloseDelayTimer{nullptr};
     QTimer* mCleanupTimer{nullptr};
     QTimer* mInotifyDebounceTimer{nullptr};
+    QTimer* mRecoverTimer{nullptr};
+    QString mRecoverReason;
 
     // --- inotify ---
     int                   mInotifyFd{-1};

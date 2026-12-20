@@ -155,6 +155,7 @@ void VolumeGuard::refresh() {
             if (mOutput.exchange(output) != output) {
                 mMeasured = -1;
                 emit outputChanged();
+                if (output >= 0) emit routeChanged();
                 spdlog::info("VolumeGuard: output={}, limit={}", output, currentLimit());
             }
             // A request or worker write during this read invalidates the sample.

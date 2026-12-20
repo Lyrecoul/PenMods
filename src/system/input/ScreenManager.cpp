@@ -184,6 +184,13 @@ void ScreenManager::onScreenOn() {
             );
             process->start("screen_onoff", {"on"});
         });
+        // 息屏时音频路由/输出可能已被系统回收；亮屏稳定后再确保当前播放会话重建输出。
+        QTimer::singleShot(300, this, [this, sequence]() {
+            // 仍有引用时 recoverOutput 只会重新执行打开、不会关闭输出；没有引用时才
+            // 重建残留会话。这里不能按引用数拦截，否则亮屏后音乐仍可能没有声音。
+            if (mScreenOn && sequence == mScreenStateSeq)
+                AudioDaemon::getInstance().recoverOutput(QStringLiteral("亮屏恢复"));
+        });
     }
     info(
         "screen on：charging={} external_power={}（重置关机计时；audio_lock={}）",

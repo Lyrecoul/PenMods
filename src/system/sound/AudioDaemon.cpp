@@ -10,10 +10,12 @@
 #include "base/YPointer.h"
 #include "common/Event.h"
 #include "common/Utils.h"
+#include "system/sound/VolumeGuard.h"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QQmlContext>
 
 #include <signal.h>
 #include <unistd.h>
@@ -59,6 +61,26 @@ AudioDaemon::AudioDaemon() : Logger("AudioDaemon") {
     mInotifyDebounceTimer->setSingleShot(true);
     connect(mInotifyDebounceTimer, &QTimer::timeout, this, [this]() { _onWakeLockChange(); });
 
+    // 输出恢复需要避开音频路由切换/亮屏正在执行的厂商代码，稍后一拍再重建。
+    mRecoverTimer = new QTimer(this);
+    mRecoverTimer->setSingleShot(true);
+    connect(mRecoverTimer, &QTimer::timeout, this, &AudioDaemon::_performOutputRecovery);
+
+    // VolumeGuard 每秒读取当前物理输出路径。只有路径真的改变时重建输出，避免
+    // 音量设置变化或周期性读值触发无意义的开关。
+    connect(&VolumeGuard::getInstance(), &VolumeGuard::routeChanged, this, [this]() {
+        if (mRefCount > 0) {
+            // 正在播放/录音/放视频时不能关闭音频进程，只重新应用新的输出路由。
+            ensureOutput(QStringLiteral("音频路由切换"));
+        } else {
+            recoverOutput(QStringLiteral("音频路由切换"));
+        }
+    });
+
+    connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView&, QQmlContext* context) {
+        context->setContextProperty("audioDaemon", this);
+    });
+
     // 读取配置（如果存在）
     json cfg = Config::getInstance().read("AudioDaemon");
     if (cfg.contains("enabled"))        mEnabled      = cfg["enabled"].get<bool>();
@@ -85,7 +107,7 @@ int AudioDaemon::acquire(AudioSource source) {
         return mRefCount;
     }
 
-    bool needsOpen      = (mRefCount == 0 && mState == AudioDaemonState::IDLE);
+    const bool firstRef = mRefCount == 0;
     int& sourceRefCount = mSourceRefCounts[_sourceIndex(source)];
 
     // 每个 source 的首个引用持有对应锁文件，避免重复 acquire 被一次 release 提前解锁。
@@ -105,11 +127,11 @@ int AudioDaemon::acquire(AudioSource source) {
     info("acquire({}) → refCount={}, sourceRefCount={}", sourceToString(source), mRefCount, sourceRefCount);
     emit refCountChanged(mRefCount);
 
-    // 如果音频输出当前处于关闭状态（IDLE），主动打开
-    if (needsOpen) {
+    // 一串新音频开始时主动重新打开输出：上一首释放引用后状态机可能还停在
+    // PLAYING/CLOSE_DELAY，仅凭状态判断会跳过打开，实际设备却没有了声音。
+    if (firstRef) {
         info("acquire: 引用计数从 0 增加，主动打开音频输出");
-        auto result = PEN_CALL(uint64, "_ZN12YSoundCenter15openAudioOutputEv", void*)(YPointer<YSoundCenter>::getInstance());
-        info("acquire: openAudioOutput 主动打开完成, ret={}", result);
+        ensureOutput(QStringLiteral("acquire"));
     }
 
     return mRefCount;
@@ -138,6 +160,12 @@ int AudioDaemon::release(AudioSource source) {
     return mRefCount;
 }
 
+void AudioDaemon::acquireFilePlayback() { acquire(AudioSource::FILE_PLAY); }
+
+void AudioDaemon::releaseFilePlayback() {
+    while (sourceRefCount(AudioSource::FILE_PLAY) > 0) release(AudioSource::FILE_PLAY);
+}
+
 // ========== 决策接口（供 detour 调用） ==========
 
 bool AudioDaemon::shouldOpenAudioOutput() {
@@ -156,7 +184,12 @@ bool AudioDaemon::shouldOpenAudioOutput() {
         return true;
 
     case AudioDaemonState::PLAYING:
-        // 已经在播放中，无需重复打开
+        // 有外部/内部引用时音频仍归我们保持，重复打开按原厂处理；
+        // 没有引用却收到打开请求，说明是新的视频/音乐会话，不能再抑制。
+        if (mRefCount == 0 && _countWakeLocks() == 0) {
+            info("放行 openAudioOutput（PLAYING 但当前没有活动引用）");
+            return true;
+        }
         info("抑制 openAudioOutput（已在 PLAYING 状态）");
         return false;
 
@@ -165,7 +198,9 @@ bool AudioDaemon::shouldOpenAudioOutput() {
         mCloseDelayTimer->stop();
         info("取消延迟关闭，恢复为 PLAYING");
         _transitionTo(AudioDaemonState::PLAYING);
-        return false;  // 音频设备应该还开着，无需再 open
+        // 延迟窗口内设备通常还开着；但若没有内部引用/外部锁，这次请求来自
+        // 视频等不登记引用的会话，放行原厂打开以恢复可能已经丢失的输出。
+        return mRefCount == 0 && _countWakeLocks() == 0;
     }
     return true;
 }
@@ -438,6 +473,45 @@ void AudioDaemon::_onCloseTimeout() {
     // notifyCloseDone 由 hook 负责调用
     auto result = PEN_CALL(uint64, "_ZN12YSoundCenter16closeAudioOutputEv", void*)(YPointer<YSoundCenter>::getInstance());
     info("closeAudioOutput 直接关闭完成, ret={}", result);
+}
+
+void AudioDaemon::ensureOutput(const QString& reason) {
+    if (!mEnabled) return;
+    if (mState == AudioDaemonState::CLOSE_DELAY) mCloseDelayTimer->stop();
+    // 强制放行：即使状态机仍认为设备处于 PLAYING，也要让原厂重新打开底层输出。
+    mPendingForceOpen = true;
+    auto result =
+        PEN_CALL(uint64, "_ZN12YSoundCenter15openAudioOutputEv", void*)(YPointer<YSoundCenter>::getInstance());
+    info("主动打开音频输出（{}），ret={}", reason.toStdString(), result);
+}
+
+void AudioDaemon::recoverOutput(const QString& reason) {
+    if (!mEnabled) return;
+    // 只有确实有音频活动（引用、外部锁，或状态机仍在播放/延迟关闭）才重建，
+    // 避免空闲时插拔耳机产生多余的系统调用。
+    if (mRefCount <= 0 && _countWakeLocks() <= 0 && mState == AudioDaemonState::IDLE) return;
+    mRecoverReason = reason;
+    mRecoverTimer->start(150);
+}
+
+void AudioDaemon::_performOutputRecovery() {
+    if (!mEnabled || mRecoverReason.isEmpty()) return;
+    if (mRefCount <= 0 && _countWakeLocks() <= 0 && mState == AudioDaemonState::IDLE) return;
+    const QString reason = mRecoverReason;
+    mRecoverReason.clear();
+    if (mRefCount > 0) {
+        // 等待防抖期间又有新的播放会话：只刷新输出，避免关闭动作打断它。
+        ensureOutput(reason);
+        return;
+    }
+
+    info("重建音频输出（{}）：state={}, refCount={}", reason.toStdString(), stateToString(mState), mRefCount);
+    mCloseDelayTimer->stop();
+    mPendingForceClose = true;
+    auto closeResult =
+        PEN_CALL(uint64, "_ZN12YSoundCenter16closeAudioOutputEv", void*)(YPointer<YSoundCenter>::getInstance());
+    info("重建音频输出：closeAudioOutput ret={}", closeResult);
+    ensureOutput(reason);
 }
 
 } // namespace mod

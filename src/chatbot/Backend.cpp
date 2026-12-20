@@ -8658,6 +8658,14 @@ void ChatBot::initMathRender() {
     if (aiCfg.is_object() && aiCfg.contains("math_render") && aiCfg["math_render"].is_object())
         settings = QJsonDocument::fromJson(QByteArray::fromStdString(aiCfg["math_render"].dump())).object();
     m_mathRuntime->load(settings);
+    // 公式服务冷启动要拉起 Node/MathJax 并做字体探测；用户打开 AI 页再启动的话，
+    // 第一条公式经常正好撞上启动窗口。只在用户已启用公式渲染时，于界面稳定后预热。
+    if (getMathRenderEnabled() && m_mathRuntime->installed()) {
+        QTimer::singleShot(4000, this, [this]() {
+            if (m_mathRuntime && getMathRenderEnabled() && m_mathRuntime->installed() && !m_mathRuntime->running())
+                startMathServer();
+        });
+    }
     info("Math render config loaded, enabled={}, path={}", getMathRenderEnabled(), getMathServerPath().toStdString());
 }
 

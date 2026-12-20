@@ -30,6 +30,8 @@ namespace mod {
  *      /usr/share/fonts -> /usr/lib/fonts。设备自己往那个目录里放了东西就一律不碰。
  *   2. 字体清单缓存。/var/cache/fontconfig 里没有可用的 <hash>-<machine>.cache-<n> 时才跑 fc-cache
  *      （不加 -f，已是最新的缓存不会重扫）。冷启动要 40 秒，所以必须异步跑，不能挡 UI 线程。
+ *      由于 /var 是 tmpfs 每次开机清空，缓存建成后会备份到持久化的 /userdata/PenMods/fontconfig，
+ *      下次开机直接拷回（保留 mtime），命中时整机启动不再跑 fc-cache。
  *
  * 时序：与 CaCertificates 一致，推迟到 Event::beforeUiInitialization —— 那里 QCoreApplication 已经存在，
  * QProcess 才能挂在事件循环上。
@@ -56,6 +58,12 @@ private:
 
     // 异步跑 fc-cache。
     void _rebuildCache();
+
+    // 从持久化状态目录（/userdata/PenMods/fontconfig）拷回 /var/cache/fontconfig；失败则退回 fc-cache。
+    bool _restoreCache(qint64 inputMTime);
+
+    // fc-cache 成功后把缓存副本写回持久化状态目录，供下次开机 _restoreCache 使用。
+    bool _persistCache();
 
     bool mFontDirRepaired = false;
     bool mCacheReady      = false;

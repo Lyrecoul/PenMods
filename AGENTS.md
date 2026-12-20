@@ -214,9 +214,13 @@ Two steps, in this order:
    is skipped) — that is somebody else's layout, and scanning it would only produce a valid-looking cache containing
    no fonts.
 2. **Cache manifest.** `fc-cache` runs only when no usable `<hash>-<machine>.cache-<n>` exists in `/var/cache/fontconfig`
-   (or the fonts directory is newer than the newest cache file, i.e. fonts were added later). It runs **without `-f`**,
-   so an up-to-date cache costs ~37 ms instead of a full rescan. The run is asynchronous (`QProcess` + `finished`) and
-   took **43.4 s** on a real cold cache; the UI is fully usable meanwhile.
+   (or the fonts directory / `/etc/fonts` config is newer than the newest cache file, i.e. fonts were added later).
+   It runs **without `-f`**, so an up-to-date cache costs ~37 ms instead of a full rescan. The run is asynchronous
+   (`QProcess` + `finished`) and took **43.4 s** on a real cold cache; the UI is fully usable meanwhile.
+   Because `/var` is tmpfs and wiped on every boot, a finished cache is also copied (mtimes preserved) to the
+   persistent state directory `/userdata/PenMods/fontconfig`; on the next boot it is restored into
+   `/var/cache/fontconfig` in a few ms, and `fc-cache` is skipped entirely. The backup is re-validated against the
+   same freshness + size + magic rules, so a stale or corrupted backup just falls back to running `fc-cache`.
 
 Rules that cost a debugging session:
 

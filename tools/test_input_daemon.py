@@ -38,6 +38,7 @@ def main():
             mocs.append(str(target))
         executable = work / "input-test"
         subprocess.run([*shlex.split(os.environ.get("CXX", "c++")), "-std=c++17", "-fPIC", "-pthread",
+                        '-DPENMODS_INPUT_TEST_ROOT="/tmp/penmods-input-root"',
                         "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                         "-include", str(prelude), "-I", str(ROOT / "src"),
                         "-I", str(json_headers.parent.parent),

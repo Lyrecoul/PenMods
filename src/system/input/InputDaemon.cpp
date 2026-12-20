@@ -14,15 +14,21 @@
 #include "common/Utils.h"
 
 #include <QByteArray>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QSaveFile>
 #include <QTimer>
-#include <cstring>
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <vector>
 #include <signal.h>
 
 #include <fcntl.h>
@@ -39,13 +45,90 @@ constexpr int         kDaemonStartTimeoutMs  = 150;
 constexpr int         kDaemonStartAttempts   = 3;
 constexpr int         kDaemonPollStepMs      = 20;
 constexpr int         kDaemonDeferredRetryMs = 1500;
+constexpr int         kDaemonWatchdogMs        = 15000;
+constexpr int         kTouchRecoveryCooldownMs = 30000;
+constexpr int         kTouchRecoveryPollMs     = 100;
+#ifdef PENMODS_INPUT_TEST_ROOT
+constexpr int         kTouchRecoveryWaitMs = 200;
+#else
+constexpr int         kTouchRecoveryWaitMs = 3000;
+#endif
 constexpr const char* kDaemonName            = "input-event-daemon";
+
+// Tests include this translation unit directly and point the filesystem paths
+// at a temporary tree; production leaves kTestRoot empty.
+#ifdef PENMODS_INPUT_TEST_ROOT
+const std::string kTestRoot = PENMODS_INPUT_TEST_ROOT;
+#else
+const std::string kTestRoot;
+#endif
 
 // init 脚本用 `mount --bind <每机型文件> /etc/input-event-daemon.conf` 把机型配置挂到
 // daemon 默认读取的位置（daemon 里硬编码的就是这个路径）。
-constexpr const char* kEffectiveConfigPath = "/etc/input-event-daemon.conf";
+const std::string kConfigRoot          = kTestRoot + "/etc";
+const std::string kEffectiveConfigPath = kConfigRoot + "/input-event-daemon.conf";
+
+const std::string kTouchEventPath     = "/dev/input/by-path/platform-ff190000.i2c-event";
+const std::string kFt3427DevicePath   = kTestRoot + "/sys/bus/i2c/devices/1-0038";
+const std::string kFt3427NamePath     = kTestRoot + "/sys/bus/i2c/devices/1-0038/name";
+const std::string kFt3427DriverPath   = kTestRoot + "/sys/bus/i2c/devices/1-0038/driver";
+const std::string kFt3427BindPath     = kTestRoot + "/sys/bus/i2c/drivers/ft3427_ts/bind";
+const std::string kDegradedConfigPath = kTestRoot + "/tmp/penmods-input-daemon.conf";
 
 std::string pidsOrNone(const std::string& pids) { return pids.empty() ? std::string("none") : pids; }
+
+// The command line is readable for any process we spawned; when it is not
+// (tests replace process discovery), the remembered state is the best source.
+bool processesUseDegradedConfig(const std::string& pids, bool remembered) {
+    if (pids.empty()) return false;
+    std::istringstream input(pids);
+    long pid;
+    while (input >> pid) {
+        const std::string path = "/proc/" + std::to_string(pid) + "/cmdline";
+        const std::string cmd  = readFile(path.c_str());
+        // Ignore unrelated processes when process discovery is mocked or the
+        // pid was reused; only a real daemon command line is authoritative.
+        if (cmd.find(kDaemonName) == std::string::npos) continue;
+        return cmd.find(kDegradedConfigPath) != std::string::npos;
+    }
+    return remembered;
+}
+
+bool writeControlFile(const std::string& path, const char* value, int* error) {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        *error = errno;
+        return false;
+    }
+    const ssize_t length  = static_cast<ssize_t>(std::strlen(value));
+    const ssize_t written = ::write(fd, value, static_cast<size_t>(length));
+    *error = written == length ? 0 : errno;
+    ::close(fd);
+    return written == length;
+}
+
+// The daemon refuses to start when any [Global] listen path is missing (it
+// logs the open() failure and calls exit(EXIT_FAILURE)). Touch probing is not
+// retried by the kernel after a boot-time I2C failure, so a missing touch
+// node must not take the idle timer down with it: drop exactly the listen
+// lines whose device does not exist and put them back once it appears.
+std::string filterListeners(const std::string& rendered, std::vector<std::string>& missing) {
+    std::string              filtered;
+    std::istringstream       lines(rendered);
+    std::string              line;
+    while (std::getline(lines, line)) {
+        if (line.rfind("listen = ", 0) == 0) {
+            const std::string path = line.substr(9);
+            if (!QFileInfo::exists(QString::fromStdString(kTestRoot + path))) {
+                missing.push_back(path);
+                continue;
+            }
+        }
+        filtered += line;
+        filtered += '\n';
+    }
+    return filtered;
+}
 
 // /etc/input-event-daemon.conf 是 init 脚本 mount --bind 出来的文件挂载点。对挂载点做
 // rename 一定 EBUSY，所以先判断挂载点、直接走原地镜像，避免每次重写都做一次注定失败的
@@ -83,6 +166,11 @@ bool isMountPoint(const std::string& path) {
  *    写的是不存在的 /sys/kernel/debug/touch3427/suspend。
  *  - 本模块旧实现每次 app 启动必然重启 daemon 两次、用截断方式写配置、killall 后不等旧进程
  *    退出、不校验启动结果；reset() 的排序守卫比较旧值，可能静默丢弃用户保存的休眠时长。
+ *
+ * Issue #35 后续（Exam_V0，b123688 之后）：开机时 FT3427 探测失败（I2C 无应答）不会重试，
+ * 触摸 input 设备与 platform-ff190000.i2c-event 都不存在；daemon 打开 listen 失败后直接退出，
+ * 于是自动熄屏与触摸一起失效。这里把不存在的 listen 设备从运行时配置中剔除（写到 /tmp，
+ * 不改厂商配置），周期性重试绑定 FT3427，并在亮屏后重启 daemon 让空闲阶梯重新开始。
  *
  * 未证实假设（日志正是为了下次复现时定位它，本修复不依赖该假设）：
  *  vendor 充电沿的 screen_onoff on / 合成 touch 与 PenMods 的 daemon 重启、音频锁 pause/resume
@@ -148,10 +236,28 @@ private:
             mCurrent = mDesired;
             const auto revision = mRevision;
             lock.unlock();
+            // An off -> on screen transition is the reliable re-arm trigger.
+            // The wake reason string alone is not: ScreenManager may follow the
+            // screen-on notification with a deferred resume in the same event
+            // loop turn, and the coalesced request then carries that reason.
+            const bool screenOnEdge = mCurrent.mScreenOn && !mLastScreenOn;
+            mLastScreenOn           = mCurrent.mScreenOn;
+            const bool rearm        = screenOnEdge && mDegraded;
             bool ok = false;
             try {
-                ok = !mCurrent.configure || mCurrent.configRevision == mInstalledRevision
-                    || _apply(mCurrent.reason.c_str());
+                // The periodic request must still enter _applyImpl: it is the
+                // only place that notices a missing daemon, a touch device
+                // that appeared again, or a degraded configuration to repair.
+                const bool periodic = mCurrent.reason == "watchdog";
+                const bool unchanged = !mCurrent.configure
+                    || (!periodic && !rearm && mCurrent.configRevision == mInstalledRevision && !_daemonPids().empty());
+                if (!unchanged) {
+                    mRearm = rearm;
+                    ok = _apply(mCurrent.reason.c_str());
+                    mRearm = false;
+                } else {
+                    ok = true;
+                }
                 if (ok && mCurrent.configure) mInstalledRevision = mCurrent.configRevision;
                 ok = syncPause() && ok;
             } catch (const std::exception& e) {
@@ -222,9 +328,10 @@ private:
     std::string _currentConfigContent(const Config& cfg) const;
     bool _apply(const char* reason);
     bool _applyImpl(const char* reason);
+    void _attemptTouchRecovery(const char* reason);
     bool _installConfig(const Config& cfg, const std::string& rendered, const char* reason);
     bool _stopDaemon(const char* reason);
-    bool _startDaemon(const char* reason);
+    bool _startDaemon(const char* reason, bool degraded);
     bool _writeFileAtomic(const std::string& path, const std::string& content);
     bool _overwriteFileInPlace(const std::string& path, const std::string& content);
     bool _waitForDaemonState(bool running, int timeoutMs);
@@ -246,6 +353,11 @@ private:
     std::string mSkipContent;
     bool mPauseKnown = false, mAppliedPaused = false;
     std::string mSignalledPids;
+    bool mDegraded = false;
+    bool mStartedDegraded = false;
+    bool mLastScreenOn = true;
+    bool mRearm = false;
+    std::chrono::steady_clock::time_point mNextTouchRecovery{};
     std::thread mThread;
 };
 
@@ -268,6 +380,14 @@ void InputDaemon::onUiCompleted() {
         }
         info("UI 完成，按持久化设置应用 input-event-daemon 配置（reset）");
         reset();
+        if (!mWatchdog) {
+            mWatchdog = new QTimer(this);
+            mWatchdog->setInterval(kDaemonWatchdogMs);
+            connect(mWatchdog, &QTimer::timeout, this, [this] {
+                if (mConfigure) _scheduleUpdate("watchdog");
+            });
+            mWatchdog->start();
+        }
     } catch (const std::exception& e) {
         error("InputDaemon::onUiCompleted 异常（已忽略）：{}", e.what());
     } catch (...) {
@@ -339,7 +459,15 @@ void InputDaemon::reset() {
     _scheduleUpdate("reset");
 }
 
-InputDaemon::~InputDaemon() = default;
+InputDaemon::~InputDaemon() {
+    // Stop the periodic worker request before members (the backend thread) go
+    // away; otherwise a queued timeout during shutdown could recreate it.
+    if (mWatchdog) {
+        mWatchdog->stop();
+        delete mWatchdog;
+        mWatchdog = nullptr;
+    }
+}
 
 void InputDaemon::_scheduleUpdate(const char* reason) {
     mReason = reason;
@@ -423,19 +551,61 @@ bool InputDaemon::Backend::_apply(const char* reason) {
 }
 
 bool InputDaemon::Backend::_applyImpl(const char* reason) {
-    const Config&     cfg        = _config();
-    const std::string rendered   = _renderConfig(cfg);
+    const Config&     cfg      = _config();
+    const std::string rendered = _renderConfig(cfg);
+
+    std::vector<std::string> missing;
+    std::string              filtered = filterListeners(rendered, missing);
+    const auto               touchMissing = [&missing] {
+        for (const auto& path : missing) {
+            if (path == kTouchEventPath) return true;
+        }
+        return false;
+    };
+    if (touchMissing()) {
+        _attemptTouchRecovery(reason);
+        missing.clear();
+        filtered = filterListeners(rendered, missing);
+    }
+    const bool        degraded = !missing.empty();
+    const std::string active   = degraded ? filtered : rendered;
+    if (degraded != mDegraded) {
+        std::string names;
+        for (const auto& name : missing) names += (names.empty() ? "" : ", ") + name;
+        if (degraded) {
+            warn("[{}] 以下 listen 设备不存在：{} → 用 /tmp 临时配置启动 daemon，暂停监听这些设备，"
+                 "保证 [Idle] 定时动作仍可执行；设备出现后自动恢复完整配置",
+                 reason,
+                 names);
+        } else {
+            info("[{}] listen 设备已恢复 → 恢复完整配置并重启 daemon", reason);
+        }
+    }
+    mDegraded = degraded;
+
     const std::string pids       = _daemonPids();
     const bool        configSame = _currentConfigContent(cfg) == rendered;
+    bool              activeSame = true;
+    if (degraded) {
+        QDir().mkpath(QString::fromStdString(kDegradedConfigPath).section('/', 0, -2));
+        activeSame = readFile(kDegradedConfigPath.c_str()) == active;
+    }
+    const bool runningDegraded = processesUseDegradedConfig(pids, mStartedDegraded);
 
-    if (configSame && !pids.empty()) {
+    // In degraded mode the touch device is gone, so the vendor wake contains no
+    // event on any remaining listener and the one-shot idle ladder stays
+    // exhausted. Restarting the process resets idle_time for the new screen-on
+    // session; this is the reason we cannot simply keep the running daemon.
+    // The worker computes this edge before the coalesced reason can change.
+    const bool rearm = mRearm && mDegraded;
+    if (configSame && activeSame && !pids.empty() && !rearm && runningDegraded == degraded) {
         // 配置没变就别重启：重启会清掉 daemon 的空闲状态并丢掉厂商的 freeze 状态
         // （实测下一次输入会走 [Idle] reset 把刚熄的屏幕点亮）。重复的相同调用降级到
         // debug，避免音频锁之类的频繁 toggle 刷屏。
         if (mSkipCount++ == 0 || mSkipContent != rendered) {
             info(
                 "[{}] 配置无变化且 daemon 在跑（pid={}），跳过重启；screen_off={}s system_suspend={}s override={} "
-                "charging={} screen_on={} paused={}",
+                "charging={} screen_on={} paused={} degraded={}",
                 reason,
                 pids,
                 mCurrent.mScreenOff,
@@ -443,7 +613,8 @@ bool InputDaemon::Backend::_applyImpl(const char* reason) {
                 mCurrent.mSystemSuspendOverride,
                 mCurrent.charging,
                 mCurrent.mScreenOn,
-                mCurrent.mPaused
+                mCurrent.mPaused,
+                mDegraded
             );
             mSkipContent = rendered;
         } else {
@@ -457,8 +628,10 @@ bool InputDaemon::Backend::_applyImpl(const char* reason) {
     _logState("apply-begin", reason);
     if (!configSame) {
         info("[{}] daemon 配置与渲染结果不同 → 重写配置并重启 daemon", reason);
-    } else {
+    } else if (pids.empty()) {
         warn("[{}] 配置一致但 input-event-daemon 不在跑 → 重新拉起", reason);
+    } else {
+        info("[{}] 配置一致但需要重启 daemon（降级状态变化或亮屏后重新计时）", reason);
     }
 
     // 先停 daemon：避免 bind mount 的 in-place 镜像有并发读者，也保证新 daemon 不会
@@ -466,16 +639,30 @@ bool InputDaemon::Backend::_applyImpl(const char* reason) {
     if (!_stopDaemon(reason)) return false;
     mPauseKnown = false;
 
-    const std::string previous  = _currentConfigContent(cfg);
-    const bool        installed = _installConfig(cfg, rendered, reason);
-    if (!installed) {
-        error("[{}] 配置写入失败，回滚到上一份内容后再拉起 daemon", reason);
-        if (!previous.empty() && !_installConfig(cfg, previous, "rollback")) {
-            error("[{}] 回滚也失败；daemon 将读取磁盘上的现有内容", reason);
+    // 配置相同（例如只是 daemon 退出后重拉）时不要重写 flash；降级配置在触摸
+    // 恢复后会变得与渲染结果不同，自然走重写路径。
+    bool installed = true;
+    if (!configSame) {
+        const std::string previous = _currentConfigContent(cfg);
+        installed                  = _installConfig(cfg, rendered, reason);
+        if (!installed) {
+            error("[{}] 配置写入失败，回滚到上一份内容后再拉起 daemon", reason);
+            if (!previous.empty() && !_installConfig(cfg, previous, "rollback")) {
+                error("[{}] 回滚也失败；daemon 将读取磁盘上的现有内容", reason);
+            }
+        }
+    }
+    if (degraded && !activeSame) {
+        // Keep the vendor configuration intact (it is also what init mounts at
+        // boot); only the running daemon reads this temporary file.
+        if (!_writeFileAtomic(kDegradedConfigPath, active)) {
+            error("[{}] 写入降级配置 {} 失败，按完整配置启动 daemon", reason, kDegradedConfigPath);
+            installed = false;
         }
     }
 
-    const bool started = _startDaemon(reason);
+    const bool started = _startDaemon(reason, degraded);
+    if (started) mStartedDegraded = degraded;
     _logState(started ? "apply-end" : "apply-end(daemon-missing)", reason);
     return installed && started;
 }
@@ -628,11 +815,13 @@ bool InputDaemon::Backend::_stopDaemon(const char* reason) {
     return gone;
 }
 
-bool InputDaemon::Backend::_startDaemon(const char* reason) {
+bool InputDaemon::Backend::_startDaemon(const char* reason, bool degraded) {
     // 绝不能给 exec() 加 -v/--verbose：daemon(1,1) 会保留 stdout（也就是 popen 的管道
     // 写端），exec() 里的 pclose() 就会一直等 EOF，把 UI 线程永久卡住。
+    const std::string command =
+        degraded ? std::string(kDaemonName) + " -c " + kDegradedConfigPath : std::string(kDaemonName);
     for (int attempt = 1; attempt <= kDaemonStartAttempts; ++attempt) {
-        exec(kDaemonName);
+        exec(command.c_str());
         if (_waitForDaemonState(true, kDaemonStartTimeoutMs)) {
             const std::string pids = _daemonPids();
             info(
@@ -654,6 +843,40 @@ bool InputDaemon::Backend::_startDaemon(const char* reason) {
     }
     error("[{}] {} 次尝试后仍无法拉起 input-event-daemon", reason, kDaemonStartAttempts);
     return false;
+}
+
+void InputDaemon::Backend::_attemptTouchRecovery(const char* reason) {
+    // Re-binding is done through sysfs; never loop faster than the vendor
+    // driver would settle, and never write into a bound driver.
+    const auto        now       = std::chrono::steady_clock::now();
+    const std::string touchPath = kTestRoot + kTouchEventPath;
+    if (now < mNextTouchRecovery) return;
+    mNextTouchRecovery = now + std::chrono::milliseconds(kTouchRecoveryCooldownMs);
+
+    if (!QFileInfo::exists(QString::fromStdString(kFt3427DevicePath))) return;
+    const std::string name = readFile(kFt3427NamePath.c_str());
+    if (name.find("3427") == std::string::npos) return; // a different touch controller
+    if (QFileInfo::exists(QString::fromStdString(kFt3427DriverPath))) {
+        // Driver is bound but the input device has not appeared yet; the next
+        // watchdog tick re-checks, so do not bind twice.
+        return;
+    }
+
+    int error = 0;
+    if (!writeControlFile(kFt3427BindPath, "1-0038\n", &error)) {
+        warn("[{}] 重新绑定 ft3427_ts（1-0038）失败：{}", reason, std::strerror(error));
+        return;
+    }
+    info("[{}] 触摸设备未注册 → 已向 ft3427_ts/bind 写入 1-0038，等待重新探测", reason);
+    for (int waited = 0; waited < kTouchRecoveryWaitMs; waited += kTouchRecoveryPollMs) {
+        if (QFileInfo::exists(QString::fromStdString(touchPath))) break;
+        ::usleep(kTouchRecoveryPollMs * 1000);
+    }
+    if (QFileInfo::exists(QString::fromStdString(touchPath))) {
+        info("[{}] 触摸设备重新探测成功：{}", reason, touchPath);
+    } else {
+        warn("[{}] 等待 {}ms 后触摸设备仍未出现：{}", reason, kTouchRecoveryWaitMs, touchPath);
+    }
 }
 
 bool InputDaemon::Backend::_writeFileAtomic(const std::string& path, const std::string& content) {
@@ -737,7 +960,7 @@ void InputDaemon::Backend::_logState(const char* phase, const char* reason) {
     info(
         "[{}] phase={} screen_off={}s backlight_down={}s system_suspend={}s suspend_override={} "
         "charging={} external_power={} screen_on={} paused={} daemon_running={} daemon_pid={} "
-        "config={} (model={}) content_matches={}",
+        "config={} (model={}) content_matches={} degraded={}",
         reason,
         phase,
         mCurrent.mScreenOff,
@@ -752,34 +975,45 @@ void InputDaemon::Backend::_logState(const char* phase, const char* reason) {
         pidsOrNone(pids),
         cfg.mPath,
         cfg.mName,
-        _currentConfigContent(cfg) == rendered
+        _currentConfigContent(cfg) == rendered,
+        mDegraded
     );
 }
 
 InputDaemon::Backend::Config InputDaemon::Backend::_getConfig() {
     auto pcba = exec("get_pcba_version");
     if (pcba == "Dictpen2.0_V4") {
-        return {"V4", "/etc/input-event-daemon_V4.conf", kEffectiveConfigPath, _getRawConfigure("V4")};
+        return {"V4", kConfigRoot + "/input-event-daemon_V4.conf", kEffectiveConfigPath, _getRawConfigure("V4")};
     }
     if (pcba == "Dictpen2.0_V0") {
-        return {"V0", "/etc/input-event-daemon_V0.conf", kEffectiveConfigPath, _getRawConfigure("V0")};
+        return {"V0", kConfigRoot + "/input-event-daemon_V0.conf", kEffectiveConfigPath, _getRawConfigure("V0")};
     }
     if (pcba == "Exam_V0") {
-        return {"Exam", "/etc/input-event-daemon_Exam.conf", kEffectiveConfigPath, _getRawConfigure("Exam")};
+        return {"Exam", kConfigRoot + "/input-event-daemon_Exam.conf", kEffectiveConfigPath, _getRawConfigure("Exam")};
     }
     if (pcba.find("Cherry_V0") != std::string::npos) {
-        return {"Cherry", "/etc/input-event-daemon_Cherry.conf", kEffectiveConfigPath, _getRawConfigure("Cherry")};
+        return {
+            "Cherry",
+            kConfigRoot + "/input-event-daemon_Cherry.conf",
+            kEffectiveConfigPath,
+            _getRawConfigure("Cherry")
+        };
     }
     if (pcba.find("Cherry-3566") != std::string::npos || pcba == "Kiwi-3566_V0") {
         return {
             "Cherry_3566",
-            "/etc/input-event-daemon_Cherry-3566.conf",
+            kConfigRoot + "/input-event-daemon_Cherry-3566.conf",
             kEffectiveConfigPath,
             _getRawConfigure("Cherry_3566")
         };
     }
     warn("Unable to find a matching input-event-daemon configuration file for this pcba({}).", pcba);
-    return {"V0(fallback)", "/etc/input-event-daemon_V0.conf", kEffectiveConfigPath, _getRawConfigure("V0")};
+    return {
+        "V0(fallback)",
+        kConfigRoot + "/input-event-daemon_V0.conf",
+        kEffectiveConfigPath,
+        _getRawConfigure("V0")
+    };
 }
 
 std::string InputDaemon::Backend::_getRawConfigure(const char* model) {

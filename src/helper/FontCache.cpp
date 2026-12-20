@@ -25,8 +25,10 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <memory>
 #include <mutex>
+#include <sys/stat.h>
 
 #include <unistd.h>
 
@@ -151,12 +153,21 @@ qint64 newestFontInputMTime() {
     return newest;
 }
 
-bool setFileMTime(const QString& path, qint64 mtimeMs) {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadWrite)) {
+// 拷贝时间戳（含纳秒，用 POSIX futimens；QFile::setFileTime 在这台设备的 ext4/tmpfs 上只保到秒，
+// 会让备份比原件早几百毫秒，进而被误判成过期/写入未生效）。
+bool copyFileMTime(const QString& src, const QString& dst) {
+    struct stat st {};
+    if (::stat(QFile::encodeName(src).constData(), &st) != 0) {
         return false;
     }
-    return file.setFileTime(QDateTime::fromMSecsSinceEpoch(mtimeMs), QFileDevice::FileModificationTime);
+    const int fd = ::open(QFile::encodeName(dst).constData(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    const struct timespec times[2] = {st.st_atim, st.st_mtim};
+    const bool            ok       = ::futimens(fd, times) == 0;
+    ::close(fd);
+    return ok;
 }
 
 // rename(2) 原子覆盖目标；QFile::rename 在目标已存在时会失败。
@@ -317,7 +328,7 @@ bool FontCache::_restoreCache(qint64 inputMTime) {
             QFile::remove(tmp);
             return false;
         }
-        if (!setFileMTime(tmp, entry.mtime)) {
+        if (!copyFileMTime(backupDir.filePath(entry.name), tmp)) {
             warn("Cannot preserve mtime of restored cache {}", entry.name.toStdString());
             QFile::remove(tmp);
             return false;
@@ -349,11 +360,10 @@ bool FontCache::_persistCache() {
         if (!looksLikeCacheFile(src)) {
             continue;
         }
-        const auto    mtime = QFileInfo(src).lastModified().toMSecsSinceEpoch();
         const QString dst   = backupDir.filePath(name);
         const QString tmp   = backupDir.filePath(QStringLiteral(".") + name + QStringLiteral(".tmp"));
         QFile::remove(tmp);
-        if (!QFile::copy(src, tmp) || !setFileMTime(tmp, mtime) || !replaceFile(tmp, dst)) {
+        if (!QFile::copy(src, tmp) || !copyFileMTime(src, tmp) || !replaceFile(tmp, dst)) {
             warn("Cannot save fontconfig cache {} to {}", name.toStdString(), backupPath.toStdString());
             QFile::remove(tmp);
             return false;

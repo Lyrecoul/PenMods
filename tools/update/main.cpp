@@ -10,6 +10,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
@@ -654,6 +655,77 @@ public:
             }
         }
     }
+    // 启动校验缓存：已确认的 generation 内容不可变，按「manifest 摘要 + 每个文件
+    // 的元数据（大小/mtime/ctime/inode/dev）」识别；元数据全等就跳过数亿字节的
+    // 软件 SHA-256（真机 ~7s）。任何一项变化或缓存缺失都回落到全量哈希。
+    fs::path verifiedPath(const std::string& id) const { return root / "verified" / (id + ".json"); }
+    Json statFingerprint(const std::string& id) const {
+        auto generationPath = root / "generations" / id;
+        if (fs::is_symlink(fs::symlink_status(generationPath))) fail("generation directory is a link");
+        auto components = generation(id).at("components");
+        if (!components.contains("core")) fail("generation has no core");
+        Json fingerprint = Json::object();
+        for (auto it = components.begin(); it != components.end(); ++it) {
+            const auto& component = it.value();
+            auto        object    = component.at("object").get<std::string>();
+            if (object.empty() || object.find_first_not_of("0123456789abcdef") != std::string::npos)
+                fail("invalid object path");
+            if (!componentIds.count(it.key()) || !fs::is_symlink(fs::symlink_status(generationPath / it.key()))
+                || fs::read_symlink(generationPath / it.key()) != fs::path("../../objects") / object)
+                fail("generation member link mismatch");
+            auto directory = root / "objects" / object;
+            if (fs::is_symlink(fs::symlink_status(directory)) || !fs::is_directory(directory))
+                fail("missing object directory");
+            Json files = Json::object();
+            for (const auto& file : fs::recursive_directory_iterator(directory)) {
+                if (fs::is_directory(file.symlink_status())) continue;
+                if (!fs::is_regular_file(file.symlink_status())) fail("object contains link or special file");
+                auto name = file.path().lexically_relative(directory).generic_string();
+                if (name == "object.json") continue;
+                struct stat st{};
+                checked(stat(file.path().c_str(), &st) == 0, "stat object file");
+                auto mtime = static_cast<unsigned long long>(st.st_mtim.tv_sec) * 1000000000ULL
+                           + static_cast<unsigned long long>(st.st_mtim.tv_nsec);
+                auto ctime = static_cast<unsigned long long>(st.st_ctim.tv_sec) * 1000000000ULL
+                           + static_cast<unsigned long long>(st.st_ctim.tv_nsec);
+                files[name] = Json{
+                    {"size",        static_cast<unsigned long long>(st.st_size)},
+                    {"mtime_ns",    mtime                                       },
+                    {"ctime_ns",    ctime                                       },
+                    {"inode",       static_cast<unsigned long long>(st.st_ino)  },
+                    {"device",      static_cast<unsigned long long>(st.st_dev)  }
+                };
+            }
+            fingerprint[it.key()] = Json{{"object", object}, {"files", files}};
+        }
+        return fingerprint;
+    }
+    bool matchesVerified(const std::string& id) const {
+        try {
+            auto path = verifiedPath(id);
+            if (!fs::is_regular_file(fs::symlink_status(path))) return false;
+            auto stamp    = readJson(path, 65536);
+            auto manifest = root / "generations" / id / "manifest.json";
+            if (stamp.value("schema", 0) != 1 || stamp.value("generation", std::string()) != id) return false;
+            if (!fs::is_regular_file(fs::symlink_status(manifest))) return false;
+            if (stamp.value("manifest", std::string()) != sha256File(manifest)) return false;
+            return stamp.contains("fingerprint") && stamp.at("fingerprint") == statFingerprint(id);
+        } catch (const std::exception&) { return false; }
+    }
+    void rememberVerified(const std::string& id) const {
+        try {
+            auto manifest = root / "generations" / id / "manifest.json";
+            atomicJson(
+                verifiedPath(id),
+                Json{
+                    {"schema", 1},
+                    {"generation", id},
+                    {"manifest", sha256File(manifest)},
+                    {"fingerprint", statFingerprint(id)}
+                }
+            );
+        } catch (const std::exception&) { /* cache is best-effort; never block launch */ }
+    }
     Json fileHashes(const fs::path& directory) const {
         Json hashes = Json::object();
         for (const auto& file : fs::recursive_directory_iterator(directory)) {
@@ -664,7 +736,9 @@ public:
         }
         return hashes;
     }
-    void validateGeneration(const std::string& id) const {
+    void validateGeneration(const std::string& id, bool useVerified = false) const {
+        const char* forceFull = std::getenv("PENMODS_UPDATE_FULL_VERIFY");
+        if (useVerified && !(forceFull && *forceFull) && matchesVerified(id)) return;
         auto generationPath = root / "generations" / id;
         if (fs::is_symlink(fs::symlink_status(generationPath))) fail("generation directory is a link");
         auto components = generation(id).at("components");
@@ -683,6 +757,7 @@ public:
             if (fileHashes(directory) != component.at("files"))
                 fail("object missing or checksum mismatch: " + it.key());
         }
+        rememberVerified(id);
     }
     bool lowBattery() const {
         int           capacity = -1;
@@ -764,6 +839,16 @@ public:
         std::set<std::string> health;
         if (value["trial"].is_object()) health.insert(value["trial"].at("token").get<std::string>() + ".json");
         clean("health", health);
+        std::error_code verifiedError;
+        auto            verified = root / "verified";
+        if (fs::is_directory(verified, verifiedError)) {
+            std::vector<fs::path> stale;
+            for (const auto& entry : fs::directory_iterator(verified))
+                if (entry.path().extension() != ".json" || !keepGenerations.count(entry.path().stem().string()))
+                    stale.push_back(entry.path());
+            for (const auto& path : stale) fs::remove_all(path);
+            if (!stale.empty()) syncDirectory(verified);
+        }
     }
     void stage(const fs::path& descriptorPath, const fs::path& archivePath) {
         auto value = state();

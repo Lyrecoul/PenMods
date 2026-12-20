@@ -319,6 +319,7 @@ PEN_HOOK(bool, license_verify) { return true; }
 
 #include "tweaker/AsrService.h"
 #include "tweaker/ColumnDBLimiter.h"
+#include "tweaker/DeepSeekOcrService.h"
 #include "tweaker/KeyBoard.h"
 #include "tweaker/LoggerMonitor.h"
 #include "tweaker/OcrBackend.h"
@@ -426,6 +427,7 @@ __attribute__((constructor)) static void BeforeMain() {
     // tweaker
     INSTANCE(AsrService);
     INSTANCE(ColumnDBLimiter);
+    INSTANCE(DeepSeekOcrService);
     INSTANCE(KeyBoard);
     INSTANCE(LoggerMonitor);
     INSTANCE(OcrBackend);

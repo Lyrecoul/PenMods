@@ -51,6 +51,9 @@ public:
 
 signals:
     void scanFinished(QString result);
+    // 只读旁路：供「按需 AI 重识别」把扫描图按手势归类，不改变任何扫描/拦截行为。
+    void scanGestureStarted();
+    void scanFinishedEx(QString raw, QString merged, int scanType, bool blocked);
     void inputPageShowingChanged();
     void autoSendScanChanged();
     void autoSendScanConfigChanged();

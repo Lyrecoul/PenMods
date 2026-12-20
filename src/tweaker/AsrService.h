@@ -78,6 +78,9 @@ public:
     Q_INVOKABLE void setApiKey(const QString& key);
     Q_INVOKABLE void clearApiKey();
 
+    /// 供按需 DeepSeek OCR 复用语音识别的 API Key 解析链（本页 → 联网搜索 → 当前模型）。
+    [[nodiscard]] QString deepSeekApiKey() const;
+
     /// 键盘语音键（`mod::KeyBoard::startVoiceInput` / `stopVoiceInput`）的接管入口。
     /// 返回 true 表示 AsrService 已经接管这次语音输入，调用方不要再进厂商路径。
     bool beginVoiceCapture(QObject* speechManager);

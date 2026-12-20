@@ -234,6 +234,8 @@ QString AsrService::_apiKey() const {
     return source.isEmpty() ? QString() : _apiKeyFrom(source);
 }
 
+QString AsrService::deepSeekApiKey() const { return _apiKey(); }
+
 QString AsrService::apiKeyHint() const {
     const auto source = apiKeySource();
     if (source.isEmpty()) return QStringLiteral("未配置");

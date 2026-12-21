@@ -887,8 +887,6 @@ QJsonArray ChatBot::buildApiMessages(
     }
     messages.append(messageToJson(userMsg));
 
-    normalizeToolMessageSequence(messages);
-
     return messages;
 }
 
@@ -903,7 +901,6 @@ QJsonArray ChatBot::buildApiMessagesFromHistory() {
             continue;
         apiMessages.append(messageToJson(msg));
     }
-    normalizeToolMessageSequence(apiMessages);
     return apiMessages;
 }
 

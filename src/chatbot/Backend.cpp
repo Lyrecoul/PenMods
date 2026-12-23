@@ -9,6 +9,8 @@
 #include "chatbot/AttachmentManager.h"
 #include "chatbot/MarkdownParser.h"
 #include "chatbot/MathServerRuntime.h"
+#include "chatbot/MessageSanitizer.h"
+#include "chatbot/StreamText.h"
 #include "common/Event.h"
 #include "common/Utils.h"
 #include "common/service/Logger.h"
@@ -686,103 +688,6 @@ void ChatBot::setCompactMode(bool compact) {
 // 消息序列化（OpenAI 格式）
 // -----------------------------------------------------------------------
 
-namespace {
-
-// 工具调用参数必须是合法 JSON 对象字符串。流式中断/旧版本落库可能留下空串或半截 JSON，
-// 严格实现的服务端（DeepSeek 官方、部分中转网关）会校验历史里的 arguments 并直接回
-// 400 bad request——而且这条历史会让该会话永远发不出去。这里统一成可发送的形式：
-// 解析不了就退化成 "{}"（唯一语义中性的合法参数），保住这条调用和它的工具结果。
-QString normalizedToolArguments(const QJsonValue& value, bool* repaired) {
-    QString text;
-    if (value.isString()) {
-        text = value.toString();
-    } else if (value.isObject()) {
-        text = QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact));
-        if (repaired) *repaired = true;
-    } else if (value.isArray()) {
-        text = QString::fromUtf8(QJsonDocument(value.toArray()).toJson(QJsonDocument::Compact));
-        if (repaired) *repaired = true;
-    } else if (value.isDouble() || value.isBool()) {
-        text = value.toVariant().toString();
-        if (repaired) *repaired = true;
-    }
-    if (text.trimmed().isEmpty()) {
-        if (repaired) *repaired = true;
-        return QStringLiteral("{}");
-    }
-    QJsonParseError     parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(text.toUtf8(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-        if (repaired) *repaired = true;
-        return QStringLiteral("{}");
-    }
-    return QString::fromUtf8(document.toJson(QJsonDocument::Compact));
-}
-
-// tool_calls 条目按 OpenAI 规范只保留 id/type/function，并逐项校验：空 id 无法和
-// tool 结果配对，空函数名会被严格服务端拒绝，服务端附加字段（index 等）也会让按
-// schema 校验的网关 400。返回清理后的数组，repaired 记录改动次数（只用于日志）。
-QJsonArray normalizedToolCalls(const QJsonArray& calls, int* repaired) {
-    QJsonArray    result;
-    QSet<QString> ids;
-    for (const QJsonValue& value : calls) {
-        const QJsonObject call     = value.toObject();
-        const QString     id       = call.value(QLatin1String("id")).toString().trimmed();
-        const QJsonObject function = call.value(QLatin1String("function")).toObject();
-        const QString     name     = function.value(QLatin1String("name")).toString().trimmed();
-        if (id.isEmpty() || name.isEmpty() || ids.contains(id)) {
-            if (repaired) ++(*repaired);
-            continue;
-        }
-        ids.insert(id);
-        bool          argumentsRepaired = false;
-        const QString arguments =
-            normalizedToolArguments(function.value(QLatin1String("arguments")), &argumentsRepaired);
-        if (argumentsRepaired && repaired) ++(*repaired);
-        if (repaired
-            && (call.size() != 3 || call.value(QLatin1String("type")).toString() != QLatin1String("function")))
-            ++(*repaired);
-        result.append(
-            QJsonObject{
-                {"id",       id                                                       },
-                {"type",     "function"                                               },
-                {"function",
-                 QJsonObject{{"name", name}, {"arguments", arguments}}}
-        }
-        );
-    }
-    return result;
-}
-
-// tool 结果只接受字符串；空结果补一句占位（空的 tool content 有些服务端不接受，
-// 也会让模型以为工具没返回任何东西）。数组/对象形式的历史结果折叠成文本。
-QString normalizedToolContent(const QJsonValue& value, bool* repaired) {
-    QString text;
-    if (value.isString()) {
-        text = value.toString();
-    } else if (value.isArray()) {
-        for (const QJsonValue& partValue : value.toArray()) {
-            const QJsonObject part = partValue.toObject();
-            if (part.value(QLatin1String("type")).toString() == QLatin1String("text")) {
-                text += part.value(QLatin1String("text")).toString();
-            } else if (!text.isEmpty()) {
-                text += QLatin1Char('\n');
-            }
-        }
-        if (repaired) *repaired = true;
-    } else if (value.isObject()) {
-        text = QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact));
-        if (repaired) *repaired = true;
-    } else if (value.isDouble() || value.isBool()) {
-        text = value.toVariant().toString();
-        if (repaired) *repaired = true;
-    }
-    if (text.isEmpty()) return QStringLiteral("[工具没有返回内容]");
-    return text;
-}
-
-} // namespace
-
 QJsonObject ChatBot::messageToJson(const MessageData& msg) const {
     QJsonObject obj;
     obj["role"] = msg.role;
@@ -845,10 +750,6 @@ QJsonObject ChatBot::messageToJson(const MessageData& msg) const {
 // -----------------------------------------------------------------------
 // 构建 API messages 数组
 // -----------------------------------------------------------------------
-
-namespace {
-void normalizeToolMessageSequence(QJsonArray& messages);
-} // namespace
 
 QJsonArray ChatBot::buildApiMessages(
     const QVector<MessageData>& history,
@@ -937,40 +838,6 @@ QString ChatBot::sessionsFilePath() {
 // 序列化 / 反序列化 MessageData ↔ JSON（sessions.json）
 // -----------------------------------------------------------------------
 
-static json messageDataToJson(const MessageData& msg) {
-    json obj;
-    obj["messageId"] = msg.messageId.toStdString();
-    if (!msg.toolStates.isEmpty())
-        obj["toolStates"] = json::parse(QJsonDocument::fromVariant(msg.toolStates).toJson().toStdString());
-    obj["role"]    = msg.role.toStdString();
-    obj["content"] = msg.content.toStdString();
-    if (!msg.toolCallId.isEmpty()) obj["toolCallId"] = msg.toolCallId.toStdString();
-    if (!msg.toolCallsJson.isEmpty()) obj["toolCallsJson"] = msg.toolCallsJson.toStdString();
-    if (!msg.reasoning.isEmpty()) obj["reasoning"] = msg.reasoning.toStdString();
-
-    if (msg.isMultimodal()) {
-        json partsArr = json::array();
-        for (const auto& part : msg.parts) {
-            if (part.type == "image_url" && part.url.startsWith("data:", Qt::CaseInsensitive)) continue;
-
-            json p;
-            p["type"]      = part.type.toStdString();
-            p["text"]      = part.text.toStdString();
-            p["url"]       = part.url.toStdString();
-            p["data"]      = part.data.toStdString();
-            p["format"]    = part.format.toStdString();
-            p["localPath"] = part.localPath.toStdString();
-            p["name"]      = part.name.toStdString();
-            p["mimeType"]  = part.mimeType.toStdString();
-            p["language"]  = part.language.toStdString();
-            p["size"]      = part.size;
-            partsArr.push_back(p);
-        }
-        if (!partsArr.empty()) obj["parts"] = partsArr;
-    }
-    return obj;
-}
-
 static MessageData messageDataFromJson(const json& obj) {
     MessageData msg;
     if (obj.contains("messageId") && obj["messageId"].is_string() && !obj["messageId"].get<std::string>().empty())
@@ -1008,11 +875,6 @@ static MessageData messageDataFromJson(const json& obj) {
         }
     }
     return msg;
-}
-
-// 工具调用被取消或未完成时的占位结果
-static QString pendingToolResultText() {
-    return QStringLiteral("该工具调用已被用户取消或未完成，请直接根据已有信息继续回答，不要重复调用该工具。");
 }
 
 static bool sanitizeMessageHistory(MessageData& msg) {
@@ -1249,7 +1111,7 @@ void ChatBot::flushSessions() {
     const auto activeId = m_currentSessionId;
     const auto path     = sessionsFilePath();
     m_sessionSavePool.start(new MarkdownTask([this, snapshot, activeId, path] {
-        const bool ok = writeSessions(snapshot, activeId, path);
+        const bool ok = m_sessionStore.write(snapshot, activeId, path);
         QMetaObject::invokeMethod(
             this,
             [this, ok] {
@@ -1268,122 +1130,9 @@ bool ChatBot::finishSessionSaves() {
     // Completion callbacks need the event loop; shutdown drains synchronously instead.
     m_sessionSaveRunning = false;
     // Retry the latest snapshot even if a worker failed before its queued completion was delivered.
-    const bool ok = writeSessions(m_sessions, m_currentSessionId, sessionsFilePath());
+    const bool ok = m_sessionStore.write(m_sessions, m_currentSessionId, sessionsFilePath());
     if (ok) m_sessionsDirty = false;
     return ok;
-}
-
-bool ChatBot::writeSessions(const QMap<QString, SessionData>& sessions, const QString& activeId, const QString& path) {
-    if (m_sessionStoreReadFailed) return false;
-    try {
-        const QString directory = path + ".d";
-        if (!QDir().mkpath(directory)) return false;
-        auto writeJson = [](const QString& name, const std::string& payload) {
-            QSaveFile file(name);
-            return file.open(QIODevice::WriteOnly)
-                && file.write(payload.data(), static_cast<qint64>(payload.size()))
-                       == static_cast<qint64>(payload.size())
-                && file.commit();
-        };
-        json root;
-        root["activeSessionId"] = sessions.contains(activeId) && !sessions[activeId].messages.isEmpty()
-                                    ? activeId.toStdString()
-                                    : std::string();
-        root["sessions"]        = json::array();
-        QMap<QString, QString> files;
-        for (auto it = sessions.constBegin(); it != sessions.constEnd(); ++it) {
-            const auto& session = it.value();
-            if (session.messages.isEmpty()) continue;
-            const auto old       = m_persistedSessions.constFind(it.key());
-            QString    name      = m_sessionFiles.value(it.key());
-            const bool unchanged = old != m_persistedSessions.constEnd() && old->title == session.title
-                                && old->createdAt == session.createdAt && old->updatedAt == session.updatedAt
-                                && old->lastConversationAt == session.lastConversationAt
-                                && old->manualTitle == session.manualTitle
-                                && old->previewTitle == session.previewTitle
-                                && old->completedRounds == session.completedRounds
-                                && old->titleAttemptRound == session.titleAttemptRound
-                                && old->lastCompletedUserId == session.lastCompletedUserId
-                                && old->completedUserIds == session.completedUserIds
-                                && old->contextSummary.coveredItems == session.contextSummary.coveredItems
-                                && old->contextSummary.digest == session.contextSummary.digest
-                                && old->contextSummary.text == session.contextSummary.text
-                                && old->messages.size() == session.messages.size()
-                                && old->messages.constData() == session.messages.constData();
-            if (!unchanged || name.isEmpty()) {
-                json data = {
-                    {"id",                  session.id.toStdString()                 },
-                    {"title",               session.title.toStdString()              },
-                    {"createdAt",           session.createdAt.toStdString()          },
-                    {"updatedAt",           session.updatedAt.toStdString()          },
-                    {"lastConversationAt",  session.lastConversationAt.toStdString() },
-                    {"manualTitle",         session.manualTitle                      },
-                    {"previewTitle",        session.previewTitle                     },
-                    {"completedRounds",     session.completedRounds                  },
-                    {"titleAttemptRound",   session.titleAttemptRound                },
-                    {"lastCompletedUserId", session.lastCompletedUserId.toStdString()},
-                    {"messages",            json::array()                            }
-                };
-                data["completedUserIds"] = json::array();
-                auto completedUserIds = session.completedUserIds.values();
-                std::sort(completedUserIds.begin(), completedUserIds.end());
-                for (const auto& id : completedUserIds) data["completedUserIds"].push_back(id.toStdString());
-                for (const auto& message : session.messages) data["messages"].push_back(messageDataToJson(message));
-                if (!session.contextSummary.text.isEmpty())
-                    data["contextSummary"] = {
-                        {"coveredItems", session.contextSummary.coveredItems},
-                        {"digest", session.contextSummary.digest.toStdString()},
-                        {"text", session.contextSummary.text.toStdString()}
-                    };
-                const auto payload = data.dump();
-                name =
-                    QString::fromLatin1(
-                        QCryptographicHash::hash(QByteArray::fromStdString(payload), QCryptographicHash::Sha256).toHex()
-                    )
-                    + ".json";
-                // Immutable content-addressed files keep the old index valid until the new index commits.
-                if (!QFile::exists(directory + "/" + name) && !writeJson(directory + "/" + name, payload)) return false;
-            }
-            files.insert(it.key(), name);
-            root["sessions"].push_back({
-                {"file", name.toStdString()}
-            });
-        }
-        // 本次没能载入的会话文件仍写进索引：索引条目一消失，下一次启动就会把它的文件当孤儿
-        // 删掉，而那些内容只在磁盘上。下一次启动会照常再试一次加载。
-        auto retained = m_retainedSessionFiles.values();
-        std::sort(retained.begin(), retained.end());
-        for (const auto& name : retained) root["sessions"].push_back({{"file", name.toStdString()}});
-        if (!writeJson(directory + "/index.json", root.dump())) return false;
-        // 保守 GC：只删"既不在新索引、也不在已知集合"的文件。本次没能加载的会话（坏 JSON /
-        // 归一化后为空 / id 缺失）的内容只存在于磁盘，删掉它的文件就是永久丢历史，所以它的
-        // 索引条目照旧保留（下一次启动会再试一次），上一次索引里的文件名只要其会话不在本次
-        // 快照里也一律保留。能立刻删的只有两种：被本次新文件取代的旧版本，以及用户显式删掉
-        // 的会话（在上一份已提交快照里、却不在本次快照里）。
-        QSet<QString> keep;
-        for (const auto& name : files.values()) keep.insert(name);
-        keep.unite(m_retainedSessionFiles);
-        for (auto it = m_sessionFiles.constBegin(); it != m_sessionFiles.constEnd(); ++it)
-            if (!sessions.contains(it.key())) keep.insert(it.value());
-        for (auto it = m_persistedSessions.constBegin(); it != m_persistedSessions.constEnd(); ++it)
-            if (!sessions.contains(it.key())) keep.remove(m_sessionFiles.value(it.key()));
-        if (m_sessionGcBlocked) {
-            warn("会话目录里有无法归属的旧文件，跳过本次 GC");
-        } else {
-            int removed = 0;
-            for (const auto& name : QDir(directory).entryList({"*.json"}, QDir::Files)) {
-                if (name == "index.json" || keep.contains(name)) continue;
-                if (QFile::remove(directory + "/" + name)) ++removed;
-            }
-            if (removed > 0) info("会话存储已清理 {} 个不再被引用的文件", removed);
-        }
-        m_persistedSessions = sessions;
-        m_sessionFiles      = files;
-        return true;
-    } catch (const std::exception& e) {
-        error("保存会话失败: {}", e.what());
-        return false;
-    }
 }
 
 // -----------------------------------------------------------------------
@@ -1537,18 +1286,18 @@ bool ChatBot::loadSession(const json& sessionObj, const QString& fileName) {
     // 记进保留集，GC 才不会把它当孤儿删掉。删除只能由用户显式操作触发。
     if (session.id.isEmpty() || session.messages.isEmpty()) {
         warn("会话 {} 没有可用内容，已跳过加载，原文件保留", fileName.isEmpty() ? "<legacy>" : fileName.toStdString());
-        if (!fileName.isEmpty()) m_retainedSessionFiles.insert(fileName);
+        if (!fileName.isEmpty()) m_sessionStore.retain(fileName);
         return sanitized;
     }
     if (m_sessions.contains(session.id)) {
         warn("会话 id 重复，保留先读到的一份: {}", session.id.toStdString());
-        if (!fileName.isEmpty()) m_retainedSessionFiles.insert(fileName);
+        if (!fileName.isEmpty()) m_sessionStore.retain(fileName);
         return sanitized;
     }
     m_observedMessages[session.id] = session.messages;
     m_sessions.insert(session.id, session);
     // 回填索引里的文件名：之后保存据此复用未变更会话的文件名，不再整套重写/整套 GC。
-    if (!fileName.isEmpty()) m_sessionFiles.insert(session.id, fileName);
+    if (!fileName.isEmpty()) m_sessionStore.recordFile(session.id, fileName);
     return sanitized;
 }
 
@@ -1560,7 +1309,7 @@ void ChatBot::initSessions() {
     // 没有索引却有会话文件：它们可能来自一次在提交索引前崩溃的保存，比旧版单体 sessions.json
     // 更新。本次进程不清理它们，等新索引提交后由下一次启动回收。
     if (!splitStore && !QDir(directory).entryList({"*.json"}, QDir::Files).isEmpty()) {
-        m_sessionGcBlocked = true;
+        m_sessionStore.setGcBlocked();
         warn("会话目录 {} 里有无法对应到索引的文件，本次不清理", directory.toStdString());
     }
     QFile file(splitStore ? directory + "/index.json" : path);
@@ -1596,7 +1345,7 @@ void ChatBot::initSessions() {
                         historySanitized |= loadSession(sessionObj, name);
                     } catch (const std::exception& e) {
                         warn("会话文件 {} 加载失败，已跳过，原文件保留: {}", displayName.toStdString(), e.what());
-                        if (splitStore) m_retainedSessionFiles.insert(name);
+                        if (splitStore) m_sessionStore.retain(name);
                     }
                 }
             }
@@ -1622,11 +1371,11 @@ void ChatBot::initSessions() {
                 );
             }
             info("会话历史共 {} 条（保存/加载均不截断，压缩只改请求体）", totalHistory);
-            if (!m_retainedSessionFiles.isEmpty())
-                warn("有 {} 个会话文件没能完整加载，原文件已保留", m_retainedSessionFiles.size());
+            if (!m_sessionStore.retainedFiles().isEmpty())
+                warn("有 {} 个会话文件没能完整加载，原文件已保留", m_sessionStore.retainedFiles().size());
         } catch (const std::exception& e) {
             // Never replace a damaged split store with the subset loaded before the error.
-            m_sessionStoreReadFailed = splitStore;
+            if (splitStore) m_sessionStore.setReadFailed();
             warn("会话加载失败: {}{}", e.what(), splitStore ? "，已暂停保存以保护原始记录" : "，使用默认配置");
         }
     }
@@ -3110,498 +2859,6 @@ bool ChatBot::hasForegroundReplies() const {
     return m_activeReplies.size() > auxiliary;
 }
 
-namespace {
-
-struct EmbeddedContent {
-    QString answer;
-    QString reasoning;
-};
-
-struct ThinkTag {
-    const char* open;
-    const char* close;
-};
-
-const ThinkTag kThinkTags[] = {
-    {"<thinking>",             "</thinking>"            },
-    {"<think>",                "</think>"               },
-    {"<reasoning>",            "</reasoning>"           },
-    {"<reasoning_scratchpad>", "</reasoning_scratchpad>"},
-    {"<thought>",              "</thought>"             },
-    {"<analysis>",             "</analysis>"            },
-};
-
-struct ThinkAlias {
-    const char* from;
-    const char* to;
-};
-
-const ThinkAlias kThinkAliases[] = {
-    {"<|thinking|>",                   "<thinking>" },
-    {"<|/thinking|>",                  "</thinking>"},
-    {"<|think|>",                      "<think>"    },
-    {"<|/think|>",                     "</think>"   },
-    {"<think >",                       "<think>"    },
-    {"<thinking >",                    "<thinking>" },
-    {"\xe2\x97\x81think\xe2\x96\xb7",  "<think>"    },
-    {"\xe2\x97\x81/think\xe2\x96\xb7", "</think>"   },
-    {"\xef\xbd\x9cthink\xef\xbd\x9c",  "<think>"    },
-    {"\xef\xbd\x9c/think\xef\xbd\x9c", "</think>"   },
-};
-
-QString normalizeThinkTags(const QString& text) {
-    if (!text.contains(QLatin1Char('<')) && !text.contains(QChar(0x25C1)) && !text.contains(QChar(0xFF5C))) return text;
-
-    QString normalized = text;
-    for (const auto& alias : kThinkAliases) {
-        const QString from = QString::fromUtf8(alias.from);
-        if (!normalized.contains(from, Qt::CaseInsensitive)) continue;
-        normalized.replace(from, QString::fromUtf8(alias.to), Qt::CaseInsensitive);
-    }
-    return normalized;
-}
-
-// 尾部保留字符数，不小于最长标签长度
-constexpr int kTagRetainChars = 32;
-static_assert(
-    kTagRetainChars >= 24,
-    "kTagRetainChars must stay >= the longest think tag/alias, otherwise tag text leaks into the answer"
-);
-
-struct TagMatch {
-    int pos    = -1;
-    int length = 0;
-};
-
-TagMatch findEarliestThinkTag(const QString& buffer, bool closing) {
-    TagMatch best;
-    for (const auto& tag : kThinkTags) {
-        const QString needle = QString::fromLatin1(closing ? tag.close : tag.open);
-        const int     pos    = buffer.indexOf(needle, 0, Qt::CaseInsensitive);
-        if (pos < 0) continue;
-        // 同一位置取更长的标签
-        if (best.pos < 0 || pos < best.pos || (pos == best.pos && needle.size() > best.length)) {
-            best.pos    = pos;
-            best.length = needle.size();
-        }
-    }
-    return best;
-}
-
-int retainForPossibleTag(const QString& buffer) {
-    const int keep = qMin(buffer.size(), kTagRetainChars);
-    if (keep <= 0) return 0;
-    const QString tail = buffer.right(keep);
-    if (!tail.contains(QLatin1Char('<')) && !tail.contains(QChar(0x25C1)) && !tail.contains(QChar(0xFF5C))) return 0;
-    return keep;
-}
-
-bool couldExtendThinkTag(const QString& tag) {
-    if (tag.isEmpty()) return false;
-    const QString stem = tag.left(tag.size() - 1);
-    for (const auto& candidate : kThinkTags) {
-        const QString open = QString::fromLatin1(candidate.open);
-        if (open.size() > tag.size() && open.startsWith(stem, Qt::CaseInsensitive)) return true;
-    }
-    return false;
-}
-
-bool isTruncatedThinkTag(const QString& text) {
-    if (text.isEmpty()) return false;
-    for (const auto& tag : kThinkTags) {
-        const QString open = QString::fromLatin1(tag.open);
-        if (text.size() < open.size() && open.startsWith(text, Qt::CaseInsensitive)) return true;
-    }
-    return false;
-}
-
-// 从各兼容字段中提取思维链文本
-QString extractReasoningField(const QJsonObject& obj) {
-    static const char* kStringKeys[] = {
-        "reasoning_content",
-        "reasoning",
-        "reasoning_text",
-        "thinking",
-        "analysis",
-        "thought",
-    };
-    for (const char* key : kStringKeys) {
-        const QJsonValue value = obj.value(QLatin1String(key));
-        if (!value.isString()) continue;
-        const QString text = value.toString();
-        if (!text.isEmpty()) return text;
-    }
-
-    // reasoning 为对象时取其中的 text/content
-    for (const char* key : {"reasoning", "thinking"}) {
-        const QJsonValue value = obj.value(QLatin1String(key));
-        if (!value.isObject()) continue;
-        const QJsonObject nested = value.toObject();
-        for (const char* textKey : {"text", "content", "summary", "thinking"}) {
-            const QJsonValue textValue = nested.value(QLatin1String(textKey));
-            if (textValue.isString() && !textValue.toString().isEmpty()) return textValue.toString();
-        }
-    }
-
-    // reasoning_details 数组，取其中的 text
-    const QJsonValue details = obj.value(QLatin1String("reasoning_details"));
-    if (details.isArray()) {
-        QString text;
-        for (const QJsonValue& itemValue : details.toArray()) {
-            const QJsonObject item = itemValue.toObject();
-            const QString     type = item.value(QLatin1String("type")).toString();
-            if (type.startsWith("reasoning") || type.isEmpty()) text += item.value(QLatin1String("text")).toString();
-        }
-        if (!text.isEmpty()) return text;
-    }
-
-    return QString();
-}
-
-EmbeddedContent splitEmbeddedContent(const QString& rawContent) {
-    EmbeddedContent result;
-    const QString   content = normalizeThinkTags(rawContent);
-    result.answer           = content;
-
-    const TagMatch open = findEarliestThinkTag(content, false);
-    if (open.pos < 0) {
-        // 只有结束标签时，之前的整段都算思维链
-        const TagMatch strayClose = findEarliestThinkTag(content, true);
-        if (strayClose.pos >= 0) {
-            result.reasoning = content.left(strayClose.pos);
-            result.answer    = content.mid(strayClose.pos + strayClose.length);
-        }
-        return result;
-    }
-
-    const TagMatch close          = findEarliestThinkTag(content.mid(open.pos + open.length), true);
-    const int      reasoningStart = open.pos + open.length;
-    if (close.pos < 0) {
-        // 没有结束标签：整段都算思维链
-        result.reasoning = content.mid(reasoningStart);
-        result.answer    = content.left(open.pos);
-        return result;
-    }
-
-    const int closePos = reasoningStart + close.pos;
-    result.reasoning   = content.mid(reasoningStart, closePos - reasoningStart);
-    result.answer      = content.left(open.pos) + content.mid(closePos + close.length);
-    return result;
-}
-
-// 把 tool_calls / tool 结果整理成服务端一定接受的结构，只作用在请求体副本上
-// （session.messages 不受影响）：
-//   • 补齐缺失的 tool 结果（否则 assistant tool_calls 后面缺结果 → 400）
-//   • 丢弃孤立、重复、错位的 tool 消息（找不到宿主的 tool_call_id → 400）
-//   • tool_calls 逐项校验 id/函数名/arguments，并剥掉服务端附加字段
-//   • 跨消息重复的 tool_call_id 改成唯一 id（严格网关按"重复 tool_call_id"拒绝）
-//   • 既无正文也无 tool_calls 的 assistant 空壳直接丢掉（部分服务端不接受空消息）
-void normalizeToolMessageSequence(QJsonArray& messages) {
-    QJsonArray    normalized;
-    QSet<QString> usedIds; // 整个请求内已占用的 tool_call_id
-    for (int index = 0; index < messages.size(); ++index) {
-        const QJsonObject message = messages.at(index).toObject();
-        const QString     role    = message.value(QLatin1String("role")).toString();
-
-        // tool 消息统一在下面重建
-        if (role == QLatin1String("tool")) continue;
-
-        if (role != QLatin1String("assistant")) {
-            normalized.append(message);
-            continue;
-        }
-
-        int        repaired = 0;
-        QJsonArray calls;
-        if (message.value(QLatin1String("tool_calls")).isArray())
-            calls = normalizedToolCalls(message.value(QLatin1String("tool_calls")).toArray(), &repaired);
-
-        // 会话里可能来自不同中转的响应复用了同一个 id（比如都是 call_0）；这里给重复的
-        // 调用换一个唯一 id，并把属于它的 tool 结果一起改名，结构因此始终自洽。
-        QHash<QString, QString> remap;
-        QStringList             pendingIds;
-        for (int callIndex = 0; callIndex < calls.size(); ++callIndex) {
-            QJsonObject call = calls.at(callIndex).toObject();
-            QString     id   = call.value(QLatin1String("id")).toString();
-            if (usedIds.contains(id)) {
-                QString unique = id + QLatin1Char('_') + QString::number(index) + QLatin1Char('_')
-                               + QString::number(callIndex);
-                while (usedIds.contains(unique)) unique += QLatin1Char('x');
-                remap.insert(id, unique);
-                call[QLatin1String("id")] = unique;
-                calls.replace(callIndex, call);
-                id = unique;
-            }
-            usedIds.insert(id);
-            pendingIds.append(id);
-        }
-
-        QJsonObject cleaned = message;
-        if (calls.isEmpty()) {
-            cleaned.remove(QLatin1String("tool_calls"));
-        } else if (calls != message.value(QLatin1String("tool_calls")).toArray()) {
-            cleaned["tool_calls"] = calls;
-        }
-
-        // assistant 空壳会把 "既无正文也无工具调用" 的非法消息发给服务端。
-        const QJsonValue content    = cleaned.value(QLatin1String("content"));
-        const bool       hasContent = content.isString() ? !content.toString().isEmpty()
-                                                         : content.isArray() && !content.toArray().isEmpty();
-        if (calls.isEmpty() && !hasContent) continue;
-
-        normalized.append(cleaned);
-        if (calls.isEmpty()) continue;
-
-        QHash<QString, QString> results;
-        while (index + 1 < messages.size()) {
-            const QJsonObject next = messages.at(index + 1).toObject();
-            if (next.value(QLatin1String("role")).toString() != QLatin1String("tool")) break;
-            ++index;
-            const QString rawId = next.value(QLatin1String("tool_call_id")).toString().trimmed();
-            const QString id    = remap.value(rawId, rawId);
-            if (id.isEmpty() || results.contains(id)) continue;
-            results.insert(id, normalizedToolContent(next.value(QLatin1String("content")), nullptr));
-        }
-
-        for (const QString& id : pendingIds) {
-            QJsonObject toolMessage;
-            toolMessage["role"]         = QStringLiteral("tool");
-            toolMessage["tool_call_id"] = id;
-            toolMessage["content"]      = results.contains(id) ? results.value(id) : pendingToolResultText();
-            normalized.append(toolMessage);
-        }
-    }
-    messages = normalized;
-}
-
-// 发送前的非结构性清洗：角色白名单、空消息、多模态 parts 的类型/内容。
-// 同样只改请求体副本，历史完整保留；issues 只记位置和原因，不落正文。
-int sanitizeRequestMessages(QJsonArray& messages, QStringList* issues) {
-    static const QSet<QString> allowedRoles = {
-        QStringLiteral("system"),  QStringLiteral("developer"), QStringLiteral("user"),
-        QStringLiteral("assistant"), QStringLiteral("tool"),     QStringLiteral("latest_reminder")
-    };
-    // 允许出现在 content 数组里的 part 类型。penmods_pdf 是内部占位，PDF 本应在
-    // makeApiRequest/resolvePdfAttachments 里换成 wire 格式；漏到这里说明解析已失败，
-    // 发出去必然 400，只能丢弃。
-    static const QSet<QString> allowedPartTypes = {
-        QStringLiteral("text"), QStringLiteral("image_url"), QStringLiteral("file"), QStringLiteral("input_audio")
-    };
-
-    QJsonArray cleaned;
-    int        repaired = 0;
-    for (int index = 0; index < messages.size(); ++index) {
-        QJsonObject   message = messages.at(index).toObject();
-        const QString role    = message.value(QLatin1String("role")).toString();
-        if (!allowedRoles.contains(role)) {
-            ++repaired;
-            if (issues) issues->append(QStringLiteral("第 %1 条消息的 role=%2 未知，已丢弃").arg(index).arg(role));
-            continue;
-        }
-        if (role == QLatin1String("tool")) {
-            bool contentRepaired = false;
-            message["content"]   = normalizedToolContent(message.value(QLatin1String("content")), &contentRepaired);
-            if (contentRepaired) ++repaired;
-            cleaned.append(message);
-            continue;
-        }
-
-        const QJsonValue content = message.value(QLatin1String("content"));
-        if (content.isArray()) {
-            QJsonArray parts;
-            for (const QJsonValue& partValue : content.toArray()) {
-                const QJsonObject part = partValue.toObject();
-                const QString     type = part.value(QLatin1String("type")).toString();
-                bool              keep = false;
-                if (type == QLatin1String("text")) {
-                    keep = !part.value(QLatin1String("text")).toString().isEmpty();
-                } else if (type == QLatin1String("image_url")) {
-                    keep = !part.value(QLatin1String("image_url"))
-                                .toObject()
-                                .value(QLatin1String("url"))
-                                .toString()
-                                .isEmpty();
-                } else if (type == QLatin1String("file")) {
-                    // OpenAI 兼容端点是 {"file":{...}}，DeepSeek 官方 Chat Completions
-                    // 用顶层 file_id；两种都必须放行，否则 PDF 会被误删。
-                    keep = part.value(QLatin1String("file")).isObject()
-                        || !part.value(QLatin1String("file_id")).toString().isEmpty();
-                } else if (type == QLatin1String("input_audio")) {
-                    keep = !part.value(QLatin1String("input_audio"))
-                                .toObject()
-                                .value(QLatin1String("data"))
-                                .toString()
-                                .isEmpty();
-                }
-                if (!keep) {
-                    ++repaired;
-                    if (issues && allowedPartTypes.contains(type))
-                        issues->append(QStringLiteral("第 %1 条消息的 %2 附件内容为空，已丢弃").arg(index).arg(type));
-                    else if (issues && !allowedPartTypes.contains(type))
-                        issues->append(QStringLiteral("第 %1 条消息的 %2 内容类型不受支持，已丢弃").arg(index).arg(type));
-                    continue;
-                }
-                parts.append(part);
-            }
-            if (parts.isEmpty()) {
-                // content: [] 会被严格服务端拒绝；换成一句占位文本保住这一轮。
-                ++repaired;
-                if (issues) issues->append(QStringLiteral("第 %1 条消息的附件全部失效，已换为占位文本").arg(index));
-                message["content"] = QStringLiteral("[附件内容已失效]");
-            } else {
-                message["content"] = parts;
-            }
-        } else if (!content.isString()) {
-            ++repaired;
-            if (issues) issues->append(QStringLiteral("第 %1 条消息的 content 不是字符串，已转换").arg(index));
-            message["content"] =
-                (content.isNull() || content.isUndefined()) ? QString() : content.toVariant().toString();
-        }
-
-        const QJsonValue finalContent = message.value(QLatin1String("content"));
-        const bool       hasText      = finalContent.isString() ? !finalContent.toString().trimmed().isEmpty()
-                                                                : !finalContent.toArray().isEmpty();
-        const bool       hasCalls     = message.value(QLatin1String("tool_calls")).isArray()
-                                  && !message.value(QLatin1String("tool_calls")).toArray().isEmpty();
-        if (role == QLatin1String("user") && !hasText) {
-            // 空 user 消息不携带信息，还是严格服务端的 400 来源；只从请求里删掉，历史不动。
-            ++repaired;
-            if (issues) issues->append(QStringLiteral("第 %1 条 user 消息没有内容，已从请求中移除").arg(index));
-            continue;
-        }
-        if (role == QLatin1String("assistant") && !hasText && !hasCalls) {
-            ++repaired;
-            if (issues) issues->append(QStringLiteral("第 %1 条 assistant 消息为空，已从请求中移除").arg(index));
-            continue;
-        }
-        cleaned.append(message);
-    }
-    messages = cleaned;
-    return repaired;
-}
-
-// 最后一道本地校验。清洗后仍不合法时阻止发送：既省掉一次注定失败的请求，也把
-// "哪一条、什么原因"写进日志给用户看，而不是让接口回 400 让人摸不着头脑。
-// 返回空串表示通过；错误描述只含下标/角色/id，不含消息正文。
-QString validateRequestMessages(const QJsonArray& messages) {
-    QVector<QString> pendingResults; // 按 tool_calls 顺序等待的 tool_call_id
-    QSet<QString>    callIds;
-    for (int index = 0; index < messages.size(); ++index) {
-        const QJsonObject message = messages.at(index).toObject();
-        const QString     role    = message.value(QLatin1String("role")).toString();
-        const QJsonValue  content = message.value(QLatin1String("content"));
-
-        if (role == QLatin1String("tool")) {
-            const QString id = message.value(QLatin1String("tool_call_id")).toString();
-            if (id.isEmpty()) return QStringLiteral("第 %1 条 tool 消息缺少 tool_call_id").arg(index);
-            if (pendingResults.isEmpty() || pendingResults.first() != id)
-                return QStringLiteral("第 %1 条 tool 消息与前面的 tool_calls 不对应").arg(index);
-            pendingResults.removeFirst();
-            if (!content.isString() || content.toString().isEmpty())
-                return QStringLiteral("第 %1 条 tool 消息的 content 不是非空字符串").arg(index);
-            continue;
-        }
-        if (!pendingResults.isEmpty())
-            return QStringLiteral("第 %1 条消息（%2）打断了 assistant tool_calls 与工具结果的顺序")
-                .arg(index)
-                .arg(role);
-        if (role != QLatin1String("user") && role != QLatin1String("assistant")
-            && role != QLatin1String("system") && role != QLatin1String("developer")
-            && role != QLatin1String("latest_reminder"))
-            return QStringLiteral("第 %1 条消息的 role=%2 不被支持").arg(index).arg(role);
-
-        if (role == QLatin1String("assistant")) {
-            const QJsonValue callsValue = message.value(QLatin1String("tool_calls"));
-            if (!callsValue.isUndefined() && !callsValue.isArray())
-                return QStringLiteral("第 %1 条 assistant 的 tool_calls 不是数组").arg(index);
-            const QJsonArray calls = callsValue.toArray();
-            for (const QJsonValue& callValue : calls) {
-                const QJsonObject call      = callValue.toObject();
-                const QString     id        = call.value(QLatin1String("id")).toString();
-                const QJsonObject function  = call.value(QLatin1String("function")).toObject();
-                const QString     name      = function.value(QLatin1String("name")).toString();
-                const QJsonValue  arguments = function.value(QLatin1String("arguments"));
-                if (id.isEmpty())
-                    return QStringLiteral("第 %1 条 assistant 的 tool_calls 存在空 id").arg(index);
-                if (callIds.contains(id)) return QStringLiteral("tool_call_id 重复: %1").arg(id);
-                callIds.insert(id);
-                if (name.isEmpty())
-                    return QStringLiteral("第 %1 条 assistant 的 tool_calls 存在空函数名").arg(index);
-                if (!arguments.isString())
-                    return QStringLiteral("第 %1 条 assistant 的 tool_calls 参数不是字符串").arg(index);
-                QJsonParseError     parseError;
-                const QJsonDocument document = QJsonDocument::fromJson(arguments.toString().toUtf8(), &parseError);
-                if (parseError.error != QJsonParseError::NoError || !document.isObject())
-                    return QStringLiteral("第 %1 条 assistant 的 tool_calls 参数不是合法 JSON 对象").arg(index);
-                pendingResults.append(id);
-            }
-            const bool hasContent = content.isString() ? !content.toString().trimmed().isEmpty()
-                                                       : !content.toArray().isEmpty();
-            if (!hasContent && calls.isEmpty())
-                return QStringLiteral("第 %1 条 assistant 既无正文也无 tool_calls").arg(index);
-        }
-        if (role == QLatin1String("user")) {
-            const bool hasContent = content.isString() ? !content.toString().trimmed().isEmpty()
-                                                       : !content.toArray().isEmpty();
-            if (!hasContent) return QStringLiteral("第 %1 条 user 消息没有内容").arg(index);
-        }
-    }
-    if (!pendingResults.isEmpty())
-        return QStringLiteral("最后一条 assistant 的 tool_calls 还缺 %1 个工具结果").arg(pendingResults.size());
-    return QString();
-}
-
-// Responses API 的 input 是扁平 item 列表：这里只校验喂给它之前的结构是否自洽，
-// 避免 function_call(function_call_output) 缺 call_id 之类的 400。
-QString validateResponsesInput(const QJsonArray& input) {
-    QVector<QString> pendingOutputs;
-    QSet<QString>    callIds;
-    for (int index = 0; index < input.size(); ++index) {
-        const QJsonObject item = input.at(index).toObject();
-        const QString     type = item.value(QLatin1String("type")).toString();
-        if (type == QLatin1String("function_call")) {
-            const QString     callId    = item.value(QLatin1String("call_id")).toString();
-            const QString     name      = item.value(QLatin1String("name")).toString();
-            const QJsonValue  arguments = item.value(QLatin1String("arguments"));
-            if (callId.isEmpty()) return QStringLiteral("第 %1 个 Responses 输入项缺少 call_id").arg(index);
-            if (callIds.contains(callId)) return QStringLiteral("Responses call_id 重复: %1").arg(callId);
-            callIds.insert(callId);
-            if (name.isEmpty() || !arguments.isString())
-                return QStringLiteral("第 %1 个 Responses function_call 缺少函数名或参数").arg(index);
-            QJsonParseError     parseError;
-            const QJsonDocument document = QJsonDocument::fromJson(arguments.toString().toUtf8(), &parseError);
-            if (parseError.error != QJsonParseError::NoError || !document.isObject())
-                return QStringLiteral("第 %1 个 Responses function_call 参数不是合法 JSON 对象").arg(index);
-            pendingOutputs.append(callId);
-            continue;
-        }
-        if (type == QLatin1String("function_call_output")) {
-            const QString callId = item.value(QLatin1String("call_id")).toString();
-            if (pendingOutputs.isEmpty() || pendingOutputs.first() != callId)
-                return QStringLiteral("第 %1 个 Responses 工具结果与前面的调用不对应").arg(index);
-            pendingOutputs.removeFirst();
-            if (!item.value(QLatin1String("output")).isString())
-                return QStringLiteral("第 %1 个 Responses 工具结果的 output 不是字符串").arg(index);
-            continue;
-        }
-        if (!pendingOutputs.isEmpty())
-            return QStringLiteral("第 %1 个 Responses 输入项打断了调用与结果的顺序").arg(index);
-        if (type == QLatin1String("message")) {
-            const QString role = item.value(QLatin1String("role")).toString();
-            if (role != QLatin1String("user") && role != QLatin1String("assistant")
-                && role != QLatin1String("system") && role != QLatin1String("developer"))
-                return QStringLiteral("第 %1 个 Responses message 的 role=%2 不被支持").arg(index).arg(role);
-            continue;
-        }
-        return QStringLiteral("第 %1 个 Responses 输入项的 type=%2 不被支持").arg(index).arg(type);
-    }
-    if (!pendingOutputs.isEmpty())
-        return QStringLiteral("最后还有 %1 个 Responses 工具调用缺少结果").arg(pendingOutputs.size());
-    return QString();
-}
-
-} // namespace
-
 void ChatBot::finishStream(bool success) {
     if (m_streamEndEmitted) return;
     flushEmbeddedContent();
@@ -3796,16 +3053,8 @@ void ChatBot::makeApiRequest(const QJsonArray& messages) {
     m_responseSessionId = m_currentSessionId;
     m_responseToolStates.clear();
     m_toolFlushScheduled = false;
-    m_currentStreamBuffer.clear();
-    m_currentReasoningBuffer.clear();
-    m_embeddedContentBuffer.clear();
-    m_embeddedReasoningActive = false;
-    m_responseBuffer.clear();
-    m_toolCallsBuffer.clear();
-    m_responseToolItemIndexes.clear();
-    m_serverToolCallActive = false;
-    m_serverToolCallName.clear();
-    m_lastSanitizeRepairs  = 0; // 本轮请求的本地清洗计数，postApiRequest 会重新写入
+    resetStreamState();
+    m_lastSanitizeRepairs = 0; // 本轮请求的本地清洗计数，postApiRequest 会重新写入
 
     // 用量统计：清空本轮暂存快照和计时；对外数值保持上一轮完成值
     // （生成过程中查看用量显示的是上一轮缓存/速率，不会跳 0），本轮成功完成后再提交。
@@ -5489,15 +4738,7 @@ void ChatBot::abortPendingShellExecs(const QString& reason) {
     }
 }
 
-void ChatBot::cancelRequest() {
-    m_cancelled = true;
-    ++m_requestSeq;
-    abortActiveReplies();
-    finishOutstandingTools("cancelled", "已取消");
-    abortPendingShellExecs("用户取消了请求");
-    m_toolFlushScheduled = false;
-
-    persistPartialResponse();
+void ChatBot::resetStreamState() {
     m_currentStreamBuffer.clear();
     m_currentReasoningBuffer.clear();
     m_embeddedContentBuffer.clear();
@@ -5507,6 +4748,18 @@ void ChatBot::cancelRequest() {
     m_responseToolItemIndexes.clear();
     m_serverToolCallActive = false;
     m_serverToolCallName.clear();
+}
+
+void ChatBot::cancelRequest() {
+    m_cancelled = true;
+    ++m_requestSeq;
+    abortActiveReplies();
+    finishOutstandingTools("cancelled", "已取消");
+    abortPendingShellExecs("用户取消了请求");
+    m_toolFlushScheduled = false;
+
+    persistPartialResponse();
+    resetStreamState();
     saveSessions();
 
     // 补齐本轮未完成的工具调用结果
@@ -5544,15 +4797,7 @@ bool ChatBot::resetService() {
     // 6) 清空流式/工具调用的临时状态；不 touch m_sessions/currentMessages（保留历史与已保存消息）。
     m_toolCallBatch.clear();
     m_toolFlushScheduled = false;
-    m_currentStreamBuffer.clear();
-    m_currentReasoningBuffer.clear();
-    m_embeddedContentBuffer.clear();
-    m_embeddedReasoningActive = false;
-    m_responseBuffer.clear();
-    m_toolCallsBuffer.clear();
-    m_responseToolItemIndexes.clear();
-    m_serverToolCallActive = false;
-    m_serverToolCallName.clear();
+    resetStreamState();
     m_responseToolStates.clear();
     m_responseMessageId.clear();
     m_responseSessionId.clear();
@@ -7083,8 +6328,6 @@ bool ChatBot::switchSession(const QString& sessionId) {
         || !m_activeShellExecs.isEmpty() || !m_queuedShellExecs.isEmpty()) {
         cancelRequest();
     }
-
-    cancelTitleRequest();
     // 不在这里丢弃"空"的旧会话：空会话不写索引，一旦它离开 m_sessions，紧随其后的
     // saveSessions() 就会把它的磁盘文件当成孤儿删掉——表现就是点一下历史记录、上一段对话
     // 消失。空会话只能在用户显式删除时清理。

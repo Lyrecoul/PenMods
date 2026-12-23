@@ -32,60 +32,14 @@ using json = nlohmann::json;
 
 #include "chatbot/ContextBudget.h"
 #include "chatbot/PromptPrefix.h"
+#include "chatbot/SessionData.h"
+#include "chatbot/SessionStore.h"
 #include "common/service/Logger.h"
 #include "shell/ShellCommandPolicy.h"
 
 namespace mod::chatbot {
 
 class MathServerRuntime;
-
-// 消息内容部分（多模态）
-struct MessagePart {
-    QString type;      // "text" | "image_url" | "input_audio" | "file"
-    QString text;      // type=text
-    QString url;       // type=image_url：HTTP URL 或 data:image/...;base64,...
-    QString data;      // type=input_audio：base64 音频数据
-    QString format;    // type=input_audio：格式 (mp3/wav/ogg 等)
-    QString localPath; // 持久化附件的绝对路径
-    QString name;      // 附件显示名称
-    QString mimeType;  // 附件 MIME 类型
-    QString language;  // 文本附件的语法语言
-    qint64  size = 0;  // 附件字节数
-};
-
-// 单条消息（纯文本或多模态）
-struct MessageData {
-    QString              messageId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    // Local display metadata. messageToJson deliberately excludes these fields.
-    QVariantList         toolStates;
-    QString              role;          // "user" | "assistant" | "system" | "tool"
-    QString              content;       // 纯文本（无多模态时使用）
-    QString              reasoning;     // 模型推理摘要（不发送回 API）
-    QVector<MessagePart> parts;         // 多模态内容（非空时优先于 content）
-    QString              toolCallId;    // role=tool 时
-    QString              toolCallsJson; // role=assistant 且有 tool_calls 时，原始 JSON 字符串
-
-    bool isMultimodal() const { return !parts.isEmpty(); }
-};
-
-// 单个会话的完整数据
-struct SessionData {
-    QString              id;
-    QString              title;
-    QString              createdAt;
-    QString              updatedAt;
-    QString              lastConversationAt;
-    bool                 manualTitle       = false;
-    /// 标题是"发送时用用户原话前几十字兜出来的预览"（QML setSessionPreviewTitle），
-    /// 不是真正生成/用户改过的标题：原生会话标题到了以后应当覆盖它。
-    bool                 previewTitle      = false;
-    int                  completedRounds   = 0;
-    int                  titleAttemptRound = 0;
-    QString              lastCompletedUserId;
-    QSet<QString>        completedUserIds; // Survives message truncation and regeneration.
-    QVector<MessageData> messages;
-    ContextSummary       contextSummary;
-};
 
 class ChatBot : public QObject, public Singleton<ChatBot>, private Logger {
     Q_OBJECT
@@ -516,26 +470,16 @@ private:
     QString                    m_sessionsPath;
     QTimer*                    m_saveTimer = nullptr;
     QThreadPool                m_sessionSavePool;
-    // Only the save worker accesses the last successfully committed snapshot.
-    QMap<QString, SessionData> m_persistedSessions;
-    // 会话 id → 磁盘文件名。initSessions 用上一次索引里的值回填，之后只有保存线程改写。
-    QMap<QString, QString> m_sessionFiles;
-    // 启动时明确没能载入内存的会话文件（坏 JSON、空内容、重复 id）。内容只在磁盘上，
-    // GC 必须永远跳过；initSessions 之后只读，所以保存线程读取无需加锁。
-    QSet<QString> m_retainedSessionFiles;
-    // 旧版单体 sessions.json 旁边还有非空的 sessions.json.d：那些文件可能来自一次未提交索引的
-    // 保存，比旧快照更新，本次进程不做 GC。
-    bool                       m_sessionGcBlocked    = false;
+    // 上次成功提交的快照、会话文件名索引与保留集；线程约定见 SessionStore.h。
+    SessionStore               m_sessionStore;
     bool                       m_sessionsDirty      = false;
     bool                       m_sessionSaveRunning = false;
-    bool                       m_sessionStoreReadFailed = false;
 
     void    initSessions();
     // 反序列化并归一化一条会话，返回是否改写过内容（需要重新落盘）。
     bool    loadSession(const json& sessionObj, const QString& fileName);
     void    saveSessions();
     void    flushSessions();
-    bool    writeSessions(const QMap<QString, SessionData>& sessions, const QString& activeId, const QString& path);
     QString sessionsFilePath();
     void    ensureCurrentSession();
     QMap<QString, QVector<MessageData>> m_observedMessages;
@@ -589,6 +533,8 @@ private:
     bool       usesResponsesApi() const;
     QJsonArray messagesToResponsesInput(const QJsonArray& messages) const;
     void       abortActiveReplies();
+    // 清空一轮请求的流式/工具临时缓冲（不发信号、不落盘）。
+    void       resetStreamState();
     // 除余额查询/标题请求外的前台回复（用于会话切换与工具状态展示）。
     bool hasForegroundReplies() const;
     // 取消在途余额查询并清空展示；账号（endpoint/key）变化时调用。

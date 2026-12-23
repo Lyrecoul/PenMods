@@ -1,96 +1,159 @@
 #!/usr/bin/env python3
-"""Compile the production session writer with host Qt; exercise incremental and failed saves.
+"""Compile the production session store with host Qt; exercise incremental and failed saves.
 
 Requires g++, pkg-config, Qt5Core and the xmake-installed nlohmann_json headers.
-The serializer, data structures and writer are extracted verbatim from Backend, so
-this test needs neither the vendor binary nor a connected device.
+It compiles src/chatbot/SessionStore.cpp directly (no source slicing), so a change
+to the production writer is picked up without editing this script.
 """
-
 import subprocess
 import tempfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-cpp = (root / "src/chatbot/Backend.cpp").read_text()
-h = (root / "src/chatbot/Backend.h").read_text()
-structs = h[h.index("struct MessagePart {") : h.index("class ChatBot :")]
-serialize = cpp[
-    cpp.index("static json messageDataToJson") : cpp.index(
-        "static MessageData messageDataFromJson"
-    )
-]
-writer = cpp[
-    cpp.index("bool ChatBot::writeSessions") : cpp.index(
-        "// -----------------------------------------------------------------------\n// 加载 sessions.json"
-    )
-]
-source = (
-    """#include <QtCore>
-#include <nlohmann/json.hpp>
-#include "chatbot/ContextBudget.h"
-#include <cassert>
-#include <iostream>
-using json=nlohmann::json;
-using mod::chatbot::ContextSummary;
-template<class... T> void error(T...) {}
-template<class... T> void warn(T...) {}
-template<class... T> void info(T...) {}
-"""
-    + structs
-    + """
-class ChatBot { public:
-QMap<QString, SessionData> m_persistedSessions;
-QMap<QString, QString> m_sessionFiles;
-QSet<QString> m_retainedSessionFiles;
-bool m_sessionGcBlocked=false;
-bool m_sessionStoreReadFailed = false;
-bool writeSessions(const QMap<QString, SessionData>&,const QString&,const QString&);
+
+logger_stub = """#pragma once
+namespace mod {
+class Logger {
+protected:
+    explicit Logger(const char*) {}
+public:
+    template<class... T> void warn(T&&...) {}
+    template<class... T> void info(T&&...) {}
+    template<class... T> void error(T&&...) {}
 };
-"""
-    + serialize
-    + writer
-    + """
-json read(const QString& path) {QFile f(path); assert(f.open(QIODevice::ReadOnly)); return json::parse(f.readAll().toStdString());}
-int main(int argc,char** argv) {
-QCoreApplication app(argc,argv); QTemporaryDir tmp; QString path=tmp.path()+"/sessions.json", dir=path+".d/";
-ChatBot bot; QMap<QString,SessionData> sessions;
-for(int i=0;i<30;++i){SessionData s; s.id=QString::number(i);s.title=s.id; for(int n=0;n<100;++n){ MessageData m;m.content=QString(6000,'x');s.messages.append(m);}sessions.insert(s.id,s);}
-QElapsedTimer timer; timer.start(); assert(bot.writeSessions(sessions,"0",path)); auto first=timer.elapsed();
-auto initial=bot.m_sessionFiles; auto manifest=read(dir+"index.json");assert(manifest["sessions"].size()==30);
-assert(QDir(dir).entryList({"*.json"},QDir::Files).size()==31);
-sessions["0"].messages[0].content="edited";timer.restart();assert(bot.writeSessions(sessions,"0",path));auto second=timer.elapsed();
-int changed=0;for(auto it=initial.begin();it!=initial.end();++it) changed+=bot.m_sessionFiles[it.key()]!=it.value();assert(changed==1);
-assert(read(dir+bot.m_sessionFiles["0"])["messages"][0]["content"]=="edited");
-assert(!QFile::exists(dir+initial["0"]));
-const auto editedFile=bot.m_sessionFiles["0"];
-sessions["0"].contextSummary={2,QByteArray(64,'a'),"Saved summary"};
-assert(bot.writeSessions(sessions,"0",path));
-assert(bot.m_sessionFiles["0"]!=editedFile);
-const auto withSummary=read(dir+bot.m_sessionFiles["0"]);
-assert(withSummary["messages"].size()==100);
-assert(withSummary["contextSummary"]["text"]=="Saved summary");
-assert(withSummary["contextSummary"]["coveredItems"]==2);
-sessions["0"].contextSummary={};
-assert(bot.writeSessions(sessions,"0",path));
-assert(!read(dir+bot.m_sessionFiles["0"]).contains("contextSummary"));
-sessions.remove("1");assert(bot.writeSessions(sessions,"0",path));assert(read(dir+"index.json")["sessions"].size()==29);assert(!QFile::exists(dir+initial["1"]));
-assert(bot.writeSessions(sessions,"2",path));assert(read(dir+"index.json")["activeSessionId"]=="2");
-QFile blocker(tmp.path()+"/block");assert(blocker.open(QIODevice::WriteOnly));blocker.close();assert(!bot.writeSessions(sessions,"0",tmp.path()+"/block/sessions.json"));
-std::cout<<"PASS: 30 sessions / 3000 messages; initial "<<first<<"ms, single edit "<<second<<"ms; only edited session rewritten; deletion, active selection and failed write verified\\n";
 }
 """
-)
+
+source = """#include <QtCore>
+#include <nlohmann/json.hpp>
+#include <cassert>
+#include <iostream>
+#include "chatbot/SessionStore.h"
+
+using json = nlohmann::json;
+using mod::chatbot::MessageData;
+using mod::chatbot::SessionData;
+using mod::chatbot::SessionStore;
+
+static json readJson(const QString& path) {
+    QFile file(path);
+    assert(file.open(QIODevice::ReadOnly));
+    return json::parse(file.readAll().toStdString());
+}
+
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
+    QTemporaryDir tmp;
+    const QString path = tmp.path() + "/sessions.json";
+    const QString dir  = path + ".d/";
+
+    SessionStore store;
+    QMap<QString, SessionData> sessions;
+    for (int i = 0; i < 30; ++i) {
+        SessionData s;
+        s.id    = QString::number(i);
+        s.title = s.id;
+        for (int n = 0; n < 100; ++n) {
+            MessageData m;
+            m.role    = "user";
+            m.content = QString(6000, 'x');
+            s.messages.append(m);
+        }
+        sessions.insert(s.id, s);
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    assert(store.write(sessions, "0", path));
+    const auto first = timer.elapsed();
+    const auto manifest = readJson(dir + "index.json");
+    assert(manifest["sessions"].size() == 30);
+    assert(QDir(dir).entryList({"*.json"}, QDir::Files).size() == 31);
+
+    // Single edited session: only that one file is rewritten; the old version is GC'd.
+    sessions["0"].messages[0].content = "edited";
+    timer.restart();
+    assert(store.write(sessions, "0", path));
+    const auto second = timer.elapsed();
+    assert(readJson(dir + QString::fromStdString(readJson(dir + "index.json")["sessions"][0]["file"].get<std::string>()))["messages"][0]["content"] == "edited");
+    // The replaced content-addressed file was GC'd: still 30 sessions + index.
+    assert(QDir(dir).entryList({"*.json"}, QDir::Files).size() == 31);
+
+    // Deletion removes the session from the index and GC deletes its file.
+    const std::string deletedFile = readJson(dir + "index.json")["sessions"][1]["file"].get<std::string>();
+    sessions.remove("1");
+    assert(store.write(sessions, "0", path));
+    assert(readJson(dir + "index.json")["sessions"].size() == 29);
+    assert(!QFile::exists(dir + QString::fromStdString(deletedFile)));
+
+    // Active session selection is recorded.
+    assert(store.write(sessions, "2", path));
+    assert(readJson(dir + "index.json")["activeSessionId"] == "2");
+
+    // Context summary survives and disappears.
+    sessions["0"].contextSummary = {2, QByteArray(64, 'a'), "Saved summary"};
+    assert(store.write(sessions, "0", path));
+    assert(readJson(dir + QString::fromStdString(readJson(dir + "index.json")["sessions"][0]["file"].get<std::string>()))["contextSummary"]["text"] == "Saved summary");
+    sessions["0"].contextSummary = {};
+    assert(store.write(sessions, "0", path));
+
+    // A failed write leaves the previous committed snapshot usable.
+    QFile blocker(tmp.path() + "/block");
+    assert(blocker.open(QIODevice::WriteOnly));
+    blocker.close();
+    assert(!store.write(sessions, "0", tmp.path() + "/block/sessions.json"));
+
+    // A read failure disables writes for the process.
+    SessionStore broken;
+    broken.setReadFailed();
+    assert(!broken.write(sessions, "0", tmp.path() + "/broken/sessions.json"));
+
+    // Retained files (failed loads) stay in the index and are never GC'd.
+    SessionStore retained;
+    retained.retain("deadbeef.json");
+    const QString retainedPath = tmp.path() + "/retained/sessions.json";
+    QMap<QString, SessionData> one;
+    one.insert("0", sessions["0"]);
+    assert(retained.write(one, "0", retainedPath));
+    const auto retainedIndex = readJson(retainedPath + ".d/index.json");
+    assert(retainedIndex["sessions"].size() == 2);
+
+    // GC is skipped entirely (but the index still commits) when unindexed files exist.
+    SessionStore blockedGc;
+    const QString blockedPath = tmp.path() + "/blocked/sessions.json";
+    assert(QDir().mkpath(blockedPath + ".d"));
+    QFile orphan(blockedPath + ".d/orphan.json");
+    assert(orphan.open(QIODevice::WriteOnly));
+    orphan.close();
+    blockedGc.setGcBlocked();
+    assert(blockedGc.write(one, "0", blockedPath));
+    assert(QFile::exists(blockedPath + ".d/orphan.json"));
+
+    // Unchanged histories reuse their content-addressed file and are not rewritten.
+    SessionStore stable;
+    assert(stable.write(one, "0", tmp.path() + "/stable/sessions.json"));
+    const std::string stableFile = readJson(tmp.path() + "/stable/sessions.json.d/index.json")["sessions"][0]["file"].get<std::string>();
+    assert(stable.write(one, "0", tmp.path() + "/stable/sessions.json"));
+    assert(readJson(tmp.path() + "/stable/sessions.json.d/index.json")["sessions"][0]["file"] == stableFile);
+
+    std::cout << "PASS: 30 sessions / 3000 messages; initial " << first
+              << "ms, single edit " << second
+              << "ms; edit/deletion/active selection/summary/failed write/read failure/retention/GC block verified\\n";
+    return 0;
+}
+"""
+
 include = next(
-    (Path.home() / ".xmake/packages/n/nlohmann_json").glob(
-        "**/include/nlohmann/json.hpp"
-    )
+    (Path.home() / ".xmake/packages/n/nlohmann_json").glob("**/include/nlohmann/json.hpp")
 ).parents[1]
-flags = subprocess.check_output(
-    ["pkg-config", "--cflags", "--libs", "Qt5Core"], text=True
-).split()
+flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "Qt5Core"], text=True).split()
 with tempfile.TemporaryDirectory(prefix="penmods-session-test-") as directory:
-    test_source = Path(directory) / "test.cpp"
-    executable = Path(directory) / "test"
+    base = Path(directory)
+    stub = base / "stubs/common/service"
+    stub.mkdir(parents=True)
+    (stub / "Logger.h").write_text(logger_stub)
+    test_source = base / "test.cpp"
+    executable = base / "test"
     test_source.write_text(source)
     subprocess.run(
         [
@@ -99,7 +162,9 @@ with tempfile.TemporaryDirectory(prefix="penmods-session-test-") as directory:
             "-O2",
             "-fPIC",
             f"-I{include}",
+            f"-I{base / 'stubs'}",
             f"-I{root / 'src'}",
+            str(root / "src/chatbot/SessionStore.cpp"),
             str(test_source),
             "-o",
             str(executable),

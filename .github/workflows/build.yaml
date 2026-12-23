@@ -124,6 +124,11 @@ jobs:
       - name: 校验聊天草稿、工具卡片和搜索开关
         run: python3 scripts/check_chatbot_qml.py
 
+      - name: 校验聊天消息清洗与流式文本解析
+        run: |
+          python3 scripts/check_message_sanitizer.py
+          python3 scripts/check_stream_text.py
+
       # 内嵌 CA 包没有任何吊销检查（issue #18）：黑名单里的根或 hash 与 PEM 错位时直接失败；
       # certifi 跟 Mozilla 最快，比对只报 warning，提示该跑 scripts/update_ca_bundle.sh 了。
       - name: 校验内嵌 CA 证书包
@@ -234,6 +239,9 @@ jobs:
             -m ${{ env.BUILD_MODE }} \
             -y \
             --cross=aarch64-linux-gnu.2.27
+
+      - name: 校验聊天会话存储
+        run: python3 scripts/check_session_store.py
 
       - name: 编译 PenMods
         run: |

@@ -72,8 +72,6 @@ private:
         quint64          baselineSeq{0};
         quint64          endSeq{0};
         bool             hasEnd{false};
-        qint64           startedMs{0};
-        qint64           finishedMs{0};
     };
 
     void    _load();
@@ -94,11 +92,7 @@ private:
 
     int              _groupForSeq(quint64 seq) const;
     int              _imageTargetForSeq(quint64 seq) const;
-    const ScanImage* _bestImage(const Gesture& gesture) const;
-    QList<int>       _gesturesForQuery(const QString& query) const;
     QList<int>       _textSessionGestures() const;
-    QList<int>       _latestSessionGestures() const;
-    QList<int>       _recentSessionGestures() const;
     QList<int>       _retryTargets(const QString& query) const;
     static QString   _normalize(const QString& value);
 

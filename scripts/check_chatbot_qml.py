@@ -28,14 +28,15 @@ def block(name):
 
 
 functions = [
-    "clearAttachments", "resetCaptureMode", "_clearDraft", "_clearPendingTexts",
+    "clearAttachments", "resetCaptureMode", "_clearDraft", "_clearPendingTexts", "_queuePendingText",
     "_makeReasoningEntry", "_toolRow", "_historyRows", "_upsertToolSnapshot",
     "replaceThinkingOrAppend", "_appendAnswerPlaceholder", "_findCurrentAnswerIndex",
     "_completeLastReasoningCard", "_flushReasoningBuffer", "_flushStreamBuffer",
     "finalizeLastAssistantIfNeeded", "_syncHistoryIndices",
-    "_isMainChatSurface", "_isScanIntercepted", "_beginScanCaptureWindow",
+    "_isMainChatSurface", "_isCapturePreviewSurface", "_isScanIntercepted", "_beginScanCaptureWindow",
     "_takeScanCaptureImage", "_captureScanResult", "_settlePendingCapture",
-    "_openCaptureWithScanImage", "_dispatchScanText", "_appendScanTextToDraft",
+    "_openCaptureWithScanImage", "_feedCapturePageInitialImage", "_capturePageObject",
+    "_bufferCapturePageImage", "_dispatchScanText", "_appendScanTextToDraft",
 ]
 # This helper did not exist before #33. The consumer scenarios below expose its
 # absence through duplicate row identities, rather than asserting source spelling.
@@ -55,6 +56,9 @@ logic += "\n    function visibilityChanged() " + block("onVisibleChanged:").spli
 logic += "\n" + block("function onToolStateChanged(")
 logic += "\n" + block("function onStreamChunk(")
 logic += "\n" + block("function onImageCaptured(")
+logic += "\n" + block("function onOcrStart(")
+logic += "\n" + block("function onScanFinished(")
+logic += "\n" + block("function show(").replace("PageIndex.ChatAssistant", "1")
 properties = "\n".join(line for line in source.splitlines()
                        if re.match(r"    property (bool|int|string|var) ", line)
                        and "{" not in line)
@@ -94,6 +98,11 @@ Item {
     property var mod: ({pendingAiFollowupContext: ""})
     property var qmlGlobal: ({inputPageShowing: false, hideDictPage: function() {}})
     property int openedCapturePages: 0
+    property int backClicks: 0
+    property var popupReadyCallback: null
+    function createPage(componentUrl, popStackId, options, properties, onReady) {
+        popupReadyCallback = onReady;
+    }
     property var scrollController: ({beforeLayout: function() {}, schedule: function() {}})
     property var throttlingTimer: ({running: false, stop: function() {}, start: function() {}})
     property var generationDoneTimer: ({stop: function() {}})
@@ -108,6 +117,7 @@ Item {
     function _disarmDraftRollback(reason) {}
     function _flushIdleWork() {}
     function handleUserSend(text) { throw new Error("Unexpected send: " + text); }
+    function backButtonClicked() { backClicks++; }
     __PROPERTIES__
     __LOGIC__
     MoreMenuPopup { id: id_more_menu; __MENU__ }
@@ -130,7 +140,11 @@ Item {
             cameraCapture = {captureEnabled: true, emittedSeq: 0, lastImageSeq: function() { return this.emittedSeq; }};
             qmlGlobal.inputPageShowing = false;
             openedCapturePages = 0; _keyboardRequested = false; keyboardPageRef = null;
+            backClicks = 0;
+            popupReadyCallback = null;
             _pendingCaptureText = null; _scanCaptureImages = []; _aiFollowup = null;
+            _pendingCaptureBaseline = -1; _capturePageOpeningImages = [];
+            id_pop_container.count = 0; id_pop_container.popItemObject = null;
             captureModeActive = false; sending = false; _preparingSend = false; isGenerating = false;
             draftText = ""; _draftSessionId = ""; id_chat_assistant_page.visible = true;
         }
@@ -155,6 +169,84 @@ Item {
             onImageCaptured("current-image");
             compare(openedCapturePages, 1);
             compare(_pendingScanCaptureImage, "current-image");
+        }
+        function test_captureKeepsFirstImageWhenNextScanStartsBeforeDecode() {
+            keyBoard.scanBehavior = "capture";
+            _beginScanCaptureWindow(0);
+            _dispatchScanText("first scan");
+            _beginScanCaptureWindow(1);
+            _dispatchScanText("second scan");
+            compare(_pendingCaptureBaseline, 0);
+            cameraCapture.emittedSeq = 0;
+            onImageCaptured("first-image");
+            compare(openedCapturePages, 1);
+            compare(_pendingScanCaptureImage, "first-image");
+            compare(_pendingCaptureText, null);
+            cameraCapture.emittedSeq = 1;
+            onImageCaptured("second-image");
+            compare(_capturePageOpeningImages.length, 1);
+            compare(_capturePageOpeningImages[0], "second-image");
+        }
+        function test_capturePreviewKeepsScanInterception() {
+            keyBoard.scanBehavior = "capture";
+            captureModeActive = true;
+            qmlGlobal.inputPageShowing = true;
+            id_pop_container.count = 1;
+            id_pop_container.popItemObject = {objectName: "CapturePreviewPage.qml", pageActive: true};
+            compare(_isMainChatSurface(), false);
+            compare(_isScanIntercepted(), true);
+
+            // 确认保存后页面已经开始关闭，但弹层对象还没摘除：也不能让下一笔扫描退出聊天页。
+            captureModeActive = false;
+            compare(_isScanIntercepted(), true);
+
+            id_pop_container.popItemObject = {objectName: "FileManagerSelector.qml"};
+            id_pop_container.count = 1;
+            compare(_isScanIntercepted(), false);
+        }
+        function test_manualCapturePageInterceptsWithRuntimeGateOff() {
+            // 手动拍照入口打开弹层后，动态页面栈会把 autoSendScan 置为 false。
+            keyBoard.scanBehavior = "send";
+            keyBoard.scanInterceptConfig = true;
+            keyBoard.autoSendScan = false;
+            captureModeActive = true;
+            qmlGlobal.inputPageShowing = true;
+            id_pop_container.count = 1;
+            id_pop_container.popItemObject = {objectName: "CapturePreviewPage.qml", pageActive: true};
+            compare(_isMainChatSurface(), false);
+            compare(_isScanIntercepted(), true);
+            onOcrStart();
+            compare(backClicks, 0);
+            onScanFinished("拍摄页打开时扫描得到的文字");
+            compare(_pendingTexts.length, 0);
+            compare(draftText, "");
+        }
+        function test_capturePopupKeepsRuntimeScanGate() {
+            keyBoard.autoSendScan = false;
+            show("assistant/dialogs/CapturePreviewPage", {});
+            verify(popupReadyCallback !== null);
+            popupReadyCallback({});
+            compare(keyBoard.autoSendScan, true);
+
+            keyBoard.autoSendScan = false;
+            popupReadyCallback = null;
+            show("settingpages/LockSettingPage", {});
+            verify(popupReadyCallback !== null);
+            popupReadyCallback({});
+            compare(keyBoard.autoSendScan, false);
+        }
+        function test_ocrStartWhileCapturePreviewOpenDoesNotLeaveChat() {
+            keyBoard.scanBehavior = "capture";
+            captureModeActive = true;
+            qmlGlobal.inputPageShowing = true;
+            id_pop_container.count = 1;
+            id_pop_container.popItemObject = {objectName: "CapturePreviewPage.qml", pageActive: true};
+            onOcrStart();
+            compare(backClicks, 0);
+
+            captureModeActive = false;
+            onOcrStart();
+            compare(backClicks, 0);
         }
         function test_lateCaptureDoesNotOpenOverKeyboard() {
             keyBoard.scanBehavior = "capture";

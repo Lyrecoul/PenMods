@@ -887,8 +887,6 @@ QJsonArray ChatBot::buildApiMessages(
     }
     messages.append(messageToJson(userMsg));
 
-    normalizeToolMessageSequence(messages);
-
     return messages;
 }
 
@@ -903,7 +901,6 @@ QJsonArray ChatBot::buildApiMessagesFromHistory() {
             continue;
         apiMessages.append(messageToJson(msg));
     }
-    normalizeToolMessageSequence(apiMessages);
     return apiMessages;
 }
 
@@ -7178,7 +7175,8 @@ bool ChatBot::setSessionPreviewTitle(const QString& sessionId, const QString& ne
     // 真机上就是"开与不开没区别"（列表里永远是发送时那句用户原话）。
     session.previewTitle = true;
     session.updatedAt    = QDateTime::currentDateTime().toString(Qt::ISODate);
-    saveSessions();
+    m_sessionsDirty = true;
+    m_saveTimer->start();
     emit sessionsChanged();
     return true;
 }

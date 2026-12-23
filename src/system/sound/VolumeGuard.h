@@ -30,6 +30,7 @@ public:
 signals:
     void settingsChanged();
     void outputChanged();
+    void routeChanged();
 
 private:
     friend Singleton<VolumeGuard>;

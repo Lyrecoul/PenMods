@@ -7,6 +7,7 @@
 #include "system/battery/BatteryInfo.h"
 #include "system/input/InputDaemon.h"
 
+#include "base/Hook.h"
 #include "common/Event.h"
 
 #include <QDateTime>
@@ -41,8 +42,8 @@ constexpr auto kBatteryChargeNow     = "/sys/class/power_supply/battery/charge_n
 constexpr auto kBatteryPowerNow      = "/sys/class/power_supply/battery/power_now";
 constexpr auto kBatteryChargeFull    = "/sys/class/power_supply/battery/charge_full";
 
-/// 轮询周期：5s → 2s（插上/拔下都要 1~2 个周期内跟手）。
-constexpr int kPollIntervalMs = 2000;
+/// 轮询周期：2s → 1s。原厂充电状态读取只是一次内核/驱动调用，缩短周期让图标跟手。
+constexpr int kPollIntervalMs = 1000;
 /// 去抖：充电方向 2s → 1s（强证据直接生效），不充电方向 8s → 3s（拔线 3~5s 内必须熄灭）。
 constexpr qint64 kOnDebounceMs  = 1000;
 constexpr qint64 kOffDebounceMs = 3000;
@@ -69,6 +70,19 @@ constexpr qint64 kSampleKeepMs = 60 * 1000;
 constexpr qint64 kHeartbeatMs = 60 * 1000;
 
 QString readNode(const char* path) { return QString::fromStdString(readFileNoLast(path)).trimmed(); }
+
+/// 设备原生的充电状态接口（RKSDK 的 get_battery_info）。返回 true 表示拿到了原生判定。
+/// 这是主依据；双 C 线等原厂接口不更新的固件才回落到 sysfs 电流符号。
+bool readNativeCharging(bool& charging) {
+    using GetBatteryInfo = int64_t (*)(int&, bool&);
+    static const auto fn  = reinterpret_cast<GetBatteryInfo>(PEN_SYM("get_battery_info"));
+    if (!fn) return false;
+    int        capacity = 0;
+    bool       value    = false;
+    if (fn(capacity, value) != 0) return false;
+    charging = value;
+    return true;
+}
 
 /// 读一个 sysfs 数值节点；文件不存在 / 内容非法时返回 false（不覆盖 out）。
 bool readLong(const char* path, long& out) {
@@ -359,6 +373,9 @@ void BatteryInfo::_updateCurrentConvention() {
 
 void BatteryInfo::_refreshCharging() {
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    bool         nativeChargingKnown = false;
+    bool         nativeCharging      = false;
+    nativeChargingKnown              = readNativeCharging(nativeCharging);
 
     // 1) 采样 + 趋势 + 自校准
     const Sample sample = _takeSample(now);
@@ -472,9 +489,12 @@ void BatteryInfo::_refreshCharging() {
     //   - present=1 且有电流/趋势佐证（有些固件 online 不亮）。
     //   注意：charge_counter 是 8~30s 窗口趋势，拔线瞬间会滞后，不能当作"立即点亮"的强证据，
     //   只作为弱证据（需要去抖），且刚被强反证熄灭后的 20s 内不单独把图标重新点亮。
-    const bool hardCharging = statusCharging || supplyCharging || (externalOnline && mRawStatus != "Discharging")
-                           || currentStableCharging || currentChargingNow
-                           || (cableEvidence && (mVoltageRising || capacityFresh));
+    // 原生接口可用时以它为准：能立即反映插上/拔下，不等电流自校准和趋势；
+    // 只有接口缺失/调用失败时才用电流符号、容量趋势等兜底。
+    const bool hardCharging = nativeChargingKnown
+        ? nativeCharging
+        : (statusCharging || supplyCharging || (externalOnline && mRawStatus != "Discharging")
+           || currentStableCharging || currentChargingNow || (cableEvidence && (mVoltageRising || capacityFresh)));
 
     // 最近两个有效电流采样都不再显示充电方向：双 C 线拔线后 current_now 会迅速归零/变负，
     // 这是"拔线"最快的可观测信号（没有 online/status 可依赖）。
@@ -503,11 +523,13 @@ void BatteryInfo::_refreshCharging() {
     //   （30s 内）挡住电流采样的单次毛刺。
     //   拔线判定不看 mCounterRising：coulomb counter 是 8~10s 窗口趋势，拔线后还会滞后一小段；
     //   电流反号/归零是秒级信号，不能被趋势窗口压住（否则图标要 10s 才灭）。
-    const bool hardDischarging = currentStableDischarging || (mCounterFalling && !currentChargingNow)
-                              || (!externalOnline && !statusCharging && mRawStatus == "Discharging"
-                                  && mCurrentDischargingStreak >= 2 && !cableEvidence)
-                              || (mCharging && !externalOnline && !statusCharging && !mCablePresent
-                                  && noRecentCurrentEvidence && !capacityVeryFresh);
+    const bool hardDischarging = nativeChargingKnown
+        ? !nativeCharging
+        : (currentStableDischarging || (mCounterFalling && !currentChargingNow)
+           || (!externalOnline && !statusCharging && mRawStatus == "Discharging"
+               && mCurrentDischargingStreak >= 2 && !cableEvidence)
+           || (mCharging && !externalOnline && !statusCharging && !mCablePresent && noRecentCurrentEvidence
+               && !capacityVeryFresh));
 
     const bool recentlyHardOff = mLastHardOffMs > 0 && (now - mLastHardOffMs <= 20000);
 
@@ -532,6 +554,9 @@ void BatteryInfo::_refreshCharging() {
 
     // 诊断文本（只写 applog / 属性，不上设置页）
     QStringList ev;
+    ev << QString("native=%1").arg(
+        nativeChargingKnown ? (nativeCharging ? QStringLiteral("充电") : QStringLiteral("未充电")) : QStringLiteral("不可用")
+    );
     ev << QString("status=%1").arg(mRawStatus.isEmpty() ? "?" : mRawStatus);
     ev << QString("online=%1").arg(externalText);
     ev << QString("supply=%1").arg(supplyText);

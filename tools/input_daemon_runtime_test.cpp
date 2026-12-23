@@ -68,6 +68,10 @@ QString BatteryInfo::getCurrent() const { return {}; }
 QString BatteryInfo::getAutoSuspendDurationStr() const { return {}; }
 void    BatteryInfo::setAutoSuspendDurationStr(const QString&) {}
 AudioDaemon::AudioDaemon() : Logger("AudioDaemon") {}
+void AudioDaemon::ensureOutput(const QString&) {}
+void AudioDaemon::recoverOutput(const QString&) {}
+void AudioDaemon::acquireFilePlayback() {}
+void AudioDaemon::releaseFilePlayback() {}
 ReadingLoop::ReadingLoop() = default;
 bool   ReadingLoop::active() const { return false; }
 double ReadingLoop::interruptionEpoch() const { return 0; }

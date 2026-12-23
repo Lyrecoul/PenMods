@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <memory>
 
+class QTimer;
+
 namespace mod {
 
 class InputDaemon : public QObject, public Singleton<InputDaemon>, private Logger {
@@ -63,6 +65,7 @@ private:
 
     class Backend;
     std::unique_ptr<Backend> mBackend;
+    QTimer*                   mWatchdog = nullptr;
     void _scheduleUpdate(const char* reason);
     bool mUpdateQueued = false;
     bool mConfigure = false;

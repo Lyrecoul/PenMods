@@ -129,9 +129,14 @@ bool DeepSeekOcr::recognize(const QByteArray& image, const QString& mime, const 
         return false;
     }
     multiPart->setParent(reply);
+    reply->setReadBufferSize(kMaxResponseBytes + 1);
 
     mReply    = reply;
     mFinished = false;
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply]() {
+        if (mReply == reply && reply->bytesAvailable() > kMaxResponseBytes)
+            _fail(QStringLiteral("OCR 响应过大"));
+    });
     connect(reply, &QNetworkReply::finished, this, [this, reply]() { _finish(reply); });
     mDeadline.start(qBound(kMinTimeoutMs, timeoutMs, kMaxTimeoutMs));
     return true;
@@ -147,7 +152,12 @@ void DeepSeekOcr::_finish(QNetworkReply* reply) {
     mReply.clear();
 
     const int        status    = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QByteArray body      = reply->readAll().left(kMaxResponseBytes);
+    if (reply->bytesAvailable() > kMaxResponseBytes) {
+        reply->deleteLater();
+        emit failed(QStringLiteral("OCR 响应过大"));
+        return;
+    }
+    const QByteArray body      = reply->readAll();
     const auto       error     = reply->error();
     const QString    errorText = reply->errorString();
     reply->deleteLater();

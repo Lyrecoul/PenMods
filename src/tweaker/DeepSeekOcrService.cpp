@@ -12,7 +12,6 @@
 #include "tweaker/DeepSeekOcr.h"
 #include "tweaker/KeyBoard.h"
 
-#include <QDateTime>
 #include <QQmlContext>
 #include <QQuickView>
 #include <QRegularExpression>
@@ -188,7 +187,6 @@ void DeepSeekOcrService::_onScanGestureStarted() {
     }
     Gesture gesture;
     gesture.baselineSeq = next;
-    gesture.startedMs   = QDateTime::currentMSecsSinceEpoch();
     mGestures.append(gesture);
     while (mGestures.size() > kMaxGestures) mGestures.removeFirst();
     info("DeepSeek OCR gesture start: gestures={} baselineSeq={}", mGestures.size(), next);
@@ -283,7 +281,6 @@ void DeepSeekOcrService::_onScanFinishedEx(const QString& raw, const QString& me
     gesture.scanType   = scanType;
     gesture.blocked    = blocked;
     gesture.finished   = true;
-    gesture.finishedMs = QDateTime::currentMSecsSinceEpoch();
     // 与按下手势顺序 FIFO 配对：完成时把本组终点钉在真实已分配序号，并把后续组起点后移，
     // 解决 PP-OCR 上一行结果晚于下一行开始才到达造成的行归属错位。
     const quint64 finishedSeq = capture::CameraCapture::getInstance().issuedScanSeq();
@@ -301,58 +298,6 @@ void DeepSeekOcrService::_onScanFinishedEx(const QString& raw, const QString& me
         blocked
     );
     _bumpState();
-}
-
-const DeepSeekOcrService::ScanImage* DeepSeekOcrService::_bestImage(const Gesture& gesture) const {
-    const ScanImage* best = nullptr;
-    for (const auto& image : gesture.images) {
-        if (!best || image.height > best->height
-            || (image.height == best->height
-                && (image.width > best->width || (image.width == best->width && image.seq > best->seq)))) {
-            best = &image;
-        }
-    }
-    return best;
-}
-
-QList<int> DeepSeekOcrService::_gesturesForQuery(const QString& query) const {
-    QList<int>    result;
-    const QString target = _normalize(query);
-    if (target.isEmpty()) return result;
-
-    int end = -1;
-    for (int i = mGestures.size() - 1; i >= 0; --i) {
-        const auto& gesture = mGestures.at(i);
-        if (gesture.blocked || !gesture.finished) continue;
-        const QString text = gesture.merged.isEmpty() ? gesture.raw : gesture.merged;
-        if (_normalize(text) == target) {
-            end = i;
-            break;
-        }
-    }
-    if (end < 0) return result;
-    result.prepend(end);
-
-    // 多行扫描：从最后一行往前回溯到本段起点（merged == raw）。每一段的第一行没有追加基串，
-    // 因此合并文本必然等于 raw；用这个边界而不是时间窗/前缀比较，PP-OCR 结果晚到或标点差异
-    // 也不会让按钮消失，同时不会把上一段扫描混进本次查询。
-    const auto&   endGesture = mGestures.at(end);
-    const QString endMerged  = endGesture.merged.isEmpty() ? endGesture.raw : endGesture.merged;
-    if (_normalize(endMerged) != _normalize(endGesture.raw)) {
-        for (int j = end - 1; j >= 0; --j) {
-            const auto& prev = mGestures.at(j);
-            if (prev.blocked || !prev.finished) break;
-            result.prepend(j);
-            const QString prevMerged = prev.merged.isEmpty() ? prev.raw : prev.merged;
-            if (_normalize(prevMerged) == _normalize(prev.raw)) break;
-        }
-    }
-    // 如果回溯到的第一段本身已经是“追加后的文本”（merged != raw），说明更早的行已经丢失，
-    // 此时绝不能只拿后半段图片上传，宁可隐藏按钮。
-    const auto&   first       = mGestures.at(result.first());
-    const QString firstMerged = first.merged.isEmpty() ? first.raw : first.merged;
-    if (_normalize(firstMerged) != _normalize(first.raw)) return {};
-    return result;
 }
 
 QList<int> DeepSeekOcrService::_textSessionGestures() const {
@@ -380,93 +325,17 @@ QList<int> DeepSeekOcrService::_textSessionGestures() const {
     return result;
 }
 
-QList<int> DeepSeekOcrService::_latestSessionGestures() const {
-    QList<int> result;
-    int        end = -1;
-    for (int i = mGestures.size() - 1; i >= 0; --i) {
-        if (!mGestures.at(i).blocked && mGestures.at(i).finished) {
-            end = i;
-            break;
-        }
-    }
-    if (end < 0) return result;
-
-    bool startFound = false;
-    for (int j = end; j >= 0; --j) {
-        const auto& gesture = mGestures.at(j);
-        if (gesture.blocked) break;
-        result.prepend(j);
-        const QString merged = gesture.merged.isEmpty() ? gesture.raw : gesture.merged;
-        // 每一段第一行：原生合并后文本等于本行 raw。带上结束时间上限，避免极端情况下把
-        // 很久以前未收尾的手势误当成这次多行。
-        if (gesture.finished && _normalize(merged) == _normalize(gesture.raw)) {
-            startFound = true;
-            break;
-        }
-        if (mGestures.at(end).finishedMs > 0 && gesture.startedMs > 0
-            && mGestures.at(end).finishedMs - gesture.startedMs > 120000) {
-            break;
-        }
-    }
-    if (result.isEmpty()) return {};
-    if (!startFound && result.first() != 0) return {};
-    for (int index : result) {
-        if (!_bestImage(mGestures.at(index))) return {};
-    }
-    return result;
-}
-
-QList<int> DeepSeekOcrService::_recentSessionGestures() const {
-    QList<int> result;
-    int        end = -1;
-    for (int i = mGestures.size() - 1; i >= 0; --i) {
-        if (!mGestures.at(i).blocked && mGestures.at(i).finished) {
-            end = i;
-            break;
-        }
-    }
-    if (end < 0) return result;
-    // 多行继续扫描要求抬笔后 2 秒内开始下一行；PP-OCR 结果延迟不影响这个节奏。
-    // 因此相邻手势开始时间间隔超过 4 秒就是另一段查询，之前的图不能混进来。
-    constexpr qint64 kMaxGestureGapMs = 8000;
-    for (int j = end; j >= 0; --j) {
-        const auto& gesture = mGestures.at(j);
-        if (gesture.blocked) break;
-        if (j < end && gesture.startedMs > 0 && mGestures.at(j + 1).startedMs > 0
-            && mGestures.at(j + 1).startedMs - gesture.startedMs > kMaxGestureGapMs) {
-            break;
-        }
-        result.prepend(j);
-        if (mGestures.at(end).startedMs > 0 && gesture.startedMs > 0
-            && mGestures.at(end).startedMs - gesture.startedMs > 120000) {
-            result.removeFirst();
-            break;
-        }
-    }
-    return result;
-}
-
 QList<int> DeepSeekOcrService::_retryTargets(const QString& query) const {
-    const auto valid = [this](const QList<int>& indices) {
-        if (indices.isEmpty()) return false;
-        for (int index : indices) {
-            if (!mGestures.at(index).images.isEmpty()) return true;
-        }
-        return false;
-    };
-    // 首选按原生合并文本回溯的整段会话（不设时间窗，慢节奏/PP-OCR 延迟也不会丢前几行）。
-    // 只要该会话内有任意一张图就允许按钮；点击时会把会话里所有手势的图都拿出来。
-    auto indices = _textSessionGestures();
-    if (valid(indices)) return indices;
-    // 文本会话里暂时没有任何图（例如图片晚到/归到别的组）：再退回按当前查询/最近时序找。
-    indices = _gesturesForQuery(query);
-    if (valid(indices)) return indices;
-    // 多行查询在极少数情况下当前查询文本与原厂 merged 有细微差异；只要当前页面仍是扫描结果，
-    // 就回退到“最近一次扫描会话”的全部图片，而不是让按钮消失。
-    indices = _latestSessionGestures();
-    if (valid(indices)) return indices;
-    indices = _recentSessionGestures();
-    return valid(indices) ? indices : QList<int>{};
+    const auto indices = _textSessionGestures();
+    if (indices.isEmpty()) return {};
+    const auto& last = mGestures.at(indices.last());
+    const QString text = last.merged.isEmpty() ? last.raw : last.merged;
+    if (_normalize(text) != _normalize(query)) return {};
+    for (int index : indices) {
+        const auto& gesture = mGestures.at(index);
+        if (!gesture.finished || gesture.blocked || gesture.images.isEmpty()) return {};
+    }
+    return indices;
 }
 
 bool DeepSeekOcrService::canRetry(const QString& query) const {

@@ -128,6 +128,8 @@ jobs:
         run: |
           python3 scripts/check_message_sanitizer.py
           python3 scripts/check_stream_text.py
+          python3 scripts/check_stream_parser.py
+          python3 scripts/check_context_and_prefix.py
 
       # 内嵌 CA 包没有任何吊销检查（issue #18）：黑名单里的根或 hash 与 PEM 错位时直接失败；
       # certifi 跟 Mozilla 最快，比对只报 warning，提示该跑 scripts/update_ca_bundle.sh 了。
@@ -240,8 +242,10 @@ jobs:
             -y \
             --cross=aarch64-linux-gnu.2.27
 
-      - name: 校验聊天会话存储
-        run: python3 scripts/check_session_store.py
+      - name: 校验聊天会话存储与模型配置
+        run: |
+          python3 scripts/check_session_store.py
+          python3 scripts/check_model_config.py
 
       - name: 编译 PenMods
         run: |

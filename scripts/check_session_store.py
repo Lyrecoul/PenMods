@@ -24,14 +24,18 @@ public:
 }
 """
 
-source = """#include <QtCore>
+source = r"""#include <QtCore>
 #include <nlohmann/json.hpp>
 #include <cassert>
 #include <iostream>
+#include "chatbot/SessionCodec.h"
 #include "chatbot/SessionStore.h"
 
 using json = nlohmann::json;
+using mod::chatbot::decodeSession;
+using mod::chatbot::loadSessionStore;
 using mod::chatbot::MessageData;
+using mod::chatbot::normalizeHistoryMessages;
 using mod::chatbot::SessionData;
 using mod::chatbot::SessionStore;
 
@@ -136,9 +140,98 @@ int main(int argc, char** argv) {
     assert(stable.write(one, "0", tmp.path() + "/stable/sessions.json"));
     assert(readJson(tmp.path() + "/stable/sessions.json.d/index.json")["sessions"][0]["file"] == stableFile);
 
+    // Round-trip through SessionCodec::loadSessionStore
+    {
+        const auto loaded = loadSessionStore(tmp.path() + "/stable/sessions.json");
+        assert(loaded.error.isEmpty());
+        assert(loaded.splitStore);
+        assert(!loaded.readFailed);
+        assert(loaded.sessions.size() == 1);
+        assert(loaded.sessions["0"].messages.size() == 100);
+        assert(loaded.activeSessionId == "0");
+        assert(loaded.sessionFiles["0"].toStdString() == stableFile);
+    }
+
+    // Corrupt single session file is retained while healthy sibling loads
+    {
+        const QString p = tmp.path() + "/corrupt-one/sessions.json";
+        const QString d = p + ".d";
+        QDir().mkpath(d);
+        const QString goodName = QString(64, 'a') + ".json";
+        const QString badName  = QString(64, 'b') + ".json";
+        QFile good(d + "/" + goodName);
+        assert(good.open(QIODevice::WriteOnly));
+        good.write(R"({"id":"s1","title":"OK","messages":[{"role":"user","content":"hi"}]})");
+        good.close();
+        QFile bad(d + "/" + badName);
+        assert(bad.open(QIODevice::WriteOnly));
+        bad.write("{not json");
+        bad.close();
+        QFile idx(d + "/index.json");
+        assert(idx.open(QIODevice::WriteOnly));
+        idx.write(QByteArray::fromStdString(json{{"activeSessionId", "s1"}, {"sessions", json::array({json{{"file", goodName.toStdString()}}, json{{"file", badName.toStdString()}}})}}.dump()));
+        idx.close();
+
+        const auto loaded = loadSessionStore(p);
+        assert(loaded.error.isEmpty());
+        assert(loaded.sessions.size() == 1 && loaded.sessions.contains("s1"));
+        assert(loaded.retainedFiles.contains(badName));
+    }
+
+    // Orphaned tool message and duplicate session ID handling
+    {
+        QVector<MessageData> msgs;
+        MessageData orphan;
+        orphan.role = "tool";
+        orphan.toolCallId = "missing";
+        orphan.content = "stray";
+        msgs.append(orphan);
+        MessageData user;
+        user.role = "user";
+        user.content = "hello";
+        msgs.append(user);
+        int dropped = 0;
+        assert(normalizeHistoryMessages(msgs, &dropped));
+        assert(dropped == 1);
+        assert(msgs.size() == 1 && msgs[0].role == "user");
+
+        const QString p = tmp.path() + "/dup/sessions.json";
+        const QString d = p + ".d";
+        QDir().mkpath(d);
+        const QString f1 = QString(64, '1') + ".json";
+        const QString f2 = QString(64, '2') + ".json";
+        for (const QString& fn : {f1, f2}) {
+            QFile f(d + "/" + fn);
+            assert(f.open(QIODevice::WriteOnly));
+            f.write(R"({"id":"same","messages":[{"role":"user","content":"hi"}]})");
+            f.close();
+        }
+        QFile idx(d + "/index.json");
+        assert(idx.open(QIODevice::WriteOnly));
+        idx.write(QByteArray::fromStdString(json{{"sessions", json::array({json{{"file", f1.toStdString()}}, json{{"file", f2.toStdString()}}})}}.dump()));
+        idx.close();
+        const auto loaded = loadSessionStore(p);
+        assert(loaded.sessions.size() == 1);
+        assert(loaded.retainedFiles.contains(f2));
+    }
+
+    // Invalid filename in split store sets readFailed
+    {
+        const QString p = tmp.path() + "/badname/sessions.json";
+        const QString d = p + ".d";
+        QDir().mkpath(d);
+        QFile idx(d + "/index.json");
+        assert(idx.open(QIODevice::WriteOnly));
+        idx.write(R"({"sessions":[{"file":"../evil.json"}]})");
+        idx.close();
+        const auto loaded = loadSessionStore(p);
+        assert(loaded.readFailed);
+        assert(!loaded.error.isEmpty());
+    }
+
     std::cout << "PASS: 30 sessions / 3000 messages; initial " << first
               << "ms, single edit " << second
-              << "ms; edit/deletion/active selection/summary/failed write/read failure/retention/GC block verified\\n";
+              << "ms; write/load round-trip, edit/deletion/active selection/summary/failed write/read failure/retention/GC block/orphans/duplicates verified\n";
     return 0;
 }
 """
@@ -164,6 +257,8 @@ with tempfile.TemporaryDirectory(prefix="penmods-session-test-") as directory:
             f"-I{include}",
             f"-I{base / 'stubs'}",
             f"-I{root / 'src'}",
+            str(root / "src/chatbot/MessageSanitizer.cpp"),
+            str(root / "src/chatbot/SessionCodec.cpp"),
             str(root / "src/chatbot/SessionStore.cpp"),
             str(test_source),
             "-o",

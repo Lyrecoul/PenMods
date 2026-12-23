@@ -33,6 +33,7 @@ using json = nlohmann::json;
 #include "chatbot/ContextBudget.h"
 #include "chatbot/PromptPrefix.h"
 #include "chatbot/SessionData.h"
+#include "chatbot/StreamParser.h"
 #include "chatbot/SessionStore.h"
 #include "common/service/Logger.h"
 #include "shell/ShellCommandPolicy.h"
@@ -476,8 +477,6 @@ private:
     bool                       m_sessionSaveRunning = false;
 
     void    initSessions();
-    // 反序列化并归一化一条会话，返回是否改写过内容（需要重新落盘）。
-    bool    loadSession(const json& sessionObj, const QString& fileName);
     void    saveSessions();
     void    flushSessions();
     QString sessionsFilePath();
@@ -546,10 +545,9 @@ private:
     QString m_currentReasoningBuffer;
     QString m_embeddedContentBuffer;
     bool    m_embeddedReasoningActive = false;
-    QString m_responseBuffer;
+    StreamParser m_streamParser;
     // 流式 tool_calls 累积缓冲（按 index 存储各工具调用的片段）
     QMap<int, json>    m_toolCallsBuffer;
-    QMap<QString, int> m_responseToolItemIndexes;
     bool               m_serverToolCallActive = false;
     QString            m_serverToolCallName;
     quint64            m_cacheSampleCount  = 0;

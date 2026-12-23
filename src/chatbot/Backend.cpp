@@ -7,6 +7,7 @@
 #include "chatbot/Backend.h"
 
 #include "chatbot/AttachmentManager.h"
+#include "chatbot/HttpRequestRunner.h"
 #include "chatbot/MarkdownParser.h"
 #include "chatbot/MathServerRuntime.h"
 #include "chatbot/MessageSanitizer.h"
@@ -238,10 +239,7 @@ void ChatBot::invalidateBalance() {
     if (m_balanceReply) {
         QNetworkReply* reply = m_balanceReply;
         m_balanceReply       = nullptr;
-        m_activeReplies.removeAll(reply);
-        reply->disconnect(this);
-        if (!reply->isFinished()) reply->abort();
-        reply->deleteLater();
+        m_httpRunner.cancel(reply, this);
         changed = true;
     }
     m_balanceReplyKey.clear();
@@ -270,54 +268,55 @@ void ChatBot::refreshBalance() {
         invalidateBalance();
     }
 
-    QNetworkRequest request{QUrl(url)};
-    request.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(m_apiKey).toUtf8());
-    request.setRawHeader("Accept", "application/json");
-    request.setRawHeader("User-Agent", "PenMods ChatBot/1.0");
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-
     // 余额只是展示信息：响应体必须在解析前限长，避免异常网关把整页内容读进内存。
     constexpr qint64 kMaxBalanceBytes = 16 * 1024;
+    HttpRequestOptions opts;
+    opts.bearerToken    = m_apiKey.toUtf8();
+    opts.acceptJson     = true;
+    opts.redirectPolicy = QNetworkRequest::NoLessSafeRedirectPolicy;
+    opts.timeoutMs      = 10000;
+    opts.maxBytes       = kMaxBalanceBytes;
+    opts.auxiliary      = true;
+
     m_balanceLoading = true;
     emit balanceChanged();
-    m_balanceReply    = m_networkManager->get(request);
     m_balanceReplyKey = account;
-    m_activeReplies.append(m_balanceReply);
-    auto* reply = m_balanceReply;
-    reply->setReadBufferSize(kMaxBalanceBytes + 1);
-    connect(reply, &QNetworkReply::readyRead, this, [reply] {
-        if (reply->bytesAvailable() > kMaxBalanceBytes) reply->abort();
-    });
-    // 10 秒超时：余额只是展示信息，不能拖住页面或堆积请求。
-    QTimer::singleShot(10000, reply, [reply] {
-        if (!reply->isFinished()) reply->abort();
-    });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, url, key = m_apiKey] {
-        if (m_balanceReply != reply) {
-            reply->deleteLater();
-            return;
-        }
-        m_activeReplies.removeAll(reply);
-        m_balanceReply    = nullptr;
-        m_balanceReplyKey.clear();
-        m_balanceLoading = false;
-        const bool sameAccount = url == balanceEndpoint() && key == m_apiKey;
-        const bool bodyFits    = reply->bytesAvailable() <= kMaxBalanceBytes;
-        const bool ok          = sameAccount && reply->error() == QNetworkReply::NoError && bodyFits;
-        const QString errorText = reply->errorString();
-        const QString text      = ok ? formatBalance(reply->readAll()) : QString();
-        reply->deleteLater();
-        if (!sameAccount) {
-            // 请求期间账号已切换：丢弃旧结果，展示值保持“未获取到”。
-            m_balanceText = QStringLiteral("未获取到");
+    m_balanceReply    = m_httpRunner.get(
+        this,
+        QUrl(url),
+        opts,
+        [this, url, key = m_apiKey](const HttpResponse& resp) {
+            m_balanceReply = nullptr;
+            m_balanceReplyKey.clear();
+            m_balanceLoading = false;
+            const bool sameAccount = url == balanceEndpoint() && key == m_apiKey;
+            const auto validity    = evaluateReplyValidity({
+                true,
+                false,
+                false,
+                0,
+                0,
+                false,
+                QString(),
+                QString(),
+                resp.timedOut,
+                resp.tooLarge,
+                resp.error == QNetworkReply::NoError
+            });
+            const bool    ok   = sameAccount && validity == ReplyValidity::Valid;
+            const QString text = ok ? formatBalance(resp.body) : QString();
+            if (!sameAccount) {
+                // 请求期间账号已切换：丢弃旧结果，展示值保持“未获取到”。
+                m_balanceText = QStringLiteral("未获取到");
+                emit balanceChanged();
+                return;
+            }
+            // 失败静默：界面显示“未获取到”，日志最多留一条 debug（不含密钥/响应体）。
+            if (!ok) debug("余额查询失败: {}", resp.tooLarge ? "响应体超过上限" : resp.errorString.toStdString());
+            m_balanceText = text.isEmpty() ? QStringLiteral("未获取到") : text;
             emit balanceChanged();
-            return;
         }
-        // 失败静默：界面显示“未获取到”，日志最多留一条 debug（不含密钥/响应体）。
-        if (!ok) debug("余额查询失败: {}", bodyFits ? errorText.toStdString() : "响应体超过上限");
-        m_balanceText = text.isEmpty() ? QStringLiteral("未获取到") : text;
-        emit balanceChanged();
-    });
+    );
 }
 
 void ChatBot::noteFirstToken() {
@@ -471,6 +470,7 @@ void ChatBot::cancelMarkdownParse(const QString& requestId) {
 ChatBot::ChatBot()
 : Logger("ChatBot"),
   m_networkManager(new QNetworkAccessManager(this)),
+  m_httpRunner(m_networkManager),
   m_apiKey(""),
   m_apiEndpoint("https://api.deepseek.com/v1/chat/completions"),
   m_model("deepseek-flash"),
@@ -1642,15 +1642,11 @@ void ChatBot::callVisionProxy(
     QByteArray    data = jsonDoc.toJson();
 
     QUrl            proxyUrl(proxyEndpoint);
-    QNetworkRequest request(proxyUrl);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-    request.setTransferTimeout(30000);
-    if (isAnthropic) {
-        request.setRawHeader("x-api-key", proxyApiKey.toUtf8());
-        request.setRawHeader("anthropic-version", "2023-06-01");
-    } else if (!proxyApiKey.isEmpty()) {
-        request.setRawHeader("Authorization", ("Bearer " + proxyApiKey).toUtf8());
-    }
+    HttpRequestOptions opts;
+    opts.contentType = QStringLiteral("application/json");
+    opts.timeoutMs   = 30000;
+    if (isAnthropic) opts.anthropicApiKey = proxyApiKey.toUtf8();
+    else if (!proxyApiKey.isEmpty()) opts.bearerToken = proxyApiKey.toUtf8();
 
     info(
         "调用视觉代理模型 {} ({} {}): {}",
@@ -1660,24 +1656,21 @@ void ChatBot::callVisionProxy(
         m_proxyVisionPrompt.left(30).toStdString()
     );
 
-    QNetworkReply* reply = m_networkManager->post(request, data);
-    m_activeReplies.append(reply);
+    m_httpRunner.post(
+        this,
+        proxyUrl,
+        data,
+        opts,
+        [this, requestSeq, sessionId, message, parts, isAnthropic](const HttpResponse& resp) {
+            if (requestSeq != m_requestSeq || m_cancelled) return;
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, requestSeq, sessionId, message, parts, isAnthropic]() {
-        m_activeReplies.removeAll(reply);
+            const QByteArray responseData = resp.body;
+            QString          description;
+            QString          failureReason;
 
-        if (requestSeq != m_requestSeq || m_cancelled) {
-            reply->deleteLater();
-            return;
-        }
-
-        QByteArray responseData = reply->readAll();
-        QString    description;
-        QString    failureReason;
-
-        if (reply->error() != QNetworkReply::NoError) {
-            failureReason = reply->errorString();
-        } else {
+            if (resp.error != QNetworkReply::NoError) {
+                failureReason = resp.timedOut ? QStringLiteral("请求超时") : resp.errorString;
+            } else {
             QJsonParseError parseError;
             QJsonDocument   responseDoc = QJsonDocument::fromJson(responseData, &parseError);
             if (parseError.error != QJsonParseError::NoError || !responseDoc.isObject()) {
@@ -1735,7 +1728,6 @@ void ChatBot::callVisionProxy(
             emit proxyVisionCompleted(QString());
         }
 
-        reply->deleteLater();
         // 末参数 = 仍带 data URL 的原图，落盘后进历史（见 persistUserImages）。
         finishMediaMessage(message, nextParts, effectiveMessage, sessionId, parts);
     });
@@ -2333,16 +2325,8 @@ QVariantList ChatBot::attachmentVariants(const QVector<MessagePart>& parts) cons
 
 void ChatBot::abortActiveReplies() {
     cancelTitleRequest();
-    const QList<QNetworkReply*> replies = m_activeReplies;
-    m_activeReplies.clear();
+    const QList<QNetworkReply*> replies = m_httpRunner.abortAll(this);
     const bool balanceCancelled = m_balanceReply && replies.contains(m_balanceReply);
-
-    for (QNetworkReply* reply : replies) {
-        if (!reply) continue;
-        reply->disconnect(this);
-        if (!reply->isFinished()) reply->abort();
-        reply->deleteLater();
-    }
     if (balanceCancelled) {
         m_balanceReply    = nullptr;
         m_balanceReplyKey.clear();
@@ -2352,11 +2336,7 @@ void ChatBot::abortActiveReplies() {
 }
 
 bool ChatBot::hasForegroundReplies() const {
-    // 余额查询与标题请求是后台辅助任务，不应让会话切换/工具状态误以为还有前台生成。
-    int auxiliary = 0;
-    if (m_balanceReply && m_activeReplies.contains(m_balanceReply)) ++auxiliary;
-    if (m_titleReply && m_activeReplies.contains(m_titleReply)) ++auxiliary;
-    return m_activeReplies.size() > auxiliary;
+    return m_httpRunner.hasForegroundReplies();
 }
 
 void ChatBot::finishStream(bool success) {
@@ -2703,37 +2683,38 @@ void ChatBot::uploadDeepSeekPdf(const std::shared_ptr<PdfRequest>& request, cons
     document.setBody(bytes);
     multipart->append(document);
 
-    QNetworkRequest upload(QUrl(QStringLiteral("https://api.deepseek.com/files")));
-    upload.setRawHeader("Authorization", "Bearer " + request->apiKey.toUtf8());
-    upload.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    upload.setTransferTimeout(250000);
-    auto* reply = m_networkManager->post(upload, multipart);
-    multipart->setParent(reply);
-    m_activeReplies.append(reply);
+    HttpRequestOptions opts;
+    opts.bearerToken    = request->apiKey.toUtf8();
+    opts.redirectPolicy = QNetworkRequest::ManualRedirectPolicy;
+    opts.timeoutMs      = 250000;
     const QString filename = QFileInfo(path).fileName();
-    connect(reply, &QNetworkReply::finished, this, [this, reply, request, cacheKey, filename]() {
-        m_activeReplies.removeAll(reply);
-        reply->deleteLater();
-        if (request->seq != m_requestSeq || m_cancelled) return;
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const auto body = QJsonDocument::fromJson(reply->readAll()).object();
-        const QString id = body["id"].toString();
-        if (!m_parsedPdfs.contains(cacheKey) && m_parsedPdfs.size() >= kMaxCachedPdfIds)
-            m_parsedPdfs.erase(m_parsedPdfs.begin());
-        if (reply->error() == QNetworkReply::NoError && status >= 200 && status < 300 && id.startsWith("file-api-")) {
-            const qint64 expiresAt = body["expires_at"].toVariant().toLongLong();
-            const qint64 fallbackExpiry = QDateTime::currentSecsSinceEpoch() + 3600;
-            m_parsedPdfs.insert(cacheKey, {id, expiresAt > 0 ? expiresAt : fallbackExpiry});
-            request->uploadedId = id;
-        } else {
-            // A failed historical document must not cause a paid upload attempt on every turn.
-            m_parsedPdfs.insert(cacheKey, {QString(), QDateTime::currentSecsSinceEpoch() + 3600});
-            QString reason = body["error"].toObject()["message"].toString().left(240);
-            if (reason.isEmpty()) reason = reply->errorString();
-            request->uploadError = QStringLiteral("DeepSeek 无法解析 PDF %1：%2").arg(filename, reason);
+    m_httpRunner.postMultipart(
+        this,
+        QUrl(QStringLiteral("https://api.deepseek.com/files")),
+        multipart,
+        opts,
+        [this, request, cacheKey, filename](const HttpResponse& resp) {
+            if (request->seq != m_requestSeq || m_cancelled) return;
+            const int     status = resp.httpStatus;
+            const auto    body   = QJsonDocument::fromJson(resp.body).object();
+            const QString id     = body["id"].toString();
+            if (!m_parsedPdfs.contains(cacheKey) && m_parsedPdfs.size() >= kMaxCachedPdfIds)
+                m_parsedPdfs.erase(m_parsedPdfs.begin());
+            if (resp.error == QNetworkReply::NoError && status >= 200 && status < 300 && id.startsWith("file-api-")) {
+                const qint64 expiresAt      = body["expires_at"].toVariant().toLongLong();
+                const qint64 fallbackExpiry = QDateTime::currentSecsSinceEpoch() + 3600;
+                m_parsedPdfs.insert(cacheKey, {id, expiresAt > 0 ? expiresAt : fallbackExpiry});
+                request->uploadedId = id;
+            } else {
+                // A failed historical document must not cause a paid upload attempt on every turn.
+                m_parsedPdfs.insert(cacheKey, {QString(), QDateTime::currentSecsSinceEpoch() + 3600});
+                QString reason = body["error"].toObject()["message"].toString().left(240);
+                if (reason.isEmpty()) reason = resp.errorString;
+                request->uploadError = QStringLiteral("DeepSeek 无法解析 PDF %1：%2").arg(filename, reason);
+            }
+            resolvePdfAttachments(request);
         }
-        resolvePdfAttachments(request);
-    });
+    );
 }
 
 struct ChatBot::ContextRequest {
@@ -3203,27 +3184,22 @@ void ChatBot::requestContextSummary(const std::shared_ptr<ContextRequest>& conte
         return;
     }
 
-    QNetworkRequest request{QUrl(context->endpoint)};
-    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-    request.setRawHeader("Authorization", ("Bearer " + context->key).toUtf8());
-    request.setRawHeader("User-Agent", "PenMods ChatBot/1.0");
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
-    auto* reply = m_networkManager->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
-    m_activeReplies.append(reply);
     constexpr qint64 maxReplyBytes = 128 * 1024;
-    reply->setReadBufferSize(maxReplyBytes + 1);
-    connect(reply, &QNetworkReply::readyRead, this, [reply] {
-        if (reply->bytesAvailable() > maxReplyBytes) reply->abort();
-    });
-    QTimer::singleShot(45000, reply, [reply] {
-        if (!reply->isFinished()) reply->abort();
-    });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, context] {
-        if (!m_activeReplies.removeOne(reply)) return;
-        const bool ok = reply->error() == QNetworkReply::NoError && reply->bytesAvailable() <= maxReplyBytes;
-        const auto response = ok ? QJsonDocument::fromJson(reply->readAll()).object() : QJsonObject{};
-        reply->deleteLater();
-        if (m_cancelled || context->seq != m_requestSeq || context->sessionId != m_currentSessionId) return;
+    HttpRequestOptions opts;
+    opts.contentType    = QStringLiteral("application/json");
+    opts.bearerToken    = context->key.toUtf8();
+    opts.redirectPolicy = QNetworkRequest::SameOriginRedirectPolicy;
+    opts.timeoutMs      = 45000;
+    opts.maxBytes       = maxReplyBytes;
+    m_httpRunner.post(
+        this,
+        QUrl(context->endpoint),
+        QJsonDocument(body).toJson(QJsonDocument::Compact),
+        opts,
+        [this, context](const HttpResponse& resp) {
+            const bool ok       = !resp.timedOut && !resp.tooLarge && resp.error == QNetworkReply::NoError;
+            const auto response = ok ? QJsonDocument::fromJson(resp.body).object() : QJsonObject{};
+            if (m_cancelled || context->seq != m_requestSeq || context->sessionId != m_currentSessionId) return;
         const auto session = m_sessions.constFind(context->sessionId);
         if (session == m_sessions.constEnd() || !sameConversation(session->messages, context->conversation)
             || context->endpoint != m_apiEndpoint || context->key != m_apiKey || context->model != m_model
@@ -3338,19 +3314,15 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
     // 从第几条开始失效。开销是每条消息一次短哈希（超长 base64 会折叠），不影响请求内容。
     logCachePrefix(requestBody);
 
-    QNetworkRequest request;
-    request.setUrl(QUrl(m_apiEndpoint));
-    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-    request.setRawHeader("Authorization", QString("Bearer %1").arg(m_apiKey).toUtf8());
-    request.setRawHeader("Content-Type", "application/json");
-    request.setRawHeader("User-Agent", "PenMods ChatBot/1.0");
-    if (restrictRedirect)
-        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
-
-    QNetworkReply* reply = m_networkManager->post(request, requestData);
+    HttpRequestOptions reqOpts;
+    reqOpts.contentType    = QStringLiteral("application/json");
+    reqOpts.bearerToken    = m_apiKey.toUtf8();
+    reqOpts.redirectPolicy = restrictRedirect ? QNetworkRequest::SameOriginRedirectPolicy
+                                              : QNetworkRequest::NoLessSafeRedirectPolicy;
+    QNetworkReply* reply = m_networkManager->post(HttpRequestRunner::buildRequest(QUrl(m_apiEndpoint), reqOpts), requestData);
     if (requestNativeTitle) m_nativeTitleRequested.insert(m_currentSessionId);
     reply->setProperty("penmodsNativeTitleRequested", requestNativeTitle);
-    m_activeReplies.append(reply);
+    m_httpRunner.track(reply, false);
 
     // 流式与非流式都要发 streamStart：QML 用它复位 streamThrottle（endProcessed 等），
     // 否则一次流式回复之后再发非流式请求时 messageReceived 会被 endProcessed 挡住，
@@ -3359,10 +3331,11 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
 
     connect(reply, &QNetworkReply::finished, this, [this, reply, seq]() {
         if (seq != m_requestSeq) {
+            m_httpRunner.untrack(reply);
             reply->deleteLater();
             return;
         }
-        m_activeReplies.removeAll(reply);
+        m_httpRunner.untrack(reply);
         handleNetworkReply(reply, m_isStreaming);
     });
 
@@ -3647,7 +3620,7 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                         obj["incomplete_details"].toObject()["reason"].toString("响应未完成")
                     );
                     emit errorOccurred("API 请求失败\n" + detail);
-                    m_activeReplies.removeAll(reply);
+                    m_httpRunner.untrack(reply);
                     reply->deleteLater();
                     return;
                 }
@@ -3700,7 +3673,7 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                 } else if (!m_cancelled) {
                     emit errorOccurred("API 响应格式错误：Responses API 未返回文本、图片或工具调用");
                 }
-                m_activeReplies.removeAll(reply);
+                m_httpRunner.untrack(reply);
                 reply->deleteLater();
                 return;
             }
@@ -3772,7 +3745,7 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
         }
     } else {
         if (reply->error() == QNetworkReply::OperationCanceledError && m_cancelled) {
-            m_activeReplies.removeAll(reply);
+            m_httpRunner.untrack(reply);
             reply->deleteLater();
             return;
         }
@@ -3816,7 +3789,7 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
         emit errorOccurred("API 请求失败\n" + parts.join("\n"));
     }
 
-    m_activeReplies.removeAll(reply);
+    m_httpRunner.untrack(reply);
     reply->deleteLater();
 }
 
@@ -5028,11 +5001,7 @@ void ChatBot::setAutoTitleFrequency(int frequency) { setAutoTitleConfig("frequen
 void ChatBot::cancelTitleRequest() {
     auto* reply  = m_titleReply;
     m_titleReply = nullptr;
-    if (!reply) return;
-    m_activeReplies.removeAll(reply);
-    disconnect(reply, nullptr, this, nullptr);
-    if (!reply->isFinished()) reply->abort();
-    reply->deleteLater();
+    m_httpRunner.cancel(reply, this);
 }
 
 void ChatBot::completedRound() {
@@ -5256,20 +5225,19 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
             && (name.startsWith("o1") || name.startsWith("o3") || name.startsWith("o4") || name.startsWith("gpt-5"));
         body[completionLimit ? "max_completion_tokens" : "max_tokens"] = titleTokenLimit;
     }
-    QNetworkRequest request{QUrl(endpoint)};
-    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-    if (anthropic) {
-        request.setRawHeader("x-api-key", key.toUtf8());
-        request.setRawHeader("anthropic-version", "2023-06-01");
-    } else request.setRawHeader("Authorization", ("Bearer " + key).toUtf8());
+    HttpRequestOptions opts;
+    opts.contentType = QStringLiteral("application/json");
+    if (anthropic) opts.anthropicApiKey = key.toUtf8();
+    else opts.bearerToken = key.toUtf8();
+    opts.timeoutMs = 20000;
+    opts.maxBytes  = 64 * 1024;
+    opts.auxiliary = true;
+
     cancelTitleRequest();
     session.titleAttemptRound = round; // Failures are bounded to one attempt per scheduled round.
     saveSessions();
     const auto configSnapshot       = autoTitleConfig();
     const auto conversationSnapshot = session.messages;
-    auto*      reply = m_networkManager->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
-    m_titleReply     = reply;
-    m_activeReplies.append(reply); // Track every reply; title work emits no foreground stream signals.
     info(
         "Auto-title request started: session={}, round={}, frequency={}, attempt={}, protocol={}, promptChars={}",
         sessionId.toStdString(),
@@ -5279,24 +5247,12 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
         responses ? "responses" : (anthropic ? "anthropic" : "chat-completions"),
         prompt.size()
     );
-    auto payload = std::make_shared<QByteArray>();
-    connect(reply, &QNetworkReply::readyRead, this, [reply, payload] {
-        if (payload->size() + reply->bytesAvailable() > 64 * 1024) {
-            reply->abort();
-            return;
-        }
-        *payload += reply->readAll();
-    });
-    QTimer::singleShot(20000, reply, [reply] {
-        if (!reply->isFinished()) reply->abort();
-    });
-    connect(
-        reply,
-        &QNetworkReply::finished,
+    m_titleReply = m_httpRunner.post(
         this,
+        QUrl(endpoint),
+        QJsonDocument(body).toJson(QJsonDocument::Compact),
+        opts,
         [this,
-         reply,
-         payload,
          sessionId,
          requestSeq,
          round,
@@ -5305,17 +5261,9 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
          model,
          modelId,
          responses,
-         anthropic] {
-            if (m_titleReply != reply) {
-                reply->deleteLater();
-                return;
-            }
+         anthropic](const HttpResponse& resp) {
             m_titleReply = nullptr;
-            m_activeReplies.removeAll(reply);
-            const bool ok =
-                reply->error() == QNetworkReply::NoError && payload->size() + reply->bytesAvailable() <= 64 * 1024;
-            if (ok) *payload += reply->readAll();
-            reply->deleteLater();
+            const bool ok = !resp.timedOut && !resp.tooLarge && resp.error == QNetworkReply::NoError;
             if (!ok || requestSeq != m_requestSeq || sessionId != m_currentSessionId || !m_sessions.contains(sessionId)
                 || configSnapshot != autoTitleConfig()) {
                 warn("Auto-title reply rejected: session={}, round={}, networkOk={}, requestCurrent={}, sessionCurrent={}, configCurrent={}",
@@ -5331,7 +5279,7 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
             if (!sameModel || target.manualTitle || target.completedRounds != round
                 || !sameConversation(target.messages, conversationSnapshot))
                 return;
-            const auto object = QJsonDocument::fromJson(*payload).object();
+            const auto object = QJsonDocument::fromJson(resp.body).object();
             QString    title;
             if (responses) {
                 if (object["status"].toString() != "completed") return;
@@ -6125,32 +6073,22 @@ void ChatBot::executeTavilySearch(const QString& toolCallId, const QString& quer
     body["search_depth"] = m_searchTavilyDepth;
     body["max_results"]  = m_searchCount;
 
-    QNetworkRequest request;
-    request.setUrl(QUrl("https://api.tavily.com/search"));
-    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-    request.setRawHeader("Authorization", QString("Bearer %1").arg(m_searchTavilyKey).toUtf8());
-    request.setRawHeader("User-Agent", "PenMods ChatBot/1.0");
+    HttpRequestOptions opts;
+    opts.contentType = QStringLiteral("application/json");
+    opts.bearerToken = m_searchTavilyKey.toUtf8();
+    const QByteArray data = QJsonDocument(body).toJson(QJsonDocument::Compact);
 
-    QByteArray     data  = QJsonDocument(body).toJson(QJsonDocument::Compact);
-    QNetworkReply* reply = m_networkManager->post(request, data);
-    m_activeReplies.append(reply);
+    m_httpRunner.post(
+        this,
+        QUrl("https://api.tavily.com/search"),
+        data,
+        opts,
+        [this, toolCallId, query](const HttpResponse& resp) {
+            if (m_cancelled) return;
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, toolCallId, query]() {
-        if (!m_activeReplies.contains(reply)) {
-            reply->deleteLater();
-            return;
-        }
-        m_activeReplies.removeAll(reply);
-
-        if (m_cancelled) {
-            reply->deleteLater();
-            return;
-        }
-
-        const auto       netError = reply->error();
-        const QString    errMsg   = reply->errorString();
-        const QByteArray raw      = reply->readAll();
-        reply->deleteLater();
+            const auto       netError = resp.error;
+            const QString    errMsg   = resp.errorString;
+            const QByteArray raw      = resp.body;
 
         if (netError != QNetworkReply::NoError) {
             warn("Tavily 搜索失败: {}", errMsg.toStdString());
@@ -6213,33 +6151,23 @@ void ChatBot::requestDeepSeekSearch(const QString& toolCallId, const QString& qu
     if (base.endsWith("/v1")) base.chop(3);
     const QUrl url(base + "/v1/tools/search");
 
-    QNetworkRequest request;
-    request.setUrl(url);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-    request.setRawHeader("Authorization", QString("Bearer %1").arg(key).toUtf8());
-    request.setRawHeader("User-Agent", "PenMods ChatBot/1.0");
+    HttpRequestOptions opts;
+    opts.contentType = QStringLiteral("application/json");
+    opts.bearerToken = key.toUtf8();
+    const QByteArray data = QJsonDocument(body).toJson(QJsonDocument::Compact);
 
-    QByteArray     data  = QJsonDocument(body).toJson(QJsonDocument::Compact);
-    QNetworkReply* reply = m_networkManager->post(request, data);
-    m_activeReplies.append(reply);
+    m_httpRunner.post(
+        this,
+        url,
+        data,
+        opts,
+        [this, toolCallId, query, attempt](const HttpResponse& resp) {
+            if (m_cancelled) return;
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, toolCallId, query, attempt]() {
-        if (!m_activeReplies.contains(reply)) {
-            reply->deleteLater();
-            return;
-        }
-        m_activeReplies.removeAll(reply);
-
-        if (m_cancelled) {
-            reply->deleteLater();
-            return;
-        }
-
-        const int        httpStatus  = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const auto       netError    = reply->error();
-        const QString    netErrorStr = reply->errorString();
-        const QByteArray raw         = reply->readAll();
-        reply->deleteLater();
+            const int        httpStatus  = resp.httpStatus;
+            const auto       netError    = resp.error;
+            const QString    netErrorStr = resp.errorString;
+            const QByteArray raw         = resp.body;
 
         if (netError != QNetworkReply::NoError) {
             const bool retryable = (httpStatus == 408 || httpStatus == 429 || httpStatus >= 500);

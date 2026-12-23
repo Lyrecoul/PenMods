@@ -31,6 +31,7 @@
 using json = nlohmann::json;
 
 #include "chatbot/ContextBudget.h"
+#include "chatbot/HttpRequestRunner.h"
 #include "chatbot/PromptPrefix.h"
 #include "chatbot/SessionData.h"
 #include "chatbot/StreamParser.h"
@@ -400,7 +401,7 @@ private:
     QThreadPool            m_markdownPool;
     QMutex                 m_markdownRequestsMutex;
     QSet<QString>          m_markdownRequests;
-    QList<QNetworkReply*>  m_activeReplies;
+    HttpRequestRunner      m_httpRunner;
     bool                   m_cancelled        = false;
     bool                   m_resetting        = false; // resetService 防重入
     bool                   m_streamEndEmitted = false;

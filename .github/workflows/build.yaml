@@ -129,6 +129,7 @@ jobs:
           python3 scripts/check_message_sanitizer.py
           python3 scripts/check_stream_text.py
           python3 scripts/check_stream_parser.py
+          python3 scripts/check_http_runner.py
           python3 scripts/check_context_and_prefix.py
 
       # 内嵌 CA 包没有任何吊销检查（issue #18）：黑名单里的根或 hash 与 PEM 错位时直接失败；

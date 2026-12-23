@@ -368,6 +368,7 @@ static bool shouldBlockScan() {
 
 // ── 扫描诊断：手势开始 ───────────────────────────────────────────────────────
 PEN_HOOK(void, _ZN11YSystemBase11onScanStartEv, uint64 self) {
+    emit mod::KeyBoard::getInstance().scanGestureStarted();
     if (!scanDiagActive()) {
         origin(self);
         return;
@@ -538,6 +539,7 @@ PEN_HOOK(bool, _ZN11YSystemBase12onScanFinishERK7QStringi, uint64 self, QString 
 
     if (block) {
         emit mod::KeyBoard::getInstance().scanFinished(content);
+        emit mod::KeyBoard::getInstance().scanFinishedEx(content, content, int(scanType), true);
         g_scanFinishMs = scanNowMs();
         if (active) {
             logScanEvent(
@@ -549,8 +551,9 @@ PEN_HOOK(bool, _ZN11YSystemBase12onScanFinishERK7QStringi, uint64 self, QString 
     }
     const uint64 ret = origin(self, content, scanType);
     g_scanFinishMs   = scanNowMs();
+    const QString afterMerge = PEN_CALL(QString, "_ZN11YSystemBase18ocrCompletedResultEv", uint64)(self);
+    emit mod::KeyBoard::getInstance().scanFinishedEx(content, afterMerge, int(scanType), false);
     if (active) {
-        const QString afterMerge = PEN_CALL(QString, "_ZN11YSystemBase18ocrCompletedResultEv", uint64)(self);
         logScanEvent(
             "onScanFinish(POST-MERGE)",
             QStringLiteral("%1 stitchUpdatesAtFinish=%2 stitchMaxLen=%3")

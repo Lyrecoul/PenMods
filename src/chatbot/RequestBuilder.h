@@ -20,6 +20,8 @@
 #include <QUrl>
 #include <QVector>
 
+#include <functional>
+
 namespace mod::chatbot {
 
 enum class PdfTransport { Unsupported, Inline, DeepSeek };
@@ -41,6 +43,27 @@ PdfTransport selectPdfTransport(const PdfTransportOptions& opts);
 QString      stripInlineCitationMarkers(const QString& text);
 QString      buildLatestReminderContent(const QDate& date = QDate::currentDate());
 bool         isPlaceholderSessionTitle(const QString& title);
+
+// Message-to-wire serialization & history assembly
+struct MessageSerializeOptions {
+    bool                                              capVision = false;
+    bool                                              capAudio  = false;
+    std::function<QString(const MessagePart&)>        resolveImageUrl;
+};
+
+QJsonObject serializeMessageToJson(const MessageData& msg, const MessageSerializeOptions& opts);
+QJsonArray  buildApiMessages(
+     const QVector<MessageData>&    history,
+     const QString&                 systemPrompt,
+     const MessageSerializeOptions& opts,
+     const QString&                 userText,
+     const QVector<MessagePart>&    userParts = {}
+ );
+QJsonArray buildApiMessagesFromHistory(
+    const QVector<MessageData>&    history,
+    const QString&                 systemPrompt,
+    const MessageSerializeOptions& opts
+);
 
 // Wire conversion & chat request builder
 QJsonArray messagesToResponsesInput(const QJsonArray& messages);

@@ -313,6 +313,65 @@ void testFormatApiHttpError() {
     assert(formatApiHttpError(0, QNetworkReply::HostNotFoundError, "nf", "", 0).contains("无法连接"));
 }
 
+void testMessageSerializationAndAssembly() {
+    MessageSerializeOptions opts;
+    opts.capVision = true;
+    opts.capAudio = false;
+    opts.resolveImageUrl = [](const MessagePart& p) { return p.name == "missing" ? QString() : QStringLiteral("data:image/png;base64,OK"); };
+
+    // Tool message
+    MessageData toolMsg;
+    toolMsg.role = "tool";
+    toolMsg.toolCallId = " call-1 ";
+    toolMsg.content = "ok";
+    const auto toolJson = serializeMessageToJson(toolMsg, opts);
+    assert(toolJson["tool_call_id"] == "call-1");
+    assert(toolJson["content"] == "ok");
+
+    // Empty tool_calls omitted
+    MessageData assistantMsg;
+    assistantMsg.role = "assistant";
+    assistantMsg.content = "hi";
+    assistantMsg.toolCallsJson = "[]";
+    const auto assistantJson = serializeMessageToJson(assistantMsg, opts);
+    assert(!assistantJson.contains("tool_calls"));
+
+    // Multimodal gating: pdf -> penmods_pdf, text file skipped, audio gated off, missing image skipped
+    MessageData userMsg;
+    userMsg.role = "user";
+    userMsg.content = "fallback";
+    MessagePart pdf; pdf.type = "file"; pdf.mimeType = "application/pdf"; pdf.localPath = "/a.pdf"; pdf.name = "a.pdf";
+    MessagePart txtFile; txtFile.type = "file"; txtFile.mimeType = "text/plain"; txtFile.localPath = "/a.txt";
+    MessagePart audio; audio.type = "input_audio"; audio.data = "AA"; audio.format = "mp3";
+    MessagePart imgOk; imgOk.type = "image_url"; imgOk.name = "ok.png";
+    MessagePart imgMiss; imgMiss.type = "image_url"; imgMiss.name = "missing";
+    userMsg.parts << pdf << txtFile << audio << imgOk << imgMiss;
+
+    const auto userJson = serializeMessageToJson(userMsg, opts);
+    const auto content = userJson["content"].toArray();
+    assert(content.size() == 2);
+    assert(content[0].toObject()["type"] == "penmods_pdf");
+    assert(content[1].toObject()["image_url"].toObject()["url"] == "data:image/png;base64,OK");
+
+    // Only missing image falls back to msg.content
+    MessageData missOnly;
+    missOnly.role = "user";
+    missOnly.content = "fallback";
+    missOnly.parts << imgMiss;
+    assert(serializeMessageToJson(missOnly, opts)["content"].toString() == "fallback");
+
+    // buildApiMessages skips empty assistant messages and prepends user text
+    MessageData emptyAssistant; emptyAssistant.role = "assistant";
+    const auto built = buildApiMessages({emptyAssistant, assistantMsg}, "SYS", opts, "hello", {imgOk});
+    assert(built.size() == 3);
+    assert(built[0].toObject()["role"] == "system");
+    assert(built[1].toObject()["content"] == "hi");
+    assert(built[2].toObject()["content"].toArray()[0].toObject()["text"] == "hello");
+
+    const auto fromHist = buildApiMessagesFromHistory({emptyAssistant, assistantMsg}, "SYS", opts);
+    assert(fromHist.size() == 2);
+}
+
 } // namespace
 
 int main() {
@@ -324,6 +383,7 @@ int main() {
     testSummaryHelpers();
     testAutoTitleHelpers();
     testFormatApiHttpError();
+    testMessageSerializationAndAssembly();
     std::cout << "PASS: RequestBuilder pure helpers, conversion, summary, title and HTTP error formatting verified\n";
     return 0;
 }

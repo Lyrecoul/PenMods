@@ -1,5 +1,7 @@
 #include "chatbot/ToolRegistry.h"
 
+#include <QJsonDocument>
+
 namespace mod::chatbot {
 
 QJsonArray buildToolDefinitions(const ToolRegistryOptions& options) {
@@ -144,6 +146,54 @@ void injectToolDefinitions(QJsonObject& requestBody, const ToolRegistryOptions& 
         requestBody[QStringLiteral("tools")]       = tools;
         requestBody[QStringLiteral("tool_choice")] = QStringLiteral("auto");
     }
+}
+
+ToolCallDispatchDecision evaluateToolCallDispatch(
+    const ToolCallDispatchContext& ctx,
+    const QJsonObject&             call,
+    bool                           idWasInvalid
+) {
+    ToolCallDispatchDecision decision;
+    const auto               fn = call[QLatin1String("function")].toObject();
+    decision.id                 = call[QLatin1String("id")].toString();
+    decision.name               = fn[QLatin1String("name")].toString();
+    decision.rawArguments       = fn[QLatin1String("arguments")].toString();
+
+    const bool search = decision.name == QLatin1String("web_search") || decision.name == QLatin1String("tavily_search")
+                     || decision.name == QLatin1String("deepseek_search");
+    const bool shell = decision.name == QLatin1String("shell_exec");
+    decision.isShell = shell;
+
+    const auto args     = QJsonDocument::fromJson(decision.rawArguments.toUtf8());
+    const auto argument = args.object().value(search ? QLatin1String("query") : QLatin1String("command"));
+
+    if (idWasInvalid || !args.isObject() || !argument.isString() || argument.toString().trimmed().isEmpty()) {
+        decision.failure = QStringLiteral("工具调用参数无效或不完整，本次没有执行。");
+        return decision;
+    }
+    if (shell && !ctx.toolsEnabled) {
+        decision.failure = QStringLiteral("工具调用（Shell）已被用户关闭，本次没有执行。");
+        return decision;
+    }
+    if (!(search && ctx.searchToolAvailable) && !(shell && ctx.capToolCall && ctx.shellToolEnabled)) {
+        decision.failure = QStringLiteral("工具 ") + decision.name + QStringLiteral(" 当前不可用或未启用，本次没有执行。");
+        return decision;
+    }
+
+    decision.argument = argument.toString();
+    if (search) {
+        decision.action = ToolCallDispatchAction::WebSearch;
+        return decision;
+    }
+
+    decision.shellDecision = mod::shell::evaluateCommand(decision.argument.toStdString(), ctx.shellPolicy);
+    if (!decision.shellDecision.allowed && !decision.shellDecision.needsConfirm) {
+        decision.failure = QString::fromStdString(decision.shellDecision.reason);
+        return decision;
+    }
+    decision.action = decision.shellDecision.needsConfirm ? ToolCallDispatchAction::ShellConfirm
+                                                          : ToolCallDispatchAction::ShellAutoEnqueue;
+    return decision;
 }
 
 } // namespace mod::chatbot

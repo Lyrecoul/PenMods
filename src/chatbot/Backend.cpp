@@ -7,17 +7,20 @@
 #include "chatbot/Backend.h"
 
 #include "chatbot/AttachmentManager.h"
+#include "chatbot/AttachmentPipeline.h"
 #include "chatbot/HttpRequestRunner.h"
 #include "chatbot/MarkdownParser.h"
 #include "chatbot/MathServerRuntime.h"
 #include "chatbot/MessageSanitizer.h"
 #include "chatbot/ModelCatalog.h"
 #include "chatbot/ModelConfig.h"
+#include "chatbot/PdfAttachmentResolver.h"
 #include "chatbot/RequestBuilder.h"
 #include "chatbot/SessionCodec.h"
 #include "chatbot/StreamParser.h"
 #include "chatbot/StreamText.h"
 #include "chatbot/UsageTracker.h"
+#include "chatbot/VisionProxyClient.h"
 #include "chatbot/WebSearchService.h"
 #include "common/Event.h"
 #include "common/Utils.h"
@@ -289,8 +292,10 @@ ChatBot::ChatBot()
   m_defaultPrompt("你是一个有用的助手，使用中文回复用户的问题。"),
   m_isStreaming(true),
   m_extraParams(json::object()),
+  m_pdfResolver(&m_httpRunner),
   m_currentStreamBuffer(""),
-  m_webSearch(&m_httpRunner) {
+  m_webSearch(&m_httpRunner),
+  m_visionProxy(&m_httpRunner) {
     m_markdownPool.setMaxThreadCount(1);
     m_markdownPool.setExpiryTimeout(10000);
     m_sessionSavePool.setMaxThreadCount(1);
@@ -414,6 +419,34 @@ void ChatBot::wireToolCallbacks() {
     shellCallbacks.logInfo         = [this](const std::string& msg) { info("{}", msg); };
     shellCallbacks.logWarn         = [this](const std::string& msg) { warn("{}", msg); };
     m_shellExecutor.setCallbacks(std::move(shellCallbacks));
+
+    PdfAttachmentResolver::Callbacks pdfCallbacks;
+    pdfCallbacks.isCurrent = [this](int seq) { return seq == m_requestSeq && !m_cancelled; };
+    pdfCallbacks.configMatches = [this](const PdfAttachmentResolver::RequestSpec& spec) {
+        return spec.endpoint == m_apiEndpoint && spec.model == m_model && spec.protocol == m_apiProtocol
+            && spec.apiKey == m_apiKey && spec.transport == pdfTransport();
+    };
+    pdfCallbacks.onToast    = [](const QString& text) { showToast(text.toStdString()); };
+    pdfCallbacks.onError    = [this](const QString& err) { emit errorOccurred(err); };
+    pdfCallbacks.onResolved = [this](const QJsonArray& messages, int seq, bool hasPdf) {
+        postApiRequest(messages, seq, hasPdf);
+    };
+    m_pdfResolver.setCallbacks(std::move(pdfCallbacks));
+
+    VisionProxyClient::Callbacks visionCallbacks;
+    visionCallbacks.isCurrent   = [this](int seq) { return seq == m_requestSeq && !m_cancelled; };
+    visionCallbacks.onToast     = [](const QString& text) { showToast(text.toStdString()); };
+    visionCallbacks.onCompleted = [this](const QString& description) { emit proxyVisionCompleted(description); };
+    visionCallbacks.onFinish    = [this](
+                                   const QString&              message,
+                                   const QVector<MessagePart>& nextParts,
+                                   const QString&              effectiveMessage,
+                                   const QString&              sessionId,
+                                   const QVector<MessagePart>& localOnlyParts
+                               ) { finishMediaMessage(message, nextParts, effectiveMessage, sessionId, localOnlyParts); };
+    visionCallbacks.logInfo = [this](const std::string& msg) { info("{}", msg); };
+    visionCallbacks.logWarn = [this](const std::string& msg) { warn("{}", msg); };
+    m_visionProxy.setCallbacks(std::move(visionCallbacks));
 }
 
 void ChatBot::reloadConfig() {
@@ -526,62 +559,7 @@ void ChatBot::setCompactMode(bool compact) {
 // -----------------------------------------------------------------------
 
 QJsonObject ChatBot::messageToJson(const MessageData& msg) const {
-    QJsonObject obj;
-    obj["role"] = msg.role;
-
-    if (msg.role == "tool") {
-        // tool 消息只按规范带 tool_call_id/content；缺 id 的条目会在
-        // normalizeToolMessageSequence 里作为孤立结果丢弃（历史本身不动）。
-        obj["tool_call_id"] = msg.toolCallId.trimmed();
-        obj["content"]      = normalizedToolContent(QJsonValue(msg.content), nullptr);
-        return obj;
-    }
-
-    if (!msg.toolCallsJson.isEmpty()) {
-        const QJsonDocument tcDoc = QJsonDocument::fromJson(msg.toolCallsJson.toUtf8());
-        if (tcDoc.isArray()) {
-            int              repaired = 0;
-            const QJsonArray calls    = normalizedToolCalls(tcDoc.array(), &repaired);
-            // 空数组不是合法的 tool_calls 字段值：部分网关会对 "tool_calls": [] 直接 400。
-            if (!calls.isEmpty()) obj["tool_calls"] = calls;
-        }
-    }
-
-    if (msg.isMultimodal() && msg.role == "user") {
-        QJsonArray contentArr;
-        for (const auto& part : msg.parts) {
-            // 活动模型不支持视觉时不发历史里的图（视觉代理下原图仅本地查看，发给文字模型会被拒）。
-            if (part.type == "file" && part.mimeType != "application/pdf") continue;
-            if (part.type == "image_url" && !m_capVision) continue;
-            if (part.type == "input_audio" && !getCapAudio()) continue;
-            QJsonObject p;
-            p["type"] = part.type;
-            if (part.type == "text") {
-                p["text"] = part.text;
-            } else if (part.type == "file") {
-                // Internal reference. Resolve it to the active provider's PDF format before POSTing.
-                p = {{"type", "penmods_pdf"}, {"path", part.localPath}, {"filename", part.name}};
-            } else if (part.type == "image_url") {
-                const QString url = AttachmentManager::requestUrl(part);
-                // 附件被删/搬走后 requestUrl 返回空串，发空 url 会让本会话后续每条请求都 400，宁可少发。
-                if (url.isEmpty()) continue;
-                QJsonObject imgUrl;
-                imgUrl["url"]  = url;
-                p["image_url"] = imgUrl;
-            } else if (part.type == "input_audio") {
-                QJsonObject audio;
-                audio["data"]    = part.data;
-                audio["format"]  = part.format;
-                p["input_audio"] = audio;
-            }
-            contentArr.append(p);
-        }
-        obj["content"] = contentArr.isEmpty() ? QJsonValue(msg.content) : QJsonValue(contentArr);
-    } else {
-        obj["content"] = msg.content;
-    }
-
-    return obj;
+    return serializeMessageToJson(msg, {m_capVision, getCapAudio(), AttachmentManager::requestUrl});
 }
 
 // -----------------------------------------------------------------------
@@ -593,53 +571,21 @@ QJsonArray ChatBot::buildApiMessages(
     const QString&              userText,
     const QVector<MessagePart>& userParts
 ) {
-    QJsonArray messages;
-
-    // system prompt
-    QJsonObject sysMsg;
-    sysMsg["role"]    = "system";
-    sysMsg["content"] = m_defaultPrompt;
-    messages.append(sysMsg);
-
-    // history
-    for (const auto& msg : history) {
-        if (msg.role == "assistant" && msg.content.isEmpty() && msg.toolCallsJson.isEmpty() && msg.parts.isEmpty())
-            continue;
-        messages.append(messageToJson(msg));
-    }
-
-    // new user message
-    MessageData userMsg;
-    userMsg.role  = "user";
-    userMsg.parts = userParts;
-    if (userParts.isEmpty()) {
-        userMsg.content = userText;
-    } else {
-        // prepend text part if userText is non-empty
-        if (!userText.isEmpty()) {
-            MessagePart textPart;
-            textPart.type = "text";
-            textPart.text = userText;
-            userMsg.parts.prepend(textPart);
-        }
-    }
-    messages.append(messageToJson(userMsg));
-
-    return messages;
+    return mod::chatbot::buildApiMessages(
+        history,
+        m_defaultPrompt,
+        {m_capVision, getCapAudio(), AttachmentManager::requestUrl},
+        userText,
+        userParts
+    );
 }
 
 QJsonArray ChatBot::buildApiMessagesFromHistory() {
-    QJsonArray  apiMessages;
-    QJsonObject sysMsg;
-    sysMsg["role"]    = "system";
-    sysMsg["content"] = m_defaultPrompt;
-    apiMessages.append(sysMsg);
-    for (const auto& msg : currentMessages()) {
-        if (msg.role == "assistant" && msg.content.isEmpty() && msg.toolCallsJson.isEmpty() && msg.parts.isEmpty())
-            continue;
-        apiMessages.append(messageToJson(msg));
-    }
-    return apiMessages;
+    return mod::chatbot::buildApiMessagesFromHistory(
+        currentMessages(),
+        m_defaultPrompt,
+        {m_capVision, getCapAudio(), AttachmentManager::requestUrl}
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -833,126 +779,15 @@ void ChatBot::initSessions() {
 
 bool ChatBot::isAvailable() { return !m_apiKey.isEmpty(); }
 
-namespace {
-
-constexpr qint64 MAX_FILE_CONTEXT_BYTES = 1024 * 1024;
-constexpr qint64 kMaxPdfBytes = 9LL * 1024 * 1024;
-constexpr int kMaxCachedPdfIds = 128;
-constexpr int kMaxDeepSeekPdfCount = 20;
-constexpr qint64 kMaxDeepSeekUploadBytes = 2 * kMaxPdfBytes;
-constexpr int kMaxDeepSeekUploads = 8;
-const auto kPdfUnsupported = QStringLiteral("当前模型不支持 PDF 附件，请切换到支持 PDF 的模型或移除附件");
-
-bool isPdfName(const QString& name) {
-    return QFileInfo(name).suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0;
-}
-
-bool isPdfPart(const MessagePart& part) { return part.type == "file" && part.mimeType == "application/pdf"; }
-
-QString pdfFileError(const QFileInfo& info, QFile& file) {
-    if (!info.isAbsolute() || !info.isFile() || !info.isReadable() || !file.open(QIODevice::ReadOnly))
-        return QStringLiteral("PDF 附件不可读：%1").arg(info.fileName());
-    if (file.size() > kMaxPdfBytes)
-        return QStringLiteral("PDF 附件过大（上限 9 MiB）：%1").arg(info.fileName());
-    if (!file.peek(1024).contains("%PDF-"))
-        return QStringLiteral("无效的 PDF 附件：%1").arg(info.fileName());
-    return {};
-}
-
-QByteArray readPdf(const QString& path, QString& error) {
-    QFile file(path);
-    const QFileInfo info(path);
-    error = pdfFileError(info, file);
-    if (!error.isEmpty()) return {};
-    QByteArray bytes = file.read(kMaxPdfBytes + 1);
-    if (file.error() == QFile::NoError && bytes.size() == file.size() && bytes.size() <= kMaxPdfBytes)
-        return bytes;
-    error = QStringLiteral("PDF 附件读取失败或超过 9 MiB：%1").arg(info.fileName());
-    return {};
-}
-
-bool hasPdf(const QVector<MessagePart>& parts) {
-    return std::any_of(parts.cbegin(), parts.cend(), isPdfPart);
-}
-
-// 文本附件扩展名白名单。QML 通过 C++ 接口取用；文件内容仍须在发送前验证。
-const QStringList& textAttachmentExtensionsList() {
-    static const QStringList kExtensions = {"txt", "md",  "markdown", "json", "py",   "js",   "ts",
-                                            "qml", "cpp", "h",        "c",    "java", "html", "htm",
-                                            "css", "xml", "yaml",     "yml",  "ini",  "log",  "csv"};
-    return kExtensions;
-}
-
-bool isTextAttachmentName(const QString& name) {
-    const QString suffix = QFileInfo(name).suffix().toLower();
-    return !suffix.isEmpty() && textAttachmentExtensionsList().contains(suffix);
-}
-
-QString buildFileContext(
-    const QVector<MessagePart>& parts,
-    QStringList&                failedFiles,
-    QStringList&                binaryFiles
-) {
-    QString context;
-    qint64  totalBytes = 0;
-    QTextCodec* utf8 = QTextCodec::codecForName("UTF-8");
-    for (const auto& part : parts) {
-        if (part.type != "file" || isPdfPart(part)) continue;
-
-        const QFileInfo info(part.localPath);
-        if (!info.isAbsolute() || !info.isFile() || !info.isReadable() || info.size() > MAX_FILE_CONTEXT_BYTES
-            || totalBytes + info.size() > MAX_FILE_CONTEXT_BYTES) {
-            failedFiles.append(part.name.isEmpty() ? info.fileName() : part.name);
-            continue;
-        }
-
-        QFile file(info.absoluteFilePath());
-        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            failedFiles.append(part.name.isEmpty() ? info.fileName() : part.name);
-            continue;
-        }
-        const QByteArray data = file.read(MAX_FILE_CONTEXT_BYTES + 1);
-        if (file.error() != QFile::NoError || data.size() > MAX_FILE_CONTEXT_BYTES
-            || totalBytes + data.size() > MAX_FILE_CONTEXT_BYTES) {
-            failedFiles.append(part.name.isEmpty() ? info.fileName() : part.name);
-            continue;
-        }
-        QTextCodec::ConverterState state;
-        const QString text = utf8->toUnicode(data.constData(), data.size(), &state);
-        if (data.contains('\0') || data.left(1024).contains("%PDF-") || state.invalidChars || state.remainingChars) {
-            binaryFiles.append(part.name.isEmpty() ? info.fileName() : part.name);
-            continue;
-        }
-        totalBytes += data.size();
-        context    += QString("---\n## 文件: %1\n```%2\n%3\n```\n\n")
-                          .arg(info.absoluteFilePath(), part.language, text);
-    }
-    return context.isEmpty() ? QString() : "用户引用了以下文件作为上下文：\n\n" + context;
-}
-
-} // namespace
-
 // -----------------------------------------------------------------------
 // sendMessage（纯文本，兼容旧接口）
 // -----------------------------------------------------------------------
 
 void ChatBot::sendMessage(const QString& message, const QString& fileRefs) {
-    // 旧文件引用格式也走同一套附件校验和发送流程。
-    if (!fileRefs.isEmpty()) {
-        QJsonDocument doc = QJsonDocument::fromJson(fileRefs.toUtf8());
-        if (doc.isArray() && !doc.array().isEmpty()) {
-            QJsonArray attachmentParts;
-            for (const auto& fileVal : doc.array()) {
-                auto file = fileVal.toObject();
-                const auto path = file.take("path");
-                file["type"] = "file";
-                file["localPath"] = path;
-                attachmentParts.append(file);
-            }
-            const auto media = QJsonDocument(attachmentParts).toJson(QJsonDocument::Compact);
-            sendMessageWithMedia(message, QString::fromUtf8(media));
-            return;
-        }
+    const QString media = convertLegacyFileRefsToMediaParts(fileRefs);
+    if (!media.isEmpty()) {
+        sendMessageWithMedia(message, media);
+        return;
     }
 
     const QJsonArray apiMessages = buildApiMessages(currentMessages(), message);
@@ -981,190 +816,7 @@ int ChatBot::maxMediaJsonBytes() const { return static_cast<int>(AttachmentManag
 QStringList ChatBot::textAttachmentExtensions() const { return textAttachmentExtensionsList(); }
 
 bool ChatBot::attachmentExtensionAllowed(const QString& fileName) const {
-    if (isPdfName(fileName)) return getCapPdf();
-    return getFileParsingActive() || isTextAttachmentName(fileName);
-}
-
-// 把 QML 传来的 mediaParts JSON 解析成有序 MessagePart 列表：
-//   - image_url: 支持 data URL / http(s) URL / 仅 localPath（不要求在 QML 里读文件转 base64）；
-//   - file: PDF 按模型能力和文件头检查，其它文件按扩展名预检并在构建文本上下文时检查内容；
-//   - input_audio: base64 data + format；
-// 校验单图 9 MiB、总媒体 12 MiB；按 canonical localPath 去重；保持原顺序。
-QVector<MessagePart>
-ChatBot::parseAttachmentParts(const QString& mediaParts, QString* error, bool* hasReplacementAttachments) const {
-    QVector<MessagePart> parts;
-    if (error) error->clear();
-    if (hasReplacementAttachments) *hasReplacementAttachments = false;
-
-    const QString trimmed = mediaParts.trimmed();
-    if (trimmed.isEmpty() || trimmed == "[]") return parts;
-    if (trimmed.size() > AttachmentManager::kMaxMediaJsonBytes) {
-        if (error) *error = QStringLiteral("媒体附件总大小超出上限（12 MiB），请减少附件后再试");
-        return {};
-    }
-
-    QJsonParseError     parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson(trimmed.toUtf8(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !doc.isArray()) {
-        if (error) *error = QStringLiteral("附件数据格式错误");
-        return {};
-    }
-
-    qint64        mediaDataChars = 0;
-    QSet<QString> seenPaths;
-    QStringList   unsupportedNames;
-
-    for (const auto& val : doc.array()) {
-        const QJsonObject obj  = val.toObject();
-        const QString     type = obj["type"].toString();
-
-        if (type == "image_url") {
-            MessagePart part;
-            part.type      = "image_url";
-            part.url       = obj["url"].toString();
-            part.localPath = obj["localPath"].toString();
-            part.name      = obj["name"].toString();
-            part.mimeType  = obj["mimeType"].toString();
-
-            if (part.url.startsWith("data:", Qt::CaseInsensitive)) {
-                const int     separator = part.url.indexOf(',');
-                const QString header    = separator > 5 ? part.url.mid(5, separator - 5) : QString();
-                const QString mime      = header.section(';', 0, 0).toLower();
-                if (mime != "image/jpeg" && mime != "image/png" && mime != "image/webp" && mime != "image/gif") {
-                    if (error)
-                        *error = QStringLiteral("不支持的图片格式：%1").arg(part.name.isEmpty() ? mime : part.name);
-                    return {};
-                }
-                if (part.mimeType.isEmpty()) part.mimeType = mime;
-                if (separator > 5) {
-                    // base64 长度估算二进制大小（不在 UI 线程解码大图；落盘时还会精确检查）。
-                    const qint64 base64Chars = part.url.size() - separator - 1;
-                    const qint64 approxBytes = (base64Chars / 4) * 3;
-                    if (approxBytes > AttachmentManager::kMaxImageBytes) {
-                        if (error)
-                            *error = QStringLiteral("图片过大（单张上限 9 MiB）：%1")
-                                         .arg(part.name.isEmpty() ? QStringLiteral("图片") : part.name);
-                        return {};
-                    }
-                    part.size = approxBytes;
-                }
-                mediaDataChars += part.url.size();
-            } else if (part.url.isEmpty() && !part.localPath.isEmpty()) {
-                const QFileInfo info(part.localPath);
-                if (!info.isAbsolute() || !info.isFile() || !info.isReadable()) {
-                    if (error) *error = QStringLiteral("图片附件不可读：%1").arg(info.fileName());
-                    return {};
-                }
-                if (info.size() <= 0 || info.size() > AttachmentManager::kMaxImageBytes) {
-                    if (error) *error = QStringLiteral("图片过大（单张上限 9 MiB）：%1").arg(info.fileName());
-                    return {};
-                }
-                if (part.mimeType.isEmpty())
-                    part.mimeType =
-                        QMimeDatabase().mimeTypeForFile(part.localPath, QMimeDatabase::MatchExtension).name();
-                if (!part.mimeType.startsWith("image/")) {
-                    if (error) *error = QStringLiteral("不支持的图片格式：%1").arg(info.fileName());
-                    return {};
-                }
-                if (part.name.isEmpty()) part.name = info.fileName();
-                part.size = info.size();
-                const QString canonical =
-                    info.canonicalFilePath().isEmpty() ? info.absoluteFilePath() : info.canonicalFilePath();
-                if (seenPaths.contains(canonical)) continue;
-                seenPaths.insert(canonical);
-            } else if (part.url.isEmpty()) {
-                continue; // 没有数据也没有路径：忽略这个空图
-            } else if (part.name.isEmpty()) {
-                part.name = part.url.section('/', -1);
-            }
-            if (mediaDataChars > AttachmentManager::kMaxMediaJsonBytes) {
-                if (error) *error = QStringLiteral("媒体附件总大小超出上限（12 MiB），请减少附件后再试");
-                return {};
-            }
-            parts.append(part);
-        } else if (type == "file") {
-            MessagePart part;
-            part.type      = "file";
-            part.localPath = obj["localPath"].toString();
-            part.name      = obj["name"].toString();
-            part.mimeType  = obj["mimeType"].toString("text/plain");
-            part.language  = obj["language"].toString();
-            if (part.localPath.isEmpty()) continue;
-            const QFileInfo info(part.localPath);
-            if (!info.isAbsolute() || !info.isFile() || !info.isReadable()) {
-                if (error)
-                    *error = QStringLiteral("附件不可读：%1").arg(part.name.isEmpty() ? info.fileName() : part.name);
-                return {};
-            }
-            if (part.name.isEmpty()) part.name = info.fileName();
-            const bool pdf = isPdfName(info.fileName()) || isPdfName(part.name) || part.mimeType == "application/pdf";
-            if (pdf) {
-                if (!getCapPdf()) {
-                    if (error) *error = kPdfUnsupported;
-                    return {};
-                }
-                part.mimeType = QStringLiteral("application/pdf");
-                part.language.clear();
-                QFile file(part.localPath);
-                const QString pdfError = pdfFileError(info, file);
-                if (!pdfError.isEmpty()) {
-                    if (error) *error = pdfError;
-                    return {};
-                }
-            } else {
-                if (!attachmentExtensionAllowed(info.fileName())) {
-                    unsupportedNames.append(part.name);
-                    continue;
-                }
-                part.mimeType = QStringLiteral("text/plain");
-            }
-            const QString canonical =
-                info.canonicalFilePath().isEmpty() ? info.absoluteFilePath() : info.canonicalFilePath();
-            if (seenPaths.contains(canonical)) continue;
-            seenPaths.insert(canonical);
-            part.size = info.size();
-            if (hasReplacementAttachments) *hasReplacementAttachments = true;
-            parts.append(part);
-        } else if (type == "input_audio") {
-            MessagePart part;
-            part.type   = "input_audio";
-            part.data   = obj["data"].toString();
-            part.format = obj["format"].toString("mp3");
-            part.name   = obj["name"].toString("音频");
-            if (part.data.isEmpty()) continue;
-            mediaDataChars += part.data.size();
-            if (hasReplacementAttachments) *hasReplacementAttachments = true;
-            parts.append(part);
-        } else if (type == "text") {
-            MessagePart part;
-            part.type = "text";
-            part.text = obj["text"].toString();
-            if (part.text.isEmpty()) continue;
-            parts.append(part);
-        } else {
-            unsupportedNames.append(type);
-        }
-    }
-
-    if (!unsupportedNames.isEmpty()) {
-        if (error) *error = QStringLiteral("不支持的附件类型：%1").arg(unsupportedNames.mid(0, 3).join("、"));
-        return {};
-    }
-    return parts;
-}
-
-// 收集一个会话所有消息 parts 里引用的附件绝对路径（删除消息后的孤儿清理用）。
-QSet<QString> ChatBot::referencedAttachmentPaths(const SessionData& session) const {
-    QSet<QString> paths;
-    for (const auto& msg : session.messages) {
-        for (const auto& part : msg.parts) {
-            if (part.localPath.isEmpty()) continue;
-            const QFileInfo info(part.localPath);
-            if (!info.isAbsolute()) continue;
-            paths.insert(info.absoluteFilePath());
-        }
-    }
-    return paths;
+    return isAttachmentExtensionAllowed(fileName, getCapPdf(), getFileParsingActive());
 }
 
 void ChatBot::pruneSessionAttachments(const QString& sessionId) {
@@ -1200,7 +852,8 @@ void ChatBot::sendMessageWithMedia(const QString& message, const QString& mediaP
 
     QString              parseError;
     bool                 hasReplacementAttachments = false;
-    QVector<MessagePart> parts = parseAttachmentParts(mediaParts, &parseError, &hasReplacementAttachments);
+    QVector<MessagePart> parts =
+        parseAttachmentParts(mediaParts, getCapPdf(), getFileParsingActive(), &parseError, &hasReplacementAttachments);
     Q_UNUSED(hasReplacementAttachments);
     if (!parseError.isEmpty()) {
         emit errorOccurred(parseError);
@@ -1287,7 +940,7 @@ void ChatBot::finishMediaMessage(
     }
     const bool includesPdf = hasPdf(parts);
     if (includesPdf && !getCapPdf()) {
-        emit errorOccurred(kPdfUnsupported);
+        emit errorOccurred(pdfUnsupportedMessage());
         return;
     }
     const QString requestText = (includesPdf && effectiveMessage.trimmed().isEmpty())
@@ -1298,29 +951,16 @@ void ChatBot::finishMediaMessage(
     // 内嵌图片先落盘为附件，不写入历史
     QVector<MessagePart> historyParts   = parts;
     const QString        attachmentRoot = QFileInfo(sessionsFilePath()).absolutePath();
-    for (auto& part : historyParts) {
-        if (part.type != "image_url" || !part.url.startsWith("data:", Qt::CaseInsensitive)) continue;
-        QString attachmentError;
-        if (!AttachmentManager::persistImage(attachmentRoot, sessionId, part, &attachmentError)) {
-            warn("保存图片附件失败: {}", attachmentError.toStdString());
-            part.localPath.clear();
-        }
-        part.url.clear();
-    }
-    historyParts.erase(
-        std::remove_if(
-            historyParts.begin(),
-            historyParts.end(),
-            [](const MessagePart& part) {
-                return part.type == "image_url" && part.url.isEmpty() && part.localPath.isEmpty();
-            }
-        ),
-        historyParts.end()
-    );
+    QStringList          imageWarnings;
+    persistInlineImages(attachmentRoot, sessionId, historyParts, &imageWarnings);
+    for (const auto& w : imageWarnings) warn("保存图片附件失败: {}", w.toStdString());
 
     // 视觉代理路径：原图不进这一轮请求，但必须落盘进历史，否则气泡里的图在轮末按历史重建时
     // 会消失（发给模型时由 messageToJson 按"活动模型不支持视觉"跳过）。
-    for (const auto& part : persistUserImages(localOnlyParts, sessionId)) historyParts.append(part);
+    QStringList userImageWarnings;
+    for (const auto& part : persistUserImages(attachmentRoot, sessionId, localOnlyParts, &userImageWarnings))
+        historyParts.append(part);
+    for (const auto& w : userImageWarnings) warn("保存图片附件失败: {}", w.toStdString());
 
     const bool finalHasImage = std::any_of(historyParts.cbegin(), historyParts.cend(), [](const MessagePart& part) {
         return part.type == "image_url";
@@ -1367,194 +1007,18 @@ void ChatBot::callVisionProxy(
     const QString&              sessionId,
     int                         requestSeq
 ) {
-    std::string proxyId = m_proxyVisionModelId.toStdString();
-
-    const json* proxyModelPtr = m_modelCatalog.findModel(proxyId);
-    const json  proxyModel    = proxyModelPtr ? *proxyModelPtr : json();
-    if (proxyModel.empty() || !proxyModel.contains("endpoint") || !proxyModel["endpoint"].is_string()
-        || !proxyModel.contains("modelId") || !proxyModel["modelId"].is_string()
-        || (proxyModel.contains("apiKey") && !proxyModel["apiKey"].is_string())) {
-        warn("代理视觉模型未找到: {}", proxyId);
-        QVector<MessagePart> fallbackParts = parts;
-        fallbackParts.erase(
-            std::remove_if(
-                fallbackParts.begin(),
-                fallbackParts.end(),
-                [](const MessagePart& p) { return p.type == "image_url"; }
-            ),
-            fallbackParts.end()
-        );
-        showToast("视觉代理模型配置无效，已仅发送文字");
-        emit proxyVisionCompleted(QString());
-        // 末参数 = 仅本地查看的原图：代理失败也要让用户能点开自己发的图
-        finishMediaMessage(message, fallbackParts, "[图片分析失败]\n" + message, sessionId, parts);
-        return;
-    }
-
-    QString proxyEndpoint = QString::fromStdString(proxyModel.value("endpoint", ""));
-    QString proxyApiKey   = QString::fromStdString(proxyModel.value("apiKey", ""));
-    QString proxyModelId  = QString::fromStdString(proxyModel.value("modelId", ""));
-
-    bool isAnthropic = proxyEndpoint.contains("/messages");
-
-    // 构造请求体
-    QJsonArray  messages;
-    QJsonObject userMsg;
-    userMsg["role"] = "user";
-
-    if (isAnthropic) {
-        QJsonArray contentArray;
-        for (const auto& p : parts) {
-            if (p.type == "image_url") {
-                QString base64Data = AttachmentManager::requestUrl(p);
-                QString mediaType  = "image/jpeg";
-                if (base64Data.startsWith("data:image/jpeg;base64,")) base64Data = base64Data.mid(23);
-                else if (base64Data.startsWith("data:image/png;base64,")) {
-                    base64Data = base64Data.mid(22);
-                    mediaType  = "image/png";
-                } else {
-                    warn("Anthropic 视觉代理仅支持 data URL 图片");
-                    continue;
-                }
-
-                QJsonObject imgObj;
-                imgObj["type"] = "image";
-                QJsonObject source;
-                source["type"]       = "base64";
-                source["media_type"] = mediaType;
-                source["data"]       = base64Data;
-                imgObj["source"]     = source;
-                contentArray.append(imgObj);
-            }
-        }
-        QJsonObject textObj;
-        textObj["type"] = "text";
-        textObj["text"] = m_proxyVisionPrompt;
-        contentArray.append(textObj);
-        userMsg["content"] = contentArray;
-    } else {
-        QJsonArray contentArray;
-        for (const auto& p : parts) {
-            if (p.type == "image_url") {
-                QJsonObject imgObj;
-                imgObj["type"] = "image_url";
-                QJsonObject imgUrl;
-                const QString imageUrl = AttachmentManager::requestUrl(p);
-                if (imageUrl.isEmpty()) continue;
-                imgUrl["url"]       = imageUrl;
-                imgObj["image_url"] = imgUrl;
-                contentArray.append(imgObj);
-            }
-        }
-        QJsonObject textObj;
-        textObj["type"] = "text";
-        textObj["text"] = m_proxyVisionPrompt;
-        contentArray.append(textObj);
-        userMsg["content"] = contentArray;
-    }
-    messages.append(userMsg);
-
-    QJsonObject requestBody;
-    requestBody["model"]    = proxyModelId;
-    requestBody["messages"] = messages;
-    requestBody["stream"]   = false;
-    if (isAnthropic) requestBody["max_tokens"] = 4096;
-    if (proxyModel.contains("temperature") && proxyModel["temperature"].is_number())
-        requestBody["temperature"] = proxyModel["temperature"].get<double>();
-
-    QJsonDocument jsonDoc(requestBody);
-    QByteArray    data = jsonDoc.toJson();
-
-    QUrl            proxyUrl(proxyEndpoint);
-    HttpRequestOptions opts;
-    opts.contentType = QStringLiteral("application/json");
-    opts.timeoutMs   = 30000;
-    if (isAnthropic) opts.anthropicApiKey = proxyApiKey.toUtf8();
-    else if (!proxyApiKey.isEmpty()) opts.bearerToken = proxyApiKey.toUtf8();
-
-    info(
-        "调用视觉代理模型 {} ({} {}): {}",
-        proxyId,
-        isAnthropic ? "Anthropic" : "OpenAI",
-        proxyEndpoint.toStdString(),
-        m_proxyVisionPrompt.left(30).toStdString()
-    );
-
-    m_httpRunner.post(
+    const std::string proxyId = m_proxyVisionModelId.toStdString();
+    m_visionProxy.analyze(
         this,
-        proxyUrl,
-        data,
-        opts,
-        [this, requestSeq, sessionId, message, parts, isAnthropic](const HttpResponse& resp) {
-            if (requestSeq != m_requestSeq || m_cancelled) return;
-
-            const QByteArray responseData = resp.body;
-            QString          description;
-            QString          failureReason;
-
-            if (resp.error != QNetworkReply::NoError) {
-                failureReason = resp.timedOut ? QStringLiteral("请求超时") : resp.errorString;
-            } else {
-            QJsonParseError parseError;
-            QJsonDocument   responseDoc = QJsonDocument::fromJson(responseData, &parseError);
-            if (parseError.error != QJsonParseError::NoError || !responseDoc.isObject()) {
-                failureReason = "响应不是有效的 JSON";
-            } else {
-                QJsonObject responseJson = responseDoc.object();
-                if (responseJson["error"].isObject()) {
-                    failureReason = responseJson["error"].toObject()["message"].toString("服务返回错误");
-                } else if (isAnthropic) {
-                    QJsonArray content = responseJson["content"].toArray();
-                    for (const auto& item : content) {
-                        QJsonObject block = item.toObject();
-                        if (block["type"].toString() == "text") description += block["text"].toString();
-                    }
-                    if (description.isEmpty()) failureReason = "响应中没有文本内容";
-                } else {
-                    QJsonArray choices = responseJson["choices"].toArray();
-                    if (choices.isEmpty()) {
-                        failureReason = "响应中没有 choices";
-                    } else {
-                        QJsonValue content = choices.first().toObject()["message"].toObject()["content"];
-                        if (content.isString()) description = content.toString();
-                        else if (content.isArray()) {
-                            for (const auto& item : content.toArray()) {
-                                QJsonObject block = item.toObject();
-                                if (block["type"].toString() == "text") description += block["text"].toString();
-                            }
-                        }
-                        if (description.isEmpty()) failureReason = "响应中没有文本内容";
-                    }
-                }
-            }
-        }
-
-        QVector<MessagePart> nextParts = parts;
-        nextParts.erase(
-            std::remove_if(
-                nextParts.begin(),
-                nextParts.end(),
-                [](const MessagePart& p) { return p.type == "image_url"; }
-            ),
-            nextParts.end()
-        );
-
-        QString effectiveMessage;
-        if (failureReason.isEmpty()) {
-            description      = description.trimmed();
-            effectiveMessage = "[图片描述]\n" + description + "\n\n[用户消息]\n" + message;
-            info("视觉代理模型返回 {} 个字符", description.length());
-            emit proxyVisionCompleted(description);
-        } else {
-            warn("视觉代理模型调用失败: {}", failureReason.toStdString());
-            showToast("视觉代理模型调用失败，已仅发送文字");
-            effectiveMessage = "[图片分析失败]\n" + message;
-            emit proxyVisionCompleted(QString());
-        }
-
-        // 末参数 = 仍带 data URL 的原图，落盘后进历史（见 persistUserImages）。
-        finishMediaMessage(message, nextParts, effectiveMessage, sessionId, parts);
-    });
+        proxyId,
+        m_modelCatalog.findModel(proxyId),
+        m_proxyVisionPrompt,
+        message,
+        parts,
+        sessionId,
+        requestSeq,
+        AttachmentManager::requestUrl
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -1565,6 +1029,26 @@ void ChatBot::callVisionProxy(
 void ChatBot::attachResponseMetadata(MessageData& message) const {
     message.messageId  = m_responseMessageId;
     message.toolStates = m_toolTracker.states();
+}
+
+void ChatBot::commitAssistantMessage(
+    const QString&              content,
+    const QString&              reasoning,
+    const QString&              toolCallsJson,
+    const QVector<MessagePart>& parts,
+    bool                        emitChanged
+) {
+    MessageData assistantMsg;
+    assistantMsg.role          = QStringLiteral("assistant");
+    assistantMsg.content       = sanitizeAnswerText(content);
+    assistantMsg.reasoning     = reasoning;
+    assistantMsg.toolCallsJson = toolCallsJson;
+    assistantMsg.parts         = parts;
+    attachResponseMetadata(assistantMsg);
+    currentMessages().append(assistantMsg);
+    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    saveSessions();
+    if (emitChanged) emit messagesChanged();
 }
 
 void ChatBot::persistPartialResponse() {
@@ -1789,72 +1273,6 @@ QJsonArray ChatBot::messagesToResponsesInput(const QJsonArray& messages) const {
     return mod::chatbot::messagesToResponsesInput(messages);
 }
 
-QVector<MessagePart> ChatBot::persistGeneratedImages(const QJsonArray& output) {
-    QVector<MessagePart> parts;
-    const QString        rootPath = QFileInfo(sessionsFilePath()).absolutePath();
-    for (const QJsonValue& itemValue : output) {
-        const QJsonObject item = itemValue.toObject();
-        if (item["type"].toString() != "image_generation_call") continue;
-
-        const QString result = item["result"].toString();
-        if (result.isEmpty()) continue;
-
-        MessagePart part;
-        part.type = "image_url";
-        part.url  = "data:image/png;base64," + result;
-        part.name = "生成图片.png";
-        QString attachmentError;
-        if (!AttachmentManager::persistImage(rootPath, m_currentSessionId, part, &attachmentError)) {
-            warn("保存生成图片失败: {}", attachmentError.toStdString());
-            continue;
-        }
-        part.url.clear();
-        parts.append(part);
-    }
-    return parts;
-}
-
-// 视觉代理路径专用：原图落盘成会话附件供本地查看。落盘规则与 finishMediaMessage 一致
-// （同目录、sha256 命名，幂等）。验证：sessions.json 该条 user 消息 parts 有 localPath、url 空、无 data:image。
-QVector<MessagePart> ChatBot::persistUserImages(const QVector<MessagePart>& parts, const QString& sessionId) {
-    QVector<MessagePart> persisted;
-    if (parts.isEmpty()) return persisted;
-
-    const QString attachmentRoot = QFileInfo(sessionsFilePath()).absolutePath();
-    for (const auto& source : parts) {
-        if (source.type != "image_url") continue;
-
-        MessagePart part = source;
-        if (part.url.startsWith("data:", Qt::CaseInsensitive)) {
-            QString attachmentError;
-            if (!AttachmentManager::persistImage(attachmentRoot, sessionId, part, &attachmentError)) {
-                warn("保存图片附件失败: {}", attachmentError.toStdString());
-                continue;
-            }
-            part.url.clear();
-        }
-        // HTTP 图片没有本地路径，查看器只认本地文件（ImageManager::openAbsolute），给了也必然失败。
-        if (part.localPath.isEmpty()) continue;
-        persisted.append(part);
-    }
-    return persisted;
-}
-
-QVariantList ChatBot::attachmentVariants(const QVector<MessagePart>& parts) const {
-    QVariantList variants;
-    for (const auto& part : parts) {
-        QVariantMap attachment;
-        attachment["type"]      = part.type;
-        attachment["localPath"] = part.localPath;
-        attachment["source"]    = QUrl::fromLocalFile(part.localPath).toString();
-        attachment["name"]      = part.name;
-        attachment["mimeType"]  = part.mimeType;
-        attachment["size"]      = part.size;
-        variants.append(attachment);
-    }
-    return variants;
-}
-
 // -----------------------------------------------------------------------
 // makeApiRequest：构建请求体并发送
 // -----------------------------------------------------------------------
@@ -2008,36 +1426,6 @@ void ChatBot::flushEmbeddedContent() {
     appendAnswerChunk(remaining);
 }
 
-struct ChatBot::PdfRequest {
-    QJsonArray messages;
-    QVector<QPair<int, int>> positions;
-    int latestUser = -1;
-    int seq = 0;
-    PdfTransport transport = PdfTransport::Unsupported;
-    QString endpoint;
-    QString model;
-    QString protocol;
-    QString apiKey;
-    int next = 0;
-    qint64 inlineBytes = 0;
-    int deepseekCount = 0;
-    qint64 uploadedBytes = 0;
-    int uploads = 0;
-    bool omittedOlder = false;
-    QString uploadedId;
-    QString uploadError;
-
-    void replaceCurrent(const QJsonObject& part) {
-        const auto [messageIndex, partIndex] = positions.at(next++);
-        auto message = messages.at(messageIndex).toObject();
-        auto parts = message["content"].toArray();
-        if (part.isEmpty()) parts.removeAt(partIndex);
-        else parts.replace(partIndex, part);
-        message["content"] = parts.isEmpty() ? QJsonValue(QStringLiteral("[PDF 附件未发送]")) : QJsonValue(parts);
-        messages.replace(messageIndex, message);
-    }
-};
-
 PdfTransport ChatBot::pdfTransport() const {
     return selectPdfTransport({
         m_apiEndpoint,
@@ -2077,173 +1465,15 @@ void ChatBot::makeApiRequest(const QJsonArray& messages) {
         return;
     }
 
-    // Prefer recent PDF references if the request reaches a provider or device limit.
-    // Reverse part order keeps the remaining positions stable when omitting an old reference.
-    QVector<QPair<int, int>> pdfPositions;
-    int latestUser = -1;
-    for (int i = messages.size() - 1; i >= 0; --i) {
-        const auto message = messages.at(i).toObject();
-        if (message["role"].toString() != "user") continue;
-        if (latestUser < 0) latestUser = i;
-        const auto parts = message["content"].toArray();
-        for (int j = parts.size() - 1; j >= 0; --j) {
-            if (parts.at(j).toObject()["type"].toString() == "penmods_pdf") pdfPositions.append(qMakePair(i, j));
-        }
-    }
-    if (pdfPositions.isEmpty()) {
-        postApiRequest(messages, seq, false);
-        return;
-    }
-    auto request = std::make_shared<PdfRequest>();
-    request->messages = messages;
-    request->positions = std::move(pdfPositions);
-    request->latestUser = latestUser;
-    request->seq = seq;
-    request->transport = pdfTransport();
-    request->endpoint = m_apiEndpoint;
-    request->model = m_model;
-    request->protocol = m_apiProtocol;
-    request->apiKey = m_apiKey;
-    resolvePdfAttachments(request);
-}
-
-void ChatBot::resolvePdfAttachments(const std::shared_ptr<PdfRequest>& request) {
-    if (request->seq != m_requestSeq || m_cancelled) return;
-    if (request->endpoint != m_apiEndpoint || request->model != m_model || request->protocol != m_apiProtocol
-        || request->apiKey != m_apiKey || request->transport != pdfTransport()) {
-        emit errorOccurred("处理 PDF 附件期间模型配置已更改，请重试");
-        return;
-    }
-
-    while (request->next < request->positions.size()) {
-        const auto [messageIndex, partIndex] = request->positions.at(request->next);
-        const auto message = request->messages.at(messageIndex).toObject();
-        const auto ref = message["content"].toArray().at(partIndex).toObject();
-        const QString path = ref["path"].toString();
-        QString error = std::exchange(request->uploadError, {});
-        QString fileId = std::exchange(request->uploadedId, {});
-        QJsonObject wirePart;
-
-        if (request->transport == PdfTransport::Unsupported) {
-            error = kPdfUnsupported;
-        } else if (request->transport == PdfTransport::Inline) {
-            const qint64 remaining = kMaxPdfBytes - request->inlineBytes;
-            const QByteArray bytes = QFileInfo(path).size() <= remaining ? readPdf(path, error) : QByteArray();
-            if (error.isEmpty() && (bytes.isEmpty() || bytes.size() > remaining))
-                error = QStringLiteral("PDF 附件总大小超出单次请求上限（9 MiB）");
-            if (error.isEmpty()) {
-                QString name = QFileInfo(ref["filename"].toString()).fileName();
-                if (!isPdfName(name)) name = QStringLiteral("document.pdf");
-                const auto data = QStringLiteral("data:application/pdf;base64,") + QString::fromLatin1(bytes.toBase64());
-                wirePart = {{"type", "file"}, {"file", QJsonObject{{"filename", name}, {"file_data", data}}}};
-                request->inlineBytes += bytes.size();
-            }
-        } else if (request->deepseekCount >= kMaxDeepSeekPdfCount) {
-            error = QStringLiteral("DeepSeek 单次请求最多引用 20 个 PDF");
-        } else if (error.isEmpty()) {
-            if (fileId.isEmpty()) {
-                const QByteArray bytes = readPdf(path, error);
-                if (error.isEmpty()) {
-                    QCryptographicHash hash(QCryptographicHash::Sha256);
-                    hash.addData(request->apiKey.toUtf8());
-                    hash.addData("\0", 1);
-                    hash.addData(bytes);
-                    const QByteArray cacheKey = hash.result();
-                    const auto cached = m_parsedPdfs.constFind(cacheKey);
-                    const qint64 now = QDateTime::currentSecsSinceEpoch();
-                    if (cached != m_parsedPdfs.cend() && !cached->id.isEmpty() && cached->expiresAt > now + 60) {
-                        fileId = cached->id;
-                    } else if (messageIndex != request->latestUser && cached != m_parsedPdfs.cend()
-                               && cached->id.isEmpty() && cached->expiresAt > now) {
-                        error = QStringLiteral("历史中的 DeepSeek PDF 解析失败");
-                    } else if (request->uploads >= kMaxDeepSeekUploads
-                               || request->uploadedBytes + bytes.size() > kMaxDeepSeekUploadBytes) {
-                        error = QStringLiteral("DeepSeek PDF 超出本次上传上限（8 个文件，合计 18 MiB）");
-                    } else {
-                        ++request->uploads;
-                        request->uploadedBytes += bytes.size();
-                        uploadDeepSeekPdf(request, path, bytes, cacheKey);
-                        return;
-                    }
-                }
-            }
-            if (!fileId.isEmpty()) {
-                const QJsonObject file{{"file_id", fileId}};
-                // DeepSeek Chat Completions uses a top-level file_id. Responses
-                // unwraps the intermediate OpenAI file object to an input_file.
-                wirePart = request->protocol == "responses"
-                    ? QJsonObject{{"type", "file"}, {"file", file}}
-                    : QJsonObject{{"type", "file"}, {"file_id", fileId}};
-                ++request->deepseekCount;
-            }
-        }
-
-        if (!error.isEmpty()) {
-            if (messageIndex == request->latestUser) {
-                emit errorOccurred(error);
-                return;
-            }
-            request->omittedOlder = true;
-        }
-        request->replaceCurrent(wirePart);
-    }
-
-    if (request->omittedOlder)
-        showToast("历史中的部分 PDF 附件未发送，请检查模型能力、附件路径或大小");
-    postApiRequest(request->messages, request->seq, request->inlineBytes > 0 || request->deepseekCount > 0);
-}
-
-void ChatBot::uploadDeepSeekPdf(const std::shared_ptr<PdfRequest>& request, const QString& path,
-                               const QByteArray& bytes, const QByteArray& cacheKey) {
-    auto* multipart = new QHttpMultiPart(QHttpMultiPart::FormDataType);
-    auto appendField = [multipart](const QByteArray& name, const QByteArray& value) {
-        QHttpPart field;
-        field.setRawHeader("Content-Disposition", "form-data; name=\"" + name + '"');
-        field.setBody(value);
-        multipart->append(field);
-    };
-    // DeepSeek requires the purpose field first. Limit remote retention to one day.
-    appendField("purpose", "text_recognition");
-    appendField("expires_after[anchor]", "created_at");
-    appendField("expires_after[seconds]", "86400");
-    QHttpPart document;
-    document.setRawHeader("Content-Disposition", "form-data; name=\"file\"; filename=\"document.pdf\"");
-    document.setRawHeader("Content-Type", "application/pdf");
-    document.setBody(bytes);
-    multipart->append(document);
-
-    HttpRequestOptions opts;
-    opts.bearerToken    = request->apiKey.toUtf8();
-    opts.redirectPolicy = QNetworkRequest::ManualRedirectPolicy;
-    opts.timeoutMs      = 250000;
-    const QString filename = QFileInfo(path).fileName();
-    m_httpRunner.postMultipart(
-        this,
-        QUrl(QStringLiteral("https://api.deepseek.com/files")),
-        multipart,
-        opts,
-        [this, request, cacheKey, filename](const HttpResponse& resp) {
-            if (request->seq != m_requestSeq || m_cancelled) return;
-            const int     status = resp.httpStatus;
-            const auto    body   = QJsonDocument::fromJson(resp.body).object();
-            const QString id     = body["id"].toString();
-            if (!m_parsedPdfs.contains(cacheKey) && m_parsedPdfs.size() >= kMaxCachedPdfIds)
-                m_parsedPdfs.erase(m_parsedPdfs.begin());
-            if (resp.error == QNetworkReply::NoError && status >= 200 && status < 300 && id.startsWith("file-api-")) {
-                const qint64 expiresAt      = body["expires_at"].toVariant().toLongLong();
-                const qint64 fallbackExpiry = QDateTime::currentSecsSinceEpoch() + 3600;
-                m_parsedPdfs.insert(cacheKey, {id, expiresAt > 0 ? expiresAt : fallbackExpiry});
-                request->uploadedId = id;
-            } else {
-                // A failed historical document must not cause a paid upload attempt on every turn.
-                m_parsedPdfs.insert(cacheKey, {QString(), QDateTime::currentSecsSinceEpoch() + 3600});
-                QString reason = body["error"].toObject()["message"].toString().left(240);
-                if (reason.isEmpty()) reason = resp.errorString;
-                request->uploadError = QStringLiteral("DeepSeek 无法解析 PDF %1：%2").arg(filename, reason);
-            }
-            resolvePdfAttachments(request);
-        }
-    );
+    PdfAttachmentResolver::RequestSpec spec;
+    spec.messages  = messages;
+    spec.transport = pdfTransport();
+    spec.endpoint  = m_apiEndpoint;
+    spec.model     = m_model;
+    spec.protocol  = m_apiProtocol;
+    spec.apiKey    = m_apiKey;
+    spec.seq       = seq;
+    m_pdfResolver.resolve(this, std::move(spec));
 }
 
 struct ChatBot::ContextRequest {
@@ -2721,32 +1951,13 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
                                 for (auto it = m_toolCallsBuffer.constBegin(); it != m_toolCallsBuffer.constEnd(); ++it)
                                     tcArr.push_back(it.value());
                                 const QString toolCallsJson = QString::fromStdString(tcArr.dump());
-                                MessageData   assistantMsg;
-                                assistantMsg.role          = "assistant";
-                                assistantMsg.content       = sanitizeAnswerText(m_currentStreamBuffer);
-                                assistantMsg.reasoning     = m_currentReasoningBuffer;
-                                assistantMsg.toolCallsJson = toolCallsJson;
-                                attachResponseMetadata(assistantMsg);
-                                currentMessages().append(assistantMsg);
-                                m_sessions[m_currentSessionId].updatedAt =
-                                    QDateTime::currentDateTime().toString(Qt::ISODate);
-                                saveSessions();
-                                emit messagesChanged();
+                                commitAssistantMessage(m_currentStreamBuffer, m_currentReasoningBuffer, toolCallsJson);
                                 dispatchToolCalls(toolCallsJson);
                             } else if (
                                 !m_currentStreamBuffer.isEmpty() || !m_currentReasoningBuffer.isEmpty()
                                 || m_toolTracker.hasStates()
                             ) {
-                                MessageData assistantMsg;
-                                assistantMsg.role      = "assistant";
-                                assistantMsg.content   = sanitizeAnswerText(m_currentStreamBuffer);
-                                assistantMsg.reasoning = m_currentReasoningBuffer;
-                                attachResponseMetadata(assistantMsg);
-                                currentMessages().append(assistantMsg);
-                                m_sessions[m_currentSessionId].updatedAt =
-                                    QDateTime::currentDateTime().toString(Qt::ISODate);
-                                saveSessions();
-                                emit messagesChanged();
+                                commitAssistantMessage(m_currentStreamBuffer, m_currentReasoningBuffer);
                             }
                         }
                         m_currentStreamBuffer.clear();
@@ -2774,7 +1985,11 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
                             if (item["type"].toString().endsWith("_call") && item["type"].toString() != "function_call")
                                 updateServerTool(item, item["status"].toString() == "failed" ? "error" : "done");
                         }
-                        const QVector<MessagePart> generatedImages = persistGeneratedImages(output);
+                        QStringList imgWarnings;
+                        const QVector<MessagePart> generatedImages = mod::chatbot::persistGeneratedImages(
+                            QFileInfo(sessionsFilePath()).absolutePath(), m_currentSessionId, output, &imgWarnings
+                        );
+                        for (const auto& w : imgWarnings) warn("{}", w.toStdString());
                         if (m_currentReasoningBuffer.isEmpty()) {
                             const QString reasoning = responseOutputReasoning(output);
                             if (!reasoning.isEmpty()) appendReasoningChunk(reasoning);
@@ -2797,35 +2012,18 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
                             toolCallsJson = QString::fromStdString(calls.dump());
                         }
                         if (!m_cancelled && !toolCallsJson.isEmpty() && toolCallsJson != "[]") {
-                            MessageData assistantMsg;
-                            assistantMsg.role          = "assistant";
-                            assistantMsg.content       = sanitizeAnswerText(m_currentStreamBuffer);
-                            assistantMsg.reasoning     = m_currentReasoningBuffer;
-                            assistantMsg.toolCallsJson = toolCallsJson;
-                            assistantMsg.parts         = generatedImages;
-                            attachResponseMetadata(assistantMsg);
-                            currentMessages().append(assistantMsg);
-                            m_sessions[m_currentSessionId].updatedAt =
-                                QDateTime::currentDateTime().toString(Qt::ISODate);
-                            saveSessions();
-                            emit messagesChanged();
+                            commitAssistantMessage(
+                                m_currentStreamBuffer, m_currentReasoningBuffer, toolCallsJson, generatedImages
+                            );
                             dispatchToolCalls(toolCallsJson);
                         } else if (
                             !m_cancelled
                             && (!m_currentStreamBuffer.isEmpty() || !m_currentReasoningBuffer.isEmpty()
                                 || m_toolTracker.hasStates())
                         ) {
-                            MessageData assistantMsg;
-                            assistantMsg.role      = "assistant";
-                            assistantMsg.content   = sanitizeAnswerText(m_currentStreamBuffer);
-                            assistantMsg.reasoning = m_currentReasoningBuffer;
-                            assistantMsg.parts     = generatedImages;
-                            attachResponseMetadata(assistantMsg);
-                            currentMessages().append(assistantMsg);
-                            m_sessions[m_currentSessionId].updatedAt =
-                                QDateTime::currentDateTime().toString(Qt::ISODate);
-                            saveSessions();
-                            emit messagesChanged();
+                            commitAssistantMessage(
+                                m_currentStreamBuffer, m_currentReasoningBuffer, QString(), generatedImages
+                            );
                         }
                         if (!generatedImages.isEmpty())
                             emit imageAttachmentsReceived(attachmentVariants(generatedImages));
@@ -2858,34 +2056,12 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                 json tcArr = json::array();
                 for (auto it = m_toolCallsBuffer.constBegin(); it != m_toolCallsBuffer.constEnd(); ++it)
                     tcArr.push_back(it.value());
-                QString     toolCallsJson = QString::fromStdString(tcArr.dump());
-                MessageData assistantMsg;
-                assistantMsg.role = "assistant";
-                if (!m_cancelled) {
-                    assistantMsg.content   = m_currentStreamBuffer;
-                    assistantMsg.reasoning = m_currentReasoningBuffer;
-                }
-                assistantMsg.toolCallsJson = toolCallsJson;
-                if (!m_cancelled) {
-                    attachResponseMetadata(assistantMsg);
-                    currentMessages().append(assistantMsg);
-                    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
-                    saveSessions();
-                    emit messagesChanged();
-                }
+                const QString toolCallsJson = QString::fromStdString(tcArr.dump());
+                if (!m_cancelled)
+                    commitAssistantMessage(m_currentStreamBuffer, m_currentReasoningBuffer, toolCallsJson);
                 dispatchToolCalls(toolCallsJson);
             } else if (!m_currentStreamBuffer.isEmpty() || !m_currentReasoningBuffer.isEmpty() || m_toolTracker.hasStates()) {
-                if (!m_cancelled) {
-                    MessageData assistantMsg;
-                    assistantMsg.role      = "assistant";
-                    assistantMsg.content   = m_currentStreamBuffer;
-                    assistantMsg.reasoning = m_currentReasoningBuffer;
-                    attachResponseMetadata(assistantMsg);
-                    currentMessages().append(assistantMsg);
-                    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
-                    saveSessions();
-                    emit messagesChanged();
-                }
+                if (!m_cancelled) commitAssistantMessage(m_currentStreamBuffer, m_currentReasoningBuffer);
             }
             if (m_serverToolCallActive) {
                 emit toolCallProgress("服务器工具执行未完成", true);
@@ -2927,7 +2103,11 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                     if (item["type"].toString().endsWith("_call") && item["type"].toString() != "function_call")
                         updateServerTool(item, item["status"].toString() == "failed" ? "error" : "done");
                 }
-                const QVector<MessagePart> generatedImages = persistGeneratedImages(output);
+                QStringList imgWarnings;
+                const QVector<MessagePart> generatedImages = mod::chatbot::persistGeneratedImages(
+                    QFileInfo(sessionsFilePath()).absolutePath(), m_currentSessionId, output, &imgWarnings
+                );
+                for (const auto& w : imgWarnings) warn("{}", w.toStdString());
                 const QString              toolCallsJson   = responseOutputToolCalls(output);
                 QString                    content         = responseOutputText(output);
                 QString                    reasoning       = responseOutputReasoning(output);
@@ -2940,28 +2120,10 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                 if (content.isEmpty() && !generatedImages.isEmpty()) content = "已生成图片";
                 if (!m_cancelled && !reasoning.isEmpty()) emit reasoningChunk(reasoning);
                 if (!m_cancelled && !toolCallsJson.isEmpty() && toolCallsJson != "[]") {
-                    MessageData assistantMsg;
-                    assistantMsg.role          = "assistant";
-                    assistantMsg.content       = content;
-                    assistantMsg.reasoning     = reasoning;
-                    assistantMsg.toolCallsJson = toolCallsJson;
-                    assistantMsg.parts         = generatedImages;
-                    attachResponseMetadata(assistantMsg);
-                    currentMessages().append(assistantMsg);
-                    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
-                    saveSessions();
-                    emit messagesChanged();
+                    commitAssistantMessage(content, reasoning, toolCallsJson, generatedImages);
                     dispatchToolCalls(toolCallsJson);
                 } else if (!m_cancelled && (!content.isEmpty() || !reasoning.isEmpty() || m_toolTracker.hasStates())) {
-                    MessageData assistantMsg;
-                    assistantMsg.role      = "assistant";
-                    assistantMsg.content   = content;
-                    assistantMsg.reasoning = reasoning;
-                    assistantMsg.parts     = generatedImages;
-                    attachResponseMetadata(assistantMsg);
-                    currentMessages().append(assistantMsg);
-                    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
-                    saveSessions();
+                    commitAssistantMessage(content, reasoning, QString(), generatedImages, false);
                     completedRound();
                     emit messageReceived(content, true);
                     if (!generatedImages.isEmpty()) emit imageAttachmentsReceived(attachmentVariants(generatedImages));
@@ -3006,33 +2168,13 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
 
             if (message.contains("tool_calls") && message["tool_calls"].isArray()) {
                 QJsonDocument tcDoc(message["tool_calls"].toArray());
-                QString       toolCallsJson = QString(tcDoc.toJson(QJsonDocument::Compact));
-                MessageData   assistantMsg;
-                assistantMsg.role = "assistant";
-                if (!m_cancelled) {
-                    assistantMsg.content   = sanitizeAnswerText(embedded.answer);
-                    assistantMsg.reasoning = reasoning;
-                }
-                assistantMsg.toolCallsJson = toolCallsJson;
-                if (!m_cancelled) {
-                    attachResponseMetadata(assistantMsg);
-                    currentMessages().append(assistantMsg);
-                    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
-                    saveSessions();
-                    emit messagesChanged();
-                }
+                const QString toolCallsJson = QString(tcDoc.toJson(QJsonDocument::Compact));
+                if (!m_cancelled) commitAssistantMessage(embedded.answer, reasoning, toolCallsJson);
                 dispatchToolCalls(toolCallsJson);
             } else if (message.contains("content") && message["content"].isString()) {
                 const QString content = sanitizeAnswerText(embedded.answer);
                 if (!m_cancelled) {
-                    MessageData assistantMsg;
-                    assistantMsg.role      = "assistant";
-                    assistantMsg.content   = content;
-                    assistantMsg.reasoning = reasoning;
-                    attachResponseMetadata(assistantMsg);
-                    currentMessages().append(assistantMsg);
-                    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
-                    saveSessions();
+                    commitAssistantMessage(content, reasoning, QString(), {}, false);
                     if (choice["finish_reason"].toString() == "stop") completedRound();
                     emit messageReceived(content, true);
                     emit messagesChanged();
@@ -3088,7 +2230,8 @@ void ChatBot::editMessage(int index, const QString& newContent) {
 void ChatBot::editMessageWithMedia(int index, const QString& newContent, const QString& mediaParts) {
     QString              parseError;
     bool                 fullReplace = false;
-    QVector<MessagePart> edited      = parseAttachmentParts(mediaParts, &parseError, &fullReplace);
+    QVector<MessagePart> edited =
+        parseAttachmentParts(mediaParts, getCapPdf(), getFileParsingActive(), &parseError, &fullReplace);
     if (!parseError.isEmpty()) {
         emit errorOccurred(parseError);
         return;
@@ -3100,7 +2243,8 @@ void ChatBot::editMessageWithMedia(int index, const QString& newContent, const Q
 void ChatBot::editMessageWithParts(int index, const QString& newContent, const QString& partsJson) {
     QString              parseError;
     bool                 hasNonImageAttachments = false;
-    QVector<MessagePart> edited                 = parseAttachmentParts(partsJson, &parseError, &hasNonImageAttachments);
+    QVector<MessagePart> edited =
+        parseAttachmentParts(partsJson, getCapPdf(), getFileParsingActive(), &parseError, &hasNonImageAttachments);
     Q_UNUSED(hasNonImageAttachments);
     if (!parseError.isEmpty()) {
         emit errorOccurred(parseError);
@@ -3161,31 +2305,15 @@ void ChatBot::applyEditedMessage(
     }
 
     if (hasPdf(parts) && !getCapPdf()) {
-        emit errorOccurred(kPdfUnsupported);
+        emit errorOccurred(pdfUnsupportedMessage());
         return;
     }
 
     // 图片落盘：data URL → 本会话附件目录；只带 localPath 的原样保留。
     const QString attachmentRoot = QFileInfo(sessionsFilePath()).absolutePath();
-    for (auto& part : parts) {
-        if (part.type != "image_url" || !part.url.startsWith("data:", Qt::CaseInsensitive)) continue;
-        QString attachmentError;
-        if (!AttachmentManager::persistImage(attachmentRoot, m_currentSessionId, part, &attachmentError)) {
-            warn("保存图片附件失败: {}", attachmentError.toStdString());
-            part.localPath.clear();
-        }
-        part.url.clear();
-    }
-    parts.erase(
-        std::remove_if(
-            parts.begin(),
-            parts.end(),
-            [](const MessagePart& part) {
-                return part.type == "image_url" && part.url.isEmpty() && part.localPath.isEmpty();
-            }
-        ),
-        parts.end()
-    );
+    QStringList   imageWarnings;
+    persistInlineImages(attachmentRoot, m_currentSessionId, parts, &imageWarnings);
+    for (const auto& w : imageWarnings) warn("{}", w.toStdString());
 
     const bool hadImage =
         std::any_of(parts.cbegin(), parts.cend(), [](const MessagePart& part) { return part.type == "image_url"; });
@@ -3225,13 +2353,7 @@ void ChatBot::applyEditedMessage(
     // 编辑用户消息后重新请求。
     if (msgs[index].role != "user") return;
 
-    QJsonArray  apiMessages;
-    QJsonObject sysMsg;
-    sysMsg["role"]    = "system";
-    sysMsg["content"] = m_defaultPrompt;
-    apiMessages.append(sysMsg);
-    for (const auto& msg : msgs) apiMessages.append(messageToJson(msg));
-    makeApiRequest(apiMessages);
+    makeApiRequest(buildApiMessagesFromHistory());
 }
 
 void ChatBot::truncateHistory(int index) {
@@ -3279,7 +2401,7 @@ void ChatBot::regenerateMessage(int index) {
     }
 
     if (hasPdf(msgs[userMessageIndex].parts) && !getCapPdf()) {
-        emit errorOccurred(kPdfUnsupported);
+        emit errorOccurred(pdfUnsupportedMessage());
         return;
     }
 
@@ -3291,13 +2413,7 @@ void ChatBot::regenerateMessage(int index) {
     // 重新生成会截断后续回答（含生成的图片）→ 清理不再被引用的附件（#21-3）。
     pruneSessionAttachments(m_currentSessionId);
 
-    QJsonArray  apiMessages;
-    QJsonObject sysMsg;
-    sysMsg["role"]    = "system";
-    sysMsg["content"] = m_defaultPrompt;
-    apiMessages.append(sysMsg);
-    for (const auto& msg : msgs) apiMessages.append(messageToJson(msg));
-    makeApiRequest(apiMessages);
+    makeApiRequest(buildApiMessagesFromHistory());
 }
 
 // -----------------------------------------------------------------------
@@ -4515,70 +3631,65 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
         }
     }
     emit toolCallReceived(toolCallsJson);
+    const ToolCallDispatchContext dispatchCtx{
+        m_toolsEnabled,
+        m_capToolCall,
+        searchToolAvailable(),
+        getShellToolEnabled(),
+        shellPolicyConfig(),
+    };
     for (const auto& value : calls) {
         if (m_cancelled) break;
         const auto call     = value.toObject();
         const auto id       = call["id"].toString();
-        const auto fn       = call["function"].toObject();
-        const auto name     = fn["name"].toString();
-        const auto args     = QJsonDocument::fromJson(fn["arguments"].toString().toUtf8());
-        const bool search   = name == "web_search" || name == "tavily_search" || name == "deepseek_search";
-        const bool shell    = name == "shell_exec";
-        const auto argument = args.object().value(search ? "query" : "command");
-        QString    failure;
-        if (invalidIds.contains(id) || !args.isObject() || !argument.isString()
-            || argument.toString().trimmed().isEmpty())
-            failure = "工具调用参数无效或不完整，本次没有执行。";
-        else if (shell && !m_toolsEnabled)
-            failure = "工具调用（Shell）已被用户关闭，本次没有执行。";
-        else if (!(search && searchToolAvailable()) && !(shell && m_capToolCall && getShellToolEnabled()))
-            failure = "工具 " + name + " 当前不可用或未启用，本次没有执行。";
-        // Shell 命令一律先经过结构解析 + 策略判定（off 模式在上面已按“工具不可用”拦截）。
-        mod::shell::Decision shellDecision;
-        if (failure.isEmpty() && shell) {
-            shellDecision = mod::shell::evaluateCommand(argument.toString().toStdString(), shellPolicyConfig());
-            if (!shellDecision.allowed && !shellDecision.needsConfirm) {
-                failure = QString::fromStdString(shellDecision.reason);
+        const auto decision = evaluateToolCallDispatch(dispatchCtx, call, invalidIds.contains(id));
+        switch (decision.action) {
+        case ToolCallDispatchAction::Reject:
+            if (decision.isShell && !decision.shellDecision.reason.empty()) {
                 warn(
                     "Shell 策略拒绝 [{}], mode={}, code={}, reason={}",
-                    id.toStdString(),
+                    decision.id.toStdString(),
                     mod::shell::toolModeName(m_shellExecutor.mode()),
-                    mod::shell::decisionCodeName(shellDecision.code),
-                    shellDecision.reason
+                    mod::shell::decisionCodeName(decision.shellDecision.code),
+                    decision.shellDecision.reason
                 );
             }
-        }
-        if (!failure.isEmpty()) {
-            updateTool(id, "error", failure, failure);
-            submitToolResultBatched(id, name, failure);
-            if (shell) emit shellCommandFinished(id, false, failure, fn["arguments"].toString());
-        } else if (search) {
-            executeWebSearch(id, argument.toString());
-        } else if (shellDecision.needsConfirm) {
+            updateTool(decision.id, "error", decision.failure, decision.failure);
+            submitToolResultBatched(decision.id, decision.name, decision.failure);
+            if (decision.isShell)
+                emit shellCommandFinished(decision.id, false, decision.failure, decision.rawArguments);
+            break;
+        case ToolCallDispatchAction::WebSearch:
+            executeWebSearch(decision.id, decision.argument);
+            break;
+        case ToolCallDispatchAction::ShellConfirm:
             // 只有 confirm 模式逐条询问；其余开启模式直接执行或拒绝。
-            m_shellExecutor.addPending(id, argument.toString());
-        } else {
+            m_shellExecutor.addPending(decision.id, decision.argument);
+            break;
+        case ToolCallDispatchAction::ShellAutoEnqueue: {
             // 无需逐条确认：策略放行后入队，仍受并发/超时/输出/取消约束。
             updateTool(
-                id,
+                decision.id,
                 "pending",
-                "自动执行（" + getShellMode() + "）：" + QString::fromStdString(shellDecision.summary),
-                argument.toString()
+                "自动执行（" + getShellMode() + "）：" + QString::fromStdString(decision.shellDecision.summary),
+                decision.argument
             );
             QueuedShellExec request;
-            request.toolCallId = id;
-            request.command    = argument.toString();
+            request.toolCallId = decision.id;
+            request.command    = decision.argument;
             request.sessionId  = m_currentSessionId;
             request.batchId    = m_responseMessageId;
             request.requestSeq = m_requestSeq;
             request.automatic  = true;
             info(
                 "Shell automatic 放行 [{}], code={}, summary={}",
-                id.toStdString(),
-                mod::shell::decisionCodeName(shellDecision.code),
-                shellDecision.summary
+                decision.id.toStdString(),
+                mod::shell::decisionCodeName(decision.shellDecision.code),
+                decision.shellDecision.summary
             );
             m_shellExecutor.enqueue(request);
+            break;
+        }
         }
     }
     // All unavailable calls still have results and a visible terminal state.

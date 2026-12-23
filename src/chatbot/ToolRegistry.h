@@ -4,6 +4,7 @@
 
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QString>
 
 namespace mod::chatbot {
 
@@ -22,7 +23,38 @@ struct ToolRegistryOptions {
     mod::shell::ToolMode shellMode           = mod::shell::ToolMode::Off;
 };
 
-QJsonArray buildToolDefinitions(const ToolRegistryOptions& options);
-void       injectToolDefinitions(QJsonObject& requestBody, const ToolRegistryOptions& options);
+struct ToolCallDispatchContext {
+    bool                     toolsEnabled        = true;
+    bool                     capToolCall         = false;
+    bool                     searchToolAvailable = false;
+    bool                     shellToolEnabled    = false;
+    mod::shell::PolicyConfig shellPolicy;
+};
+
+enum class ToolCallDispatchAction {
+    Reject,
+    WebSearch,
+    ShellConfirm,
+    ShellAutoEnqueue,
+};
+
+struct ToolCallDispatchDecision {
+    ToolCallDispatchAction action = ToolCallDispatchAction::Reject;
+    QString                id;
+    QString                name;
+    QString                rawArguments;
+    QString                argument;
+    QString                failure;
+    bool                   isShell = false;
+    mod::shell::Decision   shellDecision;
+};
+
+QJsonArray               buildToolDefinitions(const ToolRegistryOptions& options);
+void                     injectToolDefinitions(QJsonObject& requestBody, const ToolRegistryOptions& options);
+ToolCallDispatchDecision evaluateToolCallDispatch(
+    const ToolCallDispatchContext& ctx,
+    const QJsonObject&             call,
+    bool                           idWasInvalid
+);
 
 } // namespace mod::chatbot

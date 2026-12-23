@@ -133,6 +133,8 @@ jobs:
           python3 scripts/check_context_and_prefix.py
           python3 scripts/check_usage_tracker.py
           python3 scripts/check_request_builder.py
+          python3 scripts/check_attachment_pipeline.py
+          python3 scripts/check_pdf_resolver.py
           python3 scripts/check_tool_registry.py
           python3 scripts/check_tool_call_tracker.py
 
@@ -253,6 +255,7 @@ jobs:
           python3 scripts/check_model_config.py
           python3 scripts/check_model_catalog.py
           python3 scripts/check_web_search.py
+          python3 scripts/check_vision_proxy.py
           python3 scripts/check_shell_executor.py
 
       - name: 编译 PenMods

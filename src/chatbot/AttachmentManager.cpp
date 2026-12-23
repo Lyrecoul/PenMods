@@ -2,7 +2,7 @@
 
 #include "chatbot/AttachmentManager.h"
 
-#include "chatbot/Backend.h"
+#include "chatbot/SessionData.h"
 
 #include <QCache>
 #include <QCoreApplication>

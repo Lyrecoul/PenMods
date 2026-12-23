@@ -208,6 +208,106 @@ bool isPlaceholderSessionTitle(const QString& title) {
     return title.isEmpty() || title.startsWith(QStringLiteral("新对话")) || title == QStringLiteral("未命名对话");
 }
 
+QJsonObject serializeMessageToJson(const MessageData& msg, const MessageSerializeOptions& opts) {
+    QJsonObject obj;
+    obj[QLatin1String("role")] = msg.role;
+
+    if (msg.role == QLatin1String("tool")) {
+        obj[QLatin1String("tool_call_id")] = msg.toolCallId.trimmed();
+        obj[QLatin1String("content")]      = normalizedToolContent(QJsonValue(msg.content), nullptr);
+        return obj;
+    }
+
+    if (!msg.toolCallsJson.isEmpty()) {
+        const QJsonDocument tcDoc = QJsonDocument::fromJson(msg.toolCallsJson.toUtf8());
+        if (tcDoc.isArray()) {
+            int              repaired = 0;
+            const QJsonArray calls    = normalizedToolCalls(tcDoc.array(), &repaired);
+            if (!calls.isEmpty()) obj[QLatin1String("tool_calls")] = calls;
+        }
+    }
+
+    if (msg.isMultimodal() && msg.role == QLatin1String("user")) {
+        QJsonArray contentArr;
+        for (const auto& part : msg.parts) {
+            if (part.type == QLatin1String("file") && part.mimeType != QLatin1String("application/pdf")) continue;
+            if (part.type == QLatin1String("image_url") && !opts.capVision) continue;
+            if (part.type == QLatin1String("input_audio") && !opts.capAudio) continue;
+            QJsonObject p;
+            p[QLatin1String("type")] = part.type;
+            if (part.type == QLatin1String("text")) {
+                p[QLatin1String("text")] = part.text;
+            } else if (part.type == QLatin1String("file")) {
+                p = QJsonObject{
+                    {"type",     "penmods_pdf"},
+                    {"path",     part.localPath},
+                    {"filename", part.name     },
+                };
+            } else if (part.type == QLatin1String("image_url")) {
+                const QString url = opts.resolveImageUrl ? opts.resolveImageUrl(part) : part.url;
+                if (url.isEmpty()) continue;
+                p[QLatin1String("image_url")] = QJsonObject{{"url", url}};
+            } else if (part.type == QLatin1String("input_audio")) {
+                p[QLatin1String("input_audio")] = QJsonObject{{"data", part.data}, {"format", part.format}};
+            }
+            contentArr.append(p);
+        }
+        obj[QLatin1String("content")] = contentArr.isEmpty() ? QJsonValue(msg.content) : QJsonValue(contentArr);
+    } else {
+        obj[QLatin1String("content")] = msg.content;
+    }
+
+    return obj;
+}
+
+QJsonArray buildApiMessages(
+    const QVector<MessageData>&    history,
+    const QString&                 systemPrompt,
+    const MessageSerializeOptions& opts,
+    const QString&                 userText,
+    const QVector<MessagePart>&    userParts
+) {
+    QJsonArray messages;
+    messages.append(QJsonObject{{"role", "system"}, {"content", systemPrompt}});
+
+    for (const auto& msg : history) {
+        if (msg.role == QLatin1String("assistant") && msg.content.isEmpty() && msg.toolCallsJson.isEmpty()
+            && msg.parts.isEmpty())
+            continue;
+        messages.append(serializeMessageToJson(msg, opts));
+    }
+
+    MessageData userMsg;
+    userMsg.role  = QStringLiteral("user");
+    userMsg.parts = userParts;
+    if (userParts.isEmpty()) {
+        userMsg.content = userText;
+    } else if (!userText.isEmpty()) {
+        MessagePart textPart;
+        textPart.type = QStringLiteral("text");
+        textPart.text = userText;
+        userMsg.parts.prepend(textPart);
+    }
+    messages.append(serializeMessageToJson(userMsg, opts));
+    return messages;
+}
+
+QJsonArray buildApiMessagesFromHistory(
+    const QVector<MessageData>&    history,
+    const QString&                 systemPrompt,
+    const MessageSerializeOptions& opts
+) {
+    QJsonArray apiMessages;
+    apiMessages.append(QJsonObject{{"role", "system"}, {"content", systemPrompt}});
+    for (const auto& msg : history) {
+        if (msg.role == QLatin1String("assistant") && msg.content.isEmpty() && msg.toolCallsJson.isEmpty()
+            && msg.parts.isEmpty())
+            continue;
+        apiMessages.append(serializeMessageToJson(msg, opts));
+    }
+    return apiMessages;
+}
+
 QJsonArray messagesToResponsesInput(const QJsonArray& messages) {
     QJsonArray input;
     for (const QJsonValue& value : messages) {

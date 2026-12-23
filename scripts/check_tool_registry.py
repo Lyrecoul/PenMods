@@ -157,6 +157,63 @@ void testShellModesAndGating() {
                .value("description").toString().contains("UID 65533"));
 }
 
+void testEvaluateToolCallDispatch() {
+    auto makeCall = [](const QString& id, const QString& name, const QString& args) {
+        return QJsonObject{
+            {"id", id},
+            {"type", "function"},
+            {"function", QJsonObject{{"name", name}, {"arguments", args}}},
+        };
+    };
+
+    ToolCallDispatchContext ctx;
+    ctx.toolsEnabled = true;
+    ctx.capToolCall = true;
+    ctx.searchToolAvailable = true;
+    ctx.shellToolEnabled = true;
+    ctx.shellPolicy.mode = ToolMode::Confirm;
+
+    // Invalid ID / malformed JSON / empty arg
+    assert(evaluateToolCallDispatch(ctx, makeCall("c1", "web_search", R"({"query":"x"})"), true).action ==
+           ToolCallDispatchAction::Reject);
+    assert(evaluateToolCallDispatch(ctx, makeCall("c1", "web_search", "bad"), false).action ==
+           ToolCallDispatchAction::Reject);
+    assert(evaluateToolCallDispatch(ctx, makeCall("c1", "web_search", R"({"query":"   "})"), false).action ==
+           ToolCallDispatchAction::Reject);
+
+    // toolsEnabled=false blocks shell_exec but allows web_search
+    ctx.toolsEnabled = false;
+    assert(evaluateToolCallDispatch(ctx, makeCall("c1", "web_search", R"({"query":"news"})"), false).action ==
+           ToolCallDispatchAction::WebSearch);
+    const auto shellOff = evaluateToolCallDispatch(ctx, makeCall("c2", "shell_exec", R"({"command":"ls"})"), false);
+    assert(shellOff.action == ToolCallDispatchAction::Reject && shellOff.isShell && shellOff.failure.contains("已被用户关闭"));
+
+    // Disabled search / shell
+    ctx.toolsEnabled = true;
+    ctx.searchToolAvailable = false;
+    assert(evaluateToolCallDispatch(ctx, makeCall("c1", "web_search", R"({"query":"news"})"), false).action ==
+           ToolCallDispatchAction::Reject);
+    ctx.shellToolEnabled = false;
+    assert(evaluateToolCallDispatch(ctx, makeCall("c2", "shell_exec", R"({"command":"ls"})"), false).action ==
+           ToolCallDispatchAction::Reject);
+
+    // Confirm mode asks user
+    ctx.shellToolEnabled = true;
+    ctx.shellPolicy.mode = ToolMode::Confirm;
+    assert(evaluateToolCallDispatch(ctx, makeCall("c2", "shell_exec", R"({"command":"ls"})"), false).action ==
+           ToolCallDispatchAction::ShellConfirm);
+
+    // Automatic mode rejects arbitrary command
+    ctx.shellPolicy.mode = ToolMode::Automatic;
+    assert(evaluateToolCallDispatch(ctx, makeCall("c2", "shell_exec", R"({"command":"rm -rf /tmp/x"})"), false).action ==
+           ToolCallDispatchAction::Reject);
+
+    // Full mode auto-enqueues
+    ctx.shellPolicy.mode = ToolMode::Full;
+    assert(evaluateToolCallDispatch(ctx, makeCall("c2", "shell_exec", R"({"command":"ls"})"), false).action ==
+           ToolCallDispatchAction::ShellAutoEnqueue);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -166,6 +223,7 @@ int main(int argc, char** argv) {
     testResponsesApiFormat();
     testDeepSeekAdapterMutualExclusionAndAnthropicNames();
     testShellModesAndGating();
+    testEvaluateToolCallDispatch();
     std::cout << "check_tool_registry: PASS\n";
     return 0;
 }

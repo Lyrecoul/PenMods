@@ -30,9 +30,11 @@
 #include <nlohmann/json.hpp>
 using json = nlohmann::json;
 
+#include "chatbot/AttachmentPipeline.h"
 #include "chatbot/ContextBudget.h"
 #include "chatbot/HttpRequestRunner.h"
 #include "chatbot/ModelCatalog.h"
+#include "chatbot/PdfAttachmentResolver.h"
 #include "chatbot/PromptPrefix.h"
 #include "chatbot/RequestBuilder.h"
 #include "chatbot/SessionData.h"
@@ -42,6 +44,7 @@ using json = nlohmann::json;
 #include "chatbot/ToolCallTracker.h"
 #include "chatbot/ToolRegistry.h"
 #include "chatbot/UsageTracker.h"
+#include "chatbot/VisionProxyClient.h"
 #include "chatbot/WebSearchService.h"
 #include "common/service/Logger.h"
 #include "shell/ShellCommandPolicy.h"
@@ -424,6 +427,13 @@ private:
     void finishOutstandingTools(const QString& state, const QString& reason);
     void updateServerTool(const QJsonObject& item, const QString& state);
     void attachResponseMetadata(MessageData& message) const;
+    void commitAssistantMessage(
+        const QString&              content,
+        const QString&              reasoning,
+        const QString&              toolCallsJson = QString(),
+        const QVector<MessagePart>& parts         = {},
+        bool                        emitChanged   = true
+    );
     void persistPartialResponse();
 
     QString m_apiKey;
@@ -505,18 +515,10 @@ private:
         const QVector<MessagePart>& userParts = {}
     );
 
-    void       makeApiRequest(const QJsonArray& messages);
-    struct ParsedPdf {
-        QString id;
-        qint64 expiresAt;
-    };
-    QHash<QByteArray, ParsedPdf> m_parsedPdfs;
-    PdfTransport pdfTransport() const;
-    struct PdfRequest;
-    void resolvePdfAttachments(const std::shared_ptr<PdfRequest>& request);
-    void uploadDeepSeekPdf(const std::shared_ptr<PdfRequest>& request, const QString& path,
-                           const QByteArray& bytes, const QByteArray& cacheKey);
-    void postApiRequest(const QJsonArray& messages, int seq, bool hasPdf);
+    void                  makeApiRequest(const QJsonArray& messages);
+    PdfTransport          pdfTransport() const;
+    PdfAttachmentResolver m_pdfResolver;
+    void                  postApiRequest(const QJsonArray& messages, int seq, bool hasPdf);
     struct ContextRequest;
     void requestContextSummary(const std::shared_ptr<ContextRequest>& request);
     void handleContextSummaryFailure(const ContextRequest& request);
@@ -625,27 +627,15 @@ private:
     // 落库/渲染前的正文清洗：仅在 DeepSeek 联网适配生效时剥掉内联引用角标
     QString sanitizeAnswerText(const QString& text) const;
     void    injectToolDefinitions(QJsonObject& requestBody);
-    QVector<MessagePart> persistGeneratedImages(const QJsonArray& output);
-    // 视觉代理路径专用：原图落盘成会话附件（仅本地查看，不发给主模型）
-    QVector<MessagePart> persistUserImages(const QVector<MessagePart>& parts, const QString& sessionId);
-    QVariantList         attachmentVariants(const QVector<MessagePart>& parts) const;
-
-    // #21-3 多附件：解析 mediaParts JSON（image_url/file/input_audio），校验类型/大小并按内容去重。
-    // 返回空 + error 非空 = 拒绝（调用方 emit errorOccurred 后 return）。
-    // hasReplacementAttachments = JSON 里带 file/input_audio 条目（编辑时走“附件全量替换”）。
-    QVector<MessagePart>
-    parseAttachmentParts(const QString& mediaParts, QString* error, bool* hasReplacementAttachments) const;
-    // 收集一个会话所有消息 parts 里引用的附件绝对路径（用于删除消息后的孤儿清理）。
-    QSet<QString> referencedAttachmentPaths(const SessionData& session) const;
     // editMessageWithMedia / editMessageWithParts 共用：落盘图片、重建 parts、写历史并重新请求。
     void
     applyEditedMessage(int index, const QString& newContent, const QVector<MessagePart>& editedParts, bool fullReplace);
     // 删除该会话 attachments 目录里不再被引用的附件文件。
     void pruneSessionAttachments(const QString& sessionId);
     // 后台预热历史图片 data URL 缓存（避免构造请求时在 UI 线程读盘 + base64）。
-    void                 warmAttachmentCache(const SessionData& session);
-    void                 dispatchToolCalls(const QString& toolCallsJson);
-    void                 executeWebSearch(const QString& toolCallId, const QString& query);
+    void warmAttachmentCache(const SessionData& session);
+    void dispatchToolCalls(const QString& toolCallsJson);
+    void executeWebSearch(const QString& toolCallId, const QString& query);
 
     // Shell tool
     ShellToolExecutor m_shellExecutor;
@@ -669,6 +659,8 @@ private:
     void submitToolResultBatched(const QString& toolCallId, const QString& toolName, const QString& result);
     void tryFlushToolBatch();
     void resolvePendingToolCalls(const QString& reason);
+
+    VisionProxyClient m_visionProxy;
 
     void callVisionProxy(
         const QString&              message,

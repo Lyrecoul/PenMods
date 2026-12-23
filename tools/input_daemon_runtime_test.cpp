@@ -59,6 +59,7 @@ bool    BatteryInfo::isOnExternalPower() const { return false; }
 uint32  BatteryInfo::getAutoSuspendDuration() const { return 300; }
 void    BatteryInfo::update() {}
 QString BatteryInfo::getStatus() const { return {}; }
+QString BatteryInfo::powerSupplySnapshot() const { return {}; }
 QString BatteryInfo::getVoltage() const { return {}; }
 QString BatteryInfo::getTemperature() const { return {}; }
 QString BatteryInfo::getHealth() const { return {}; }
@@ -238,8 +239,10 @@ int main(int argc, char** argv) {
         QDir().mkpath(kRoot + "/sys/bus/i2c/drivers/ft3427_ts");
         put(bind, {});
         put(kRoot + "/sys/bus/i2c/devices/1-0038/name", "ft3427_ts\n");
+        const auto installed = get(effective);
         daemon.reset();
         settle();
+        check(get(effective) == installed, "degraded start rewrote the installed configuration");
         check(get(effective).contains("platform-adc-keys-event"), "degraded config dropped unrelated listeners");
         check(
             get(effective).contains("platform-ff190000.i2c-event"),
@@ -274,7 +277,6 @@ int main(int argc, char** argv) {
         );
         const int before = daemonStops;
         screen.onScreenOff();
-        settle();
         screen.onScreenOn();
         settle();
         check(daemonStops > before, "degraded screen-on kept the exhausted idle ladder");

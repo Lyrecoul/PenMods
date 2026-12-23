@@ -47,8 +47,8 @@ QString explicitCjkFont() {
 
 QString explicitCjkFontDir() {
     for (const auto& dir : {QStringLiteral("/userdisk/PenMods"), QStringLiteral("/userdata/PenMods")}) {
-        QDir().mkpath(dir);
-        if (QFileInfo(dir).isWritable()) return dir;
+        const auto cache = dir + QStringLiteral("/mathjax-font-cache");
+        if (QDir().mkpath(cache) && QFileInfo(cache).isWritable()) return cache;
     }
     return {};
 }
@@ -292,12 +292,14 @@ void MathServerRuntime::drive() {
     process->setWorkingDirectory(QFileInfo(selected).absolutePath());
     {
         auto env = QProcessEnvironment::systemEnvironment();
-        if (env.value(QStringLiteral("MATHJAX_FONT")).isEmpty()) {
+        if (env.value(QStringLiteral("MATHJAX_FONT")).isEmpty()
+            && !QFileInfo(QStringLiteral("/userdata/PenMods/wqy-microhei.ttc")).isReadable()
+            && !QFileInfo(QStringLiteral("/userdisk/PenMods/wqy-microhei.ttc")).isReadable()) {
             const auto font = explicitCjkFont();
-            if (!font.isEmpty()) {
+            const auto fontDir = font.isEmpty() ? QString() : explicitCjkFontDir();
+            if (!fontDir.isEmpty()) {
                 env.insert(QStringLiteral("MATHJAX_FONT"), font);
-                const auto fontDir = explicitCjkFontDir();
-                if (!fontDir.isEmpty()) env.insert(QStringLiteral("MATHJAX_FONT_DIR"), fontDir);
+                env.insert(QStringLiteral("MATHJAX_FONT_DIR"), fontDir);
                 qInfo().noquote() << "[MathServer] using explicit CJK font:" << font << "dir=" << fontDir;
             }
         }

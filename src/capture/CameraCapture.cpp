@@ -583,9 +583,13 @@ void CameraCapture::onScanComplete(int pass) {
     // 上一轮扫描已经结束，all_result 里仍留着它的最后几行。下一次 OCR_capture 进入时
     // 抓到的就是这些旧行；只跳过这一次的进入抓图，避免旧文本混入新结果。
     mSkipNextEntryCapture.store(true, std::memory_order_relaxed);
-    if (!mCaptureEnabled) return;
-    // 只有逐行图和最终 all_result 都没拿到时，才退回使用手势结束时的单张图。
     const bool ocrEndEnabled = ocrEnabled && !lineImagesReady && !finalImageReady;
+    if (!mCaptureEnabled && !ocrEndEnabled) {
+        ScanResult skipped;
+        skipped.suppressOutput = true;
+        postScanResult(seq, skipped);
+        return;
+    }
     QElapsedTimer captureTimer;
     captureTimer.start();
 
@@ -897,6 +901,7 @@ void CameraCapture::emitScanResult(quint64 seq, const ScanResult& result) {
         const auto ordered = it.value();
         mPendingScanResults.erase(it);
         ++mNextScanEmit;
+        if (ordered.suppressOutput) continue;
         if (!ordered.error.isEmpty()) {
             spdlog::warn("[CameraCapture] onScanComplete: {}", ordered.error.toStdString());
             if (mCaptureEnabled.load(std::memory_order_relaxed)) emit captureFailed(ordered.error);

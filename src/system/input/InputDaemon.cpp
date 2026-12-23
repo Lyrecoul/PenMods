@@ -497,7 +497,6 @@ void InputDaemon::onScreenStateChanged(bool screenOn) {
 }
 
 bool InputDaemon::isUpdating() const { return mUpdateQueued || (mBackend && mBackend->busy()); }
-bool InputDaemon::isDaemonRunning() { return !daemonPids().empty(); }
 std::string InputDaemon::daemonPids() { return mBackend ? mBackend->pids() : std::string{}; }
 
 const InputDaemon::Backend::Config& InputDaemon::Backend::_config() {

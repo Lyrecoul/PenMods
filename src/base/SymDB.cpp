@@ -66,7 +66,6 @@ SymDB::SymDB() : Logger("SymDB") {
             && !name.starts_with("_ZT")     // typeinfo
             && !name.starts_with("_ZSt")    // standard library
             && !name.starts_with("_ZGV")) { // guard variable
-            // warn("sym: {} - {:#x}", name, value);
             mDatabase.insert(H(name.c_str()), value);
         }
     }

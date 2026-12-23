@@ -13,7 +13,6 @@
 #include "Version.h"
 
 #include <QSaveFile>
-#include <set>
 
 namespace fs = std::filesystem;
 

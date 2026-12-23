@@ -118,7 +118,7 @@ void AsrCapture::warmUp() {
     if (!probeCapture(QStringLiteral("没有可用的麦克风"), device, format, reason))
         spdlog::warn("语音识别设备预热失败：{}", reason.toStdString());
     else
-        spdlog::debug("语音识别设备预热完成：{}", device.deviceName().toStdString());
+        spdlog::info("语音识别设备预热完成：{}", device.deviceName().toStdString());
 }
 
 bool AsrCapture::start(QString& reason) {

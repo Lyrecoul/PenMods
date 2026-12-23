@@ -15,9 +15,6 @@
 #include <QSslCertificate>
 #include <QSslConfiguration>
 
-#include <QQmlContext>
-#include <QQuickView>
-
 #include <cerrno>
 #include <cstring>
 #include <mutex>

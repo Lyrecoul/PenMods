@@ -33,10 +33,8 @@ void YPointerInitializer::onBeforeUiCompleted() {
 
     instance<YGlobal>();
     instance<YMediaManager>();
-    // instance<YMediaPlayerManager>();
     instance<YDownloader>();
     instance<YSettingManager>();
-    // instance<YBatteryManager>();
     instance<YUpdateManager>();
     instance<YSoundCenter>();
     instance<YTextBookDb>();

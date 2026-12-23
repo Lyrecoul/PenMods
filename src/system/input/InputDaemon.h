@@ -56,7 +56,6 @@ public:
     bool isUpdating() const;
 
     // Cached process discovery from the worker; never invokes a shell on the GUI.
-    bool        isDaemonRunning();
     std::string daemonPids();
 
 private:

@@ -1156,8 +1156,6 @@ ASound::Config ASound::_getConfig() {
     }
     if (pcba == "Cherry-3566_V0" || pcba == "Kiwi-3566_V0") {
         return {"/etc/asound.conf.VCherry_3566", _getRawConfigure("Cherry_3566")};
-        //} else if (pcba == "Apollo_V0") {
-        //    return {"/etc/asound.conf.VApollo",asound_Apollo};
     }
     if (pcba == "Exam_V0") {
         return {"/etc/asound.conf.VExam", _getRawConfigure("Exam")};

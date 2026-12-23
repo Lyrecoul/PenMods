@@ -147,9 +147,6 @@ public:
     bool             shutdownAfterPlaylist() const { return mShutdownAfterPlaylist; }
     void             setShutdownAfterPlaylist(bool enabled);
 
-    /// 清理当前临时软链接
-    void cleanupTempSymlinks();
-
 signals:
     void lyricsChanged();
     void onlineLyricsChanged();

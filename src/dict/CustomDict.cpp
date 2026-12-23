@@ -457,7 +457,7 @@ PEN_HOOK(
             int custom = CustomDict::dictTypeId();
             origin(self, key, payload, &custom);
             g_injectedCustom = true;
-            spdlog::debug("[CustomDict] injected custom section ({} bytes)", payload.size());
+            spdlog::info("[CustomDict] injected custom section ({} bytes)", payload.size());
         }
     }
     origin(self, key, content, type);

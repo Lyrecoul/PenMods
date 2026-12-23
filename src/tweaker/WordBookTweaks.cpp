@@ -32,14 +32,11 @@ WordBookTweaks::WordBookTweaks() {
     mPhraseTab       = mCfg["phrase_tab"];
     mNoCaseSensitive = mCfg["nocase_sensitive"];
 
-    // No Case Sensitive
     connect(&Event::getInstance(), &Event::beforeDatabasePrepareAsyncQuery, [this](QString& query) {
-        // for no-case-sensitive;
         if (getNoCaseSensitive()) {
             query.replace("word = (:word)", "word = (:word) COLLATE NOCASE");
         }
 
-        // for tab-type phrase, fix wordCount;
         if (query.startsWith("SELECT count(*) FROM table_wordbook") && getPhraseTab()) {
             auto tabType =
                 PEN_CALL(uint32, "_ZNK16YWordBookManager7tabTypeEv", void*)(YPointer<YWordBookManager>::getInstance());

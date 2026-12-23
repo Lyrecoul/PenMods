@@ -228,13 +228,13 @@ void MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file, bool showPlayerU
             bestMatch = i.absoluteFilePath();
         }
     }
-    if (bestScore >= 0.35 && !bestMatch.isEmpty()) {
+    if (!bestMatch.isEmpty()) {
         entity->mLrcFile = bestMatch;
         hasLrc           = true;
     }
     PEN_CALL(void*, "_ZN13YMediaManager9playAudioERK18YColumnMediaEntityb", void*, YColumnMediaEntity*, bool)
     (YPointer<YMediaManager>::getInstance(), entity, true);
-    loadLyrics(bestScore >= 0.35 ? bestMatch : QString());
+    loadLyrics(bestMatch);
     // 只有用户主动选曲才把播放页调到前台 —— 宿主也是这个约定（音频页列表选曲后由 QML
     // YYoudaoAudioPageColumnView.qml 自己调 YGlobal::showAudioPlayer）；曲末自动切曲弹页会打断用户当前页面。
     if (showPlayerUi) {
@@ -358,20 +358,7 @@ void MusicPlayer::_purgeStaleAudioLinks() {
         return;
     }
     for (const auto& sub : root.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
-        QDir dir(root.absoluteFilePath(sub));
-        for (const auto& name : dir.entryList(QDir::Files | QDir::System | QDir::Hidden | QDir::NoDotAndDotDot)) {
-            dir.remove(name);
-        }
-        dir.removeRecursively();
-    }
-}
-
-void MusicPlayer::cleanupTempSymlinks() {
-    if (!mTempAudioLink.isEmpty()) {
-        QFile::remove(mTempAudioLink);
-        debug("Cleaned up temp audio symlink: {}", mTempAudioLink.toStdString());
-        mTempAudioLink.clear();
-        mTempAudioTarget.clear();
+        QDir(root.absoluteFilePath(sub)).removeRecursively();
     }
 }
 

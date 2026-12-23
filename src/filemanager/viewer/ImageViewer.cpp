@@ -48,7 +48,6 @@ QImage WebPImageProvider::requestImage(const QString &id, QSize *size, const QSi
     webp_data.bytes = reinterpret_cast<const uint8_t*>(webpData.constData());
     webp_data.size = webpData.size();
 
-    // 使用 WebPDemux 分析文件头，判断是否为动画
     WebPDemuxer* demux = WebPDemux(&webp_data);
     if (!demux) {
         error("Failed to parse WebP headers (Demux failed): {}", fullPath.toStdString());
@@ -75,13 +74,9 @@ QImage WebPImageProvider::requestImage(const QString &id, QSize *size, const QSi
                 uint8_t* buf = nullptr;
                 int timestamp = 0;
                 
-                // 获取第一帧
                 if (WebPAnimDecoderGetNext(decoder, &buf, &timestamp)) {
-                    // 深拷贝创建 QImage
                     QImage frame(buf, width, height, width * 4, QImage::Format_RGBA8888);
                     resultImage = frame.copy();
-                    
-                    // debug("Decoded first frame of animation: {}", fullPath.toStdString());
                 } else {
                     error("Failed to get first frame from animation: {}", fullPath.toStdString());
                 }
@@ -98,7 +93,6 @@ QImage WebPImageProvider::requestImage(const QString &id, QSize *size, const QSi
             QImage image(decoded, width, height, width * 4, QImage::Format_RGBA8888);
             resultImage = image.copy();
             WebPFree(decoded);
-            // debug("Decoded static WebP: {}", fullPath.toStdString());
         } else {
             error("Failed to decode static WebP image via WebPDecodeRGBA: {}", fullPath.toStdString());
         }

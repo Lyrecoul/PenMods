@@ -67,8 +67,6 @@ void PluginManager::attachEngineToLoadedPlugins() {
         if (attach) {
             spdlog::info("Attaching engine to plugin: {}", it.key().toStdString());
             attach(m_engine);
-        } else {
-            spdlog::debug("Plugin {} does not export attach_engine(), skipped.", it.key().toStdString());
         }
     }
 }
@@ -238,8 +236,6 @@ bool PluginManager::loadSo(PluginInfo& info) {
             if (attach) {
                 attach(m_engine);
                 spdlog::info("attach_engine() called for {}", info.id.toStdString());
-            } else {
-                spdlog::debug("Plugin {} does not export attach_engine(), skipped.", info.id.toStdString());
             }
         }
 
@@ -478,8 +474,6 @@ static void* querySymbolImpl(const char* symbolName) {
     void* addr = SymDB::getInstance().query(symbolName);
     if (!addr) {
         spdlog::warn("[PluginHookAPI] Symbol not found: {}", symbolName);
-    } else {
-        spdlog::debug("[PluginHookAPI] Found symbol '{}' at {:#x}", symbolName, reinterpret_cast<uint64_t>(addr));
     }
     return addr;
 }
@@ -509,7 +503,6 @@ void PluginManager::initializePluginHookAPI(const QString& id, QLibrary* lib) {
     );
 
     if (!initWithHookApi) {
-        spdlog::debug("Plugin {} does not export init_plugin_with_hook_api(), skipped.", id.toStdString());
         return;
     }
 
@@ -533,7 +526,6 @@ void PluginManager::initializePluginMediaAPI(const QString& id, QLibrary* lib) {
     );
 
     if (!initWithMediaApi) {
-        spdlog::debug("Plugin {} does not export init_plugin_with_media_api(), skipped.", id.toStdString());
         return;
     }
 

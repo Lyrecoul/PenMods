@@ -8,7 +8,6 @@ namespace mod::rime {
 namespace {
 void rimeNotificationHandler(void*, RimeSessionId, const char* type, const char* value) {
     RimeRuntime::notification(type, value);
-    spdlog::debug("Rime notification: {} {}", type ? type : "", value ? value : "");
 }
 } // namespace
 

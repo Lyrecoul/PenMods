@@ -178,14 +178,11 @@ bool AudioRecorder::stop() {
     case QAudio::IOError:
         showToast("从输入设备读取数据时出现错误", "#E9900C");
         return false;
-    // case QAudio::UnderrunError:
-    //    showToast("输入流采样率异常", "#E9900C");
-    //    return false;
     case QAudio::FatalError:
         showToast("输入设备引发无法恢复的错误", "#E9900C");
         return false;
     case QAudio::NoError:
-    case QAudio::UnderrunError: // temp...
+    case QAudio::UnderrunError:
     default:
         showToast("录音保存成功");
         return true;

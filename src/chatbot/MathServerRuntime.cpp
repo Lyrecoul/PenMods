@@ -2,11 +2,13 @@
 #include "MathServerRuntime.h"
 
 #include <QCoreApplication>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QTcpServer>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -15,6 +17,41 @@
 namespace mod::chatbot {
 namespace {
 QString canonical(const QString& path) { return QFileInfo(path).canonicalFilePath(); }
+
+// Prefer one device CJK font over resvg's loadSystemFonts scan. Each Resvg instance
+// rebuilds its font database and walks every font installed on the pen; passing a
+// single explicit font keeps MathJax's math paths and CJK \text{} working without
+// that startup cost on every formula. mathjax-server validates the font with its
+// "汉" ink probe and falls back to system fonts when this file is unusable.
+QString explicitCjkFont() {
+    const QStringList dirs     = {QStringLiteral("/usr/lib/fonts"), QStringLiteral("/usr/share/fonts")};
+    const QStringList patterns = {
+        QStringLiteral("NotoSansSC-Regular.otf"),
+        QStringLiteral("NotoSansSC-*.otf"),
+        QStringLiteral("NotoSansSC-*.ttf"),
+        QStringLiteral("HYQiHei-*.ttf"),
+        QStringLiteral("HYQiHei-*.otf")
+    };
+    for (const auto& dir : dirs) {
+        for (const auto& pattern : patterns) {
+            const auto entries = QDir(dir).entryList(QStringList{pattern}, QDir::Files, QDir::Name);
+            for (const auto& name : entries) {
+                const QString   path = dir + QLatin1Char('/') + name;
+                const QFileInfo info(path);
+                if (info.isReadable() && info.size() > 1024) return path;
+            }
+        }
+    }
+    return {};
+}
+
+QString explicitCjkFontDir() {
+    for (const auto& dir : {QStringLiteral("/userdisk/PenMods"), QStringLiteral("/userdata/PenMods")}) {
+        const auto cache = dir + QStringLiteral("/mathjax-font-cache");
+        if (QDir().mkpath(cache) && QFileInfo(cache).isWritable()) return cache;
+    }
+    return {};
+}
 
 class OwnedMathProcess final : public QProcess {
 public:
@@ -253,6 +290,21 @@ void MathServerRuntime::drive() {
     mStopping     = false;
     process->setProcessChannelMode(QProcess::ForwardedChannels);
     process->setWorkingDirectory(QFileInfo(selected).absolutePath());
+    {
+        auto env = QProcessEnvironment::systemEnvironment();
+        if (env.value(QStringLiteral("MATHJAX_FONT")).isEmpty()
+            && !QFileInfo(QStringLiteral("/userdata/PenMods/wqy-microhei.ttc")).isReadable()
+            && !QFileInfo(QStringLiteral("/userdisk/PenMods/wqy-microhei.ttc")).isReadable()) {
+            const auto font = explicitCjkFont();
+            const auto fontDir = font.isEmpty() ? QString() : explicitCjkFontDir();
+            if (!fontDir.isEmpty()) {
+                env.insert(QStringLiteral("MATHJAX_FONT"), font);
+                env.insert(QStringLiteral("MATHJAX_FONT_DIR"), fontDir);
+                qInfo().noquote() << "[MathServer] using explicit CJK font:" << font << "dir=" << fontDir;
+            }
+        }
+        process->setProcessEnvironment(env);
+    }
     connect(process, &QProcess::started, this, [this, process] {
         if (mProcess == process && !mStopping) state("公式服务进程已启动，等待健康检查");
     });

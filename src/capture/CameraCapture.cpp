@@ -7,8 +7,10 @@
 #include "capture/CameraCapture.h"
 
 #include "common/Event.h"
+#include "tweaker/KeyBoard.h"
 
 #include <QBuffer>
+#include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QImage>
@@ -23,6 +25,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <limits>
+#include <pthread.h>
 #include <spdlog/spdlog.h>
 #include <type_traits>
 #include <utility>
@@ -249,6 +252,156 @@ static bool callYdstitchSaveImg(std::string& outPath) {
     return true;
 }
 
+// 厂商 all_result 保留当前已完成行的完整渲染结果（8UC1，灰度）。OCR_capture 返回时它
+// 常常已经被重置为下一行的空白画布（70x109），所以要在 OCR_capture 进入时抓上一行、
+// 手势结束时抓最终图；读取时用厂商 result_mutex 保护，避免与拼接线程竞争。
+static QImage readYdstitchAllResult() {
+    static auto mutex = static_cast<pthread_mutex_t*>(dlsym(RTLD_DEFAULT, "result_mutex"));
+    bool locked = false;
+    if (mutex) {
+        // 厂商拼接线程只会短暂持有该锁；短暂重试，避免恰好撞上时丢掉一行完整图。
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            if (pthread_mutex_trylock(mutex) == 0) {
+                locked = true;
+                break;
+            }
+            usleep(1000);
+        }
+        if (!locked) return {};
+    }
+    auto unlock = [&]() {
+        if (locked) pthread_mutex_unlock(mutex);
+    };
+    const auto* mat = static_cast<const char*>(dlsym(RTLD_DEFAULT, "all_result"));
+    if (!mat) {
+        unlock();
+        return {};
+    }
+    int    flags = 0, dims = 0, rows = 0, cols = 0;
+    quintptr data = 0;
+    std::memcpy(&flags, mat, sizeof(int));
+    std::memcpy(&dims, mat + 4, sizeof(int));
+    std::memcpy(&rows, mat + 8, sizeof(int));
+    std::memcpy(&cols, mat + 12, sizeof(int));
+    std::memcpy(&data, mat + 16, sizeof(quintptr));
+    if (dims != 2 || rows <= 0 || cols <= 0 || !data) {
+        unlock();
+        return {};
+    }
+    if (qint64(rows) * cols > MaxImagePixels) {
+        unlock();
+        return {};
+    }
+    // flags & 0xFFF: depth=低3位, channels=(bits 3..11)+1。
+    const int depth    = flags & 7;
+    const int channels = ((flags >> 3) & 511) + 1;
+    if (depth != 0 || (channels != 1 && channels != 3) || !(flags & 0x4000)) {
+        unlock();
+        return {};
+    }
+    const QImage::Format format = channels == 1 ? QImage::Format_Grayscale8 : QImage::Format_RGB888;
+    QImage image(reinterpret_cast<const uchar*>(data), cols, rows, cols * channels, format);
+    QImage copy = image.isNull() ? QImage() : image.copy();
+    unlock();
+    return copy;
+}
+
+// all_result 在每行开始时只有 70px 空白画布；要求有一定宽度与墨迹，避免把空白/一行边缘
+// 上传给云端（否则云端会返回 1~2 个字的噪声并把结果拼乱）。
+bool allResultHasText(const QImage& image) {
+    if (image.isNull()) return false;
+    if (image.width() < 100) return false;
+    const QImage gray = image.format() == QImage::Format_Grayscale8
+                            ? image
+                            : image.convertToFormat(QImage::Format_Grayscale8);
+    qint64 total = 0, dark = 0;
+    for (int y = 0; y < gray.height(); y += 2) {
+        const uchar* line = gray.constScanLine(y);
+        for (int x = 0; x < gray.width(); x += 2) {
+            ++total;
+            if (line[x] < 120) ++dark;
+        }
+    }
+    return total > 0 && dark >= 12 && dark * 1000 >= total * 2;
+}
+
+// all_result 实际是一块约两行高的画布（已完成的两行 + 下一行的半截图）。整张上传会让
+// 云端每次复读同样的行，多张叠加后文本重复。按行墨迹投影切成单行，只保留高度接近
+// 完整行的带（丢弃底部半截），这样每个上传请求只识别一行，云端结果就能按行去重。
+QList<QImage> extractYdstitchLineImages(const QImage& image) {
+    QList<QImage> lines;
+    if (image.isNull()) return lines;
+    const QImage gray = image.format() == QImage::Format_Grayscale8
+                            ? image
+                            : image.convertToFormat(QImage::Format_Grayscale8);
+    const int width  = gray.width();
+    const int height = gray.height();
+    if (width <= 0 || height <= 0) return lines;
+
+    QList<int> inkCounts;
+    inkCounts.reserve(height);
+    for (int y = 0; y < height; ++y) {
+        const uchar* row = gray.constScanLine(y);
+        int          count = 0;
+        for (int x = 0; x < width; ++x) {
+            if (row[x] < 140) ++count;
+        }
+        inkCounts.append(count);
+    }
+
+    // 间隙里的压缩噪点远低于整行文字的覆盖率，2.5% 宽度可把两行分开。
+    const int needed = std::max(3, width / 40);
+    QList<QPair<int, int>> bands;
+    int                    start = -1;
+    for (int y = 0; y <= height; ++y) {
+        const bool inked = y < height && inkCounts.at(y) >= needed;
+        if (inked && start < 0) start = y;
+        if (!inked && start >= 0) {
+            bands.append({start, y});
+            start = -1;
+        }
+    }
+    if (bands.isEmpty()) return lines;
+
+    int maxBandHeight = 0;
+    for (const auto& band : bands) {
+        maxBandHeight = std::max(maxBandHeight, band.second - band.first);
+    }
+    const int minBandHeight = std::max(16, maxBandHeight * 55 / 100);
+    for (const auto& band : bands) {
+        if (band.second - band.first < minBandHeight) continue; // 底部未扫完的那一行
+        int minX = width, maxX = -1;
+        for (int y = band.first; y < band.second; ++y) {
+            const uchar* row = gray.constScanLine(y);
+            for (int x = 0; x < width; ++x) {
+                if (row[x] < 140) {
+                    minX = std::min(minX, x);
+                    maxX = std::max(maxX, x);
+                }
+            }
+        }
+        if (maxX < minX) continue;
+        const int  padX = 6, padY = 3;
+        const QRect rect(
+            std::max(0, minX - padX),
+            std::max(0, band.first - padY),
+            std::min(width, maxX + 1 + padX) - std::max(0, minX - padX),
+            std::min(height, band.second + padY) - std::max(0, band.first - padY)
+        );
+        if (rect.width() < 100 || rect.height() <= 0) continue;
+        lines.append(gray.copy(rect));
+    }
+    return lines;
+}
+
+QByteArray lineImageHash(const QImage& image) {
+    QImage gray = image.format() == QImage::Format_Grayscale8
+                      ? image
+                      : image.convertToFormat(QImage::Format_Grayscale8);
+    QByteArray bytes(reinterpret_cast<const char*>(gray.constBits()), gray.sizeInBytes());
+    return QCryptographicHash::hash(bytes, QCryptographicHash::Sha1);
+}
+
 // ── CameraCapture ──────────────────────────────────────────────────
 
 CameraCapture::CameraCapture() {
@@ -275,6 +428,7 @@ CameraCapture::CameraCapture() {
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         context->setContextProperty("cameraCapture", this);
     });
+
 }
 
 bool CameraCapture::isCaptureEnabled() const { return mCaptureEnabled; }
@@ -284,6 +438,10 @@ void CameraCapture::setCaptureEnabled(bool val) {
         emit captureEnabledChanged();
     }
 }
+
+void CameraCapture::setScanOcrCaptureEnabled(bool val) { mScanOcrCaptureEnabled = val; }
+
+bool CameraCapture::isScanOcrCaptureEnabled() const { return mScanOcrCaptureEnabled; }
 
 QString CameraCapture::defaultStitchDirection() const {
     return mCfg.value("default_stitch_direction", std::string("vertical")) == "horizontal" ? "horizontal" : "vertical";
@@ -307,8 +465,18 @@ void CameraCapture::setDefaultCropMode(const QString& mode) {
     emit defaultsChanged();
 }
 
-void CameraCapture::onScanComplete() {
-    if (!mCaptureEnabled) {
+void CameraCapture::onScanComplete(int pass) {
+    const bool ocrEnabled = mScanOcrCaptureEnabled.load(std::memory_order_relaxed);
+    QList<LineImage> lineImages;
+    {
+        QMutexLocker locker(&mLinesMutex);
+        if (!ocrEnabled) {
+            mLineImages.clear();
+        }
+        lineImages = ocrEnabled ? mLineImages : QList<LineImage>{};
+        if (ocrEnabled) mLineImages.clear();
+    }
+    if (!mCaptureEnabled && !ocrEnabled) {
         return;
     }
 
@@ -316,6 +484,112 @@ void CameraCapture::onScanComplete() {
     // captureFailed are then emitted in exactly the order the scans happened, even though
     // most of the work now runs on the scan worker (the old code emitted inline, in order).
     const quint64 seq = mScanSeq++;
+    // 多行手势内每次 OCR_capture 已经把 all_result 切成若干单行图；这里把它们作为本次
+    // 手势的图片统一发出，不再只发结尾的那一张。
+    const bool lineImagesReady = ocrEnabled && !lineImages.isEmpty();
+    if (lineImagesReady) {
+        for (const auto& image : lineImages) {
+            emit scanOcrImageCaptured(seq, image.data, image.width, image.height, image.pass);
+        }
+    }
+    spdlog::info(
+        "[CameraCapture] OCR emit seq={} pass={} lineImages={}",
+        seq,
+        pass,
+        lineImages.size()
+    );
+    bool finalImageReady = false;
+    // 每次手势结束都从最终 all_result 抓最后一行；前面的行已在下一行 OCR_capture 开始时
+    // 抓到，通过哈希去重，所以不会重复。
+    if (ocrEnabled) {
+        const QImage finalImage = readYdstitchAllResult();
+        const QList<QImage> finalLines = extractYdstitchLineImages(finalImage);
+        QList<LineImage>    finalImages;
+        // 手势结束时的 all_result 可能同时包含上一行和最后一行；上一行在下一行开始抓图
+        // 时已经抓到，这里只取最后一条完整行，避免同文重复。
+        QList<QImage> lastFinalLines;
+        if (!finalLines.isEmpty()) lastFinalLines.append(finalLines.last());
+        for (const auto& lineImage : lastFinalLines) {
+            if (!allResultHasText(lineImage)) continue;
+            QByteArray bytes;
+            QBuffer    buffer(&bytes);
+            buffer.open(QIODevice::WriteOnly);
+            if (!lineImage.save(&buffer, "JPEG", 90) || bytes.size() > (MaxBase64Chars / 4) * 3) continue;
+            const QString  encoded = QString::fromLatin1(bytes.toBase64());
+            const QByteArray hash  = lineImageHash(lineImage);
+            QMutexLocker   locker(&mLinesMutex);
+            if (mLineImageHashes.contains(hash)) continue;
+            mLineImageHashes.insert(hash);
+            finalImages.append(LineImage{encoded, lineImage.width(), lineImage.height(), 3});
+        }
+        if (!finalImages.isEmpty()) {
+            finalImageReady = true;
+            for (const auto& image : finalImages) {
+                emit scanOcrImageCaptured(seq, image.data, image.width, image.height, image.pass);
+            }
+            spdlog::info(
+                "[CameraCapture] OCR final lines captured seq={} lines={}",
+                seq,
+                finalImages.size()
+            );
+        } else {
+            spdlog::info(
+                "[CameraCapture] OCR final skipped seq={} {}x{}",
+                seq,
+                finalImage.width(),
+                finalImage.height()
+            );
+        }
+        // 手势结束时 all_result 偶尔已被清空；用 OCR_capture 返回时暂存的末行补上。
+        if (!finalImageReady) {
+            LineImage pending;
+            QByteArray pendingHash;
+            bool hasPending = false;
+            {
+                QMutexLocker locker(&mLinesMutex);
+                hasPending = mHasPendingLastLine;
+                pending = mPendingLastLine;
+                pendingHash = mPendingLastLineHash;
+            }
+            bool usePending = false;
+            if (hasPending && !pending.data.isEmpty()) {
+                QMutexLocker locker(&mLinesMutex);
+                if (!mLineImageHashes.contains(pendingHash)) {
+                    mLineImageHashes.insert(pendingHash);
+                    usePending = true;
+                }
+            }
+            if (usePending) {
+                finalImageReady = true;
+                emit scanOcrImageCaptured(seq, pending.data, pending.width, pending.height, 3);
+                spdlog::info(
+                    "[CameraCapture] OCR final line from pending seq={} {}x{}",
+                    seq,
+                    pending.width,
+                    pending.height
+                );
+            }
+        }
+    }
+    // 去重只在一次手势内有效。扫描相同的文本两次时，下一手势的第一张图会与上一手势
+    // 相同；跨手势保留哈希会误删新扫描的图片，AI 按钮随之消失。
+    {
+        QMutexLocker locker(&mLinesMutex);
+        mLineImageHashes.clear();
+        mHasPendingLastLine = false;
+        mPendingLastLine = LineImage{};
+        mPendingLastLineHash.clear();
+    }
+    // 上一轮扫描已经结束，all_result 里仍留着它的最后几行。下一次 OCR_capture 进入时
+    // 抓到的就是这些旧行；只跳过这一次的进入抓图，避免旧文本混入新结果。
+    mSkipNextEntryCapture.store(true, std::memory_order_relaxed);
+    const bool ocrEndEnabled = ocrEnabled && !lineImagesReady && !finalImageReady;
+    if (!mCaptureEnabled && !ocrEndEnabled) {
+        ScanResult skipped;
+        skipped.suppressOutput = true;
+        postScanResult(seq, skipped);
+        return;
+    }
     QElapsedTimer captureTimer;
     captureTimer.start();
 
@@ -375,6 +649,7 @@ void CameraCapture::onScanComplete() {
 
     const int cropMode = mDefaultCropMode.load();
     QRect     cropRect;
+    QRect     ocrCropRect;
     if (cropMode != 0) {
         // Native save_img stacks crop_result above result_middle_line, not all_result.
         // Only read cv::Mat's stable initial int fields; never cross its C++ ABI.
@@ -405,10 +680,30 @@ void CameraCapture::onScanComplete() {
         } else {
             cropRect =
                 cropMode == 1 ? QRect(0, 0, upperWidth, upperHeight) : QRect(0, upperHeight, lowerWidth, lowerHeight);
+            // 仅在 all_result 不可用时，AI 按需 OCR 退回使用上半部分 crop_result；
+            // result_middle_line 只有最后一行。
+            ocrCropRect = QRect(0, 0, upperWidth, upperHeight);
+        }
+    }
+    if (ocrEndEnabled && ocrCropRect.isNull()) {
+        // defaultCropMode=none 时仍需计算 OCR 的独立上半区域；几何不可信才使用整图兜底。
+        const auto* upper = static_cast<const char*>(dlsym(RTLD_DEFAULT, "crop_result"));
+        const auto* lower = static_cast<const char*>(dlsym(RTLD_DEFAULT, "result_middle_line"));
+        int upperHeight = 0, upperWidth = 0, lowerHeight = 0, lowerWidth = 0;
+        if (upper && lower) {
+            std::memcpy(&upperHeight, upper + 8, sizeof(int));
+            std::memcpy(&upperWidth, upper + 12, sizeof(int));
+            std::memcpy(&lowerHeight, lower + 8, sizeof(int));
+            std::memcpy(&lowerWidth, lower + 12, sizeof(int));
+        }
+        if (upperHeight > 0 && lowerHeight > 0 && upperWidth > 0 && lowerWidth > 0
+            && qint64(upperHeight) + lowerHeight == frameSize.height()
+            && std::max(upperWidth, lowerWidth) == frameSize.width()) {
+            ocrCropRect = QRect(0, 0, upperWidth, upperHeight);
         }
     }
 
-    dispatchScanFrame(seq, raw, cropRect);
+    dispatchScanFrame(seq, raw, cropRect, ocrCropRect, pass, ocrEndEnabled);
     // Per-scan timing on the capture thread: this used to include the JPEG decode and the
     // q85 re-encode (the expensive part, now on the worker).
     spdlog::info(
@@ -419,69 +714,183 @@ void CameraCapture::onScanComplete() {
     );
 }
 
-void CameraCapture::dispatchScanFrame(quint64 seq, QByteArray rawData, const QRect& cropRect) {
+void CameraCapture::onOcrCaptureLine(int pass, bool pendingOnly) {
+    if (!mScanOcrCaptureEnabled.load(std::memory_order_relaxed)) return;
+    if (pass == 0) return;
+
+    // all_result 保留约最近两行的完整渲染图。整张上传时云端会反复识别相同的行；这里
+    // 按墨迹投影把每张 all_result 切成单行图，每行只上传一次。
+    QImage selected = readYdstitchAllResult();
+    if (selected.isNull()) {
+        // 极少数 all_result 尚未生成的时机，退回保存图，再按同样的方法切行。
+        std::string origPath;
+        if (!callYdstitchSaveImg(origPath)) return;
+        QFile file(QString::fromStdString(origPath));
+        if (!file.open(QIODevice::ReadOnly)) return;
+        const QByteArray raw = file.readAll();
+        if (raw.isEmpty()) return;
+        if (!selected.loadFromData(raw) || selected.isNull()) return;
+    }
+    if (selected.width() <= 0 || selected.height() <= 0) return;
+    if (qint64(selected.width()) * selected.height() > MaxImagePixels) return;
+    const QList<QImage> detectedLines = extractYdstitchLineImages(selected);
+    if (detectedLines.isEmpty()) {
+        spdlog::info(
+            "[CameraCapture] OCR line skipped seq={} pass={} {}x{} (no complete line band)",
+            mScanSeq.load(std::memory_order_relaxed),
+            pass,
+            selected.width(),
+            selected.height()
+        );
+        return;
+    }
+
+    // 此时 all_result 里可能有先前已抓过的行；只取最后一条完整行，保证每行只上传一次。
+    QList<QImage> lastLines;
+    if (!detectedLines.isEmpty()) lastLines.append(detectedLines.last());
+    for (const auto& lineImage : lastLines) {
+        if (!allResultHasText(lineImage)) continue;
+        QByteArray bytes;
+        QBuffer    buffer(&bytes);
+        buffer.open(QIODevice::WriteOnly);
+        if (!lineImage.save(&buffer, "JPEG", 90) || bytes.size() > (MaxBase64Chars / 4) * 3) continue;
+
+        LineImage line;
+        line.data   = QString::fromLatin1(bytes.toBase64());
+        line.width  = lineImage.width();
+        line.height = lineImage.height();
+        line.pass   = pass;
+        if (pendingOnly) {
+            // 退出抓图只暂存，正常不参与上传；若手势结束时 all_result 已被清空，再拿它
+            // 补最后一行，既避免增量快照重复上传，也避免末行丢失。
+            QMutexLocker locker(&mLinesMutex);
+            mPendingLastLine = line;
+            mPendingLastLineHash = lineImageHash(lineImage);
+            mHasPendingLastLine = true;
+            continue;
+        }
+        // 同一行会在连续多张 all_result 中重复出现（上一张的末行、下一张的首行）。
+        // 用裁切后像素的 SHA1 去重，保证一行只上传一次；不同文字画面不同，不会误删。
+        const QByteArray hash = lineImageHash(lineImage);
+        {
+            QMutexLocker locker(&mLinesMutex);
+            if (mLineImageHashes.contains(hash)) continue;
+            mLineImageHashes.insert(hash);
+            mLineImages.append(line);
+        }
+        spdlog::info(
+            "[CameraCapture] OCR line captured seq={} pass={} {}x{}",
+            mScanSeq.load(std::memory_order_relaxed),
+            pass,
+            line.width,
+            line.height
+        );
+    }
+}
+
+bool CameraCapture::consumeEntrySkip() {
+    return mSkipNextEntryCapture.exchange(false, std::memory_order_relaxed);
+}
+
+void CameraCapture::dispatchScanFrame(
+    quint64 seq,
+    QByteArray rawData,
+    const QRect& cropRect,
+    const QRect& ocrCropRect,
+    int pass,
+    bool ocrEnabled
+) {
     const qint64 frameBytes = rawData.size();
     // Bounded memory: when the worker is backed up (rapid scanning) decode this frame on
     // the calling thread instead of queueing one more undecoded frame. The result is the
     // same; emitScanResult() keeps the emission order intact either way.
     if (mPendingScanBytes.load(std::memory_order_relaxed) + frameBytes > MaxPendingScanBytes) {
         spdlog::warn("[CameraCapture] onScanComplete: scan worker is busy, decoding inline");
-        processScanFrame(seq, rawData, cropRect);
+        processScanFrame(seq, rawData, cropRect, ocrCropRect, pass, ocrEnabled);
         return;
     }
 
     mPendingScanBytes.fetch_add(frameBytes, std::memory_order_relaxed);
-    mScanPool.start(makeImageTask([this, seq, rawData = std::move(rawData), cropRect, frameBytes]() {
+    mScanPool.start(makeImageTask([this, seq, rawData = std::move(rawData), cropRect, ocrCropRect, pass, ocrEnabled, frameBytes]() {
         QElapsedTimer decodeTimer;
         decodeTimer.start();
-        processScanFrame(seq, rawData, cropRect);
+        processScanFrame(seq, rawData, cropRect, ocrCropRect, pass, ocrEnabled);
         mPendingScanBytes.fetch_sub(frameBytes, std::memory_order_relaxed);
         spdlog::info("[CameraCapture] scan {} decoded/encoded in {} ms", seq, decodeTimer.elapsed());
     }));
 }
 
-void CameraCapture::processScanFrame(quint64 seq, const QByteArray& rawData, const QRect& cropRect) {
+void CameraCapture::processScanFrame(
+    quint64 seq,
+    const QByteArray& rawData,
+    const QRect& cropRect,
+    const QRect& ocrCropRect,
+    int pass,
+    bool ocrEnabled
+) {
     QImage img;
     if (!img.loadFromData(rawData) || img.isNull()) {
-        postScanResult(seq, {}, "扫描图片读取失败，请重新扫描");
+        postScanResult(seq, {}, "扫描图片读取失败，请重新扫描", pass);
         return;
     }
     if (qint64(img.width()) * img.height() > MaxImagePixels) {
-        postScanResult(seq, {}, "扫描图片分辨率过高");
+        postScanResult(seq, {}, "扫描图片分辨率过高", pass);
         return;
     }
 
-    if (!cropRect.isNull()) {
-        // The rect came from the header dimensions of these very bytes; clamp against the
-        // decoded image so a size mismatch can never read outside the frame.
-        const int x = std::max(0, std::min(img.width() - 1, cropRect.x()));
-        const int y = std::max(0, std::min(img.height() - 1, cropRect.y()));
-        const int w = std::max(1, std::min(img.width() - x, cropRect.width()));
-        const int h = std::max(1, std::min(img.height() - y, cropRect.height()));
-        img         = img.copy(x, y, w, h);
+    ScanResult result;
+    result.pass = pass;
+    result.ocrEnabled = ocrEnabled;
+    auto encode = [&img](const QRect& rect, int quality, QString& output, QString& error, QSize* size = nullptr) {
+        QImage selected = img;
+        if (!rect.isNull()) {
+            const int x = std::max(0, std::min(img.width() - 1, rect.x()));
+            const int y = std::max(0, std::min(img.height() - 1, rect.y()));
+            const int w = std::max(1, std::min(img.width() - x, rect.width()));
+            const int h = std::max(1, std::min(img.height() - y, rect.height()));
+            selected = img.copy(x, y, w, h);
+        }
+        QByteArray bytes;
+        QBuffer buffer(&bytes);
+        buffer.open(QIODevice::WriteOnly);
+        if (!selected.save(&buffer, "JPEG", quality) || bytes.size() > (MaxBase64Chars / 4) * 3) {
+            error = QStringLiteral("扫描图片编码失败或图片过大");
+            return;
+        }
+        output = QString::fromLatin1(bytes.toBase64());
+        if (size) *size = selected.size();
+    };
+    encode(cropRect, 85, result.data, result.error);
+    if (ocrEnabled) {
+        QSize ocrSize;
+        encode(ocrCropRect, 90, result.ocrData, result.ocrError, &ocrSize);
+        result.ocrWidth = ocrSize.width();
+        result.ocrHeight = ocrSize.height();
     }
-
-    QByteArray ba;
-    QBuffer    buffer(&ba);
-    buffer.open(QIODevice::WriteOnly);
-    if (!img.save(&buffer, "JPEG", 85) || ba.size() > (MaxBase64Chars / 4) * 3) {
-        postScanResult(seq, {}, "扫描图片编码失败或图片过大");
-        return;
-    }
-    postScanResult(seq, QString::fromLatin1(ba.toBase64()), {});
+    postScanResult(seq, result);
 }
 
-void CameraCapture::postScanResult(quint64 seq, const QString& data, const QString& error) {
+void CameraCapture::postScanResult(quint64 seq, const QString& data, const QString& error, int pass) {
+    ScanResult result;
+    result.data = data;
+    result.error = error;
+    result.ocrError = error;
+    result.pass = pass;
+    result.ocrEnabled = mScanOcrCaptureEnabled.load(std::memory_order_relaxed);
+    postScanResult(seq, result);
+}
+
+void CameraCapture::postScanResult(quint64 seq, const ScanResult& result) {
     // QString is implicitly shared, so this hand-off does not copy the payload.
     QMetaObject::invokeMethod(
         this,
-        [this, seq, data, error]() { emitScanResult(seq, data, error); },
+        [this, seq, result]() { emitScanResult(seq, result); },
         Qt::QueuedConnection
     );
 }
 
-void CameraCapture::emitScanResult(quint64 seq, const QString& data, const QString& error) {
-    mPendingScanResults.insert(seq, qMakePair(data, error));
+void CameraCapture::emitScanResult(quint64 seq, const ScanResult& result) {
+    mPendingScanResults.insert(seq, result);
     // Emit strictly in scan order: a frame processed inline must not overtake frames that
     // are still decoding on the worker (the old code emitted inside the capture hook).
     while (true) {
@@ -489,16 +898,29 @@ void CameraCapture::emitScanResult(quint64 seq, const QString& data, const QStri
         if (it == mPendingScanResults.end()) {
             break;
         }
-        const auto result = it.value();
+        const auto ordered = it.value();
         mPendingScanResults.erase(it);
         ++mNextScanEmit;
-        if (!result.second.isEmpty()) {
-            spdlog::warn("[CameraCapture] onScanComplete: {}", result.second.toStdString());
-            emit captureFailed(result.second);
+        if (ordered.suppressOutput) continue;
+        if (!ordered.error.isEmpty()) {
+            spdlog::warn("[CameraCapture] onScanComplete: {}", ordered.error.toStdString());
+            if (mCaptureEnabled.load(std::memory_order_relaxed)) emit captureFailed(ordered.error);
         } else {
             // QML 在 onImageCaptured 槽里同步读 lastImageSeq()，用来判断这张图是不是"这一次扫描"的。
-            mLastImageSeq = seq;
-            emit imageCaptured(result.first);
+            // 只为「按需 AI 识别」开启抓图时，不向拍照/聊天页广播普通 imageCaptured。
+            if (mCaptureEnabled.load(std::memory_order_relaxed)) {
+                mLastImageSeq = seq;
+                emit imageCaptured(ordered.data);
+            }
+        }
+        if (ordered.ocrEnabled) {
+            if (!ordered.ocrError.isEmpty()) {
+                emit scanOcrCaptureFailed(seq, ordered.ocrError, ordered.pass);
+            } else {
+                emit scanOcrImageCaptured(
+                    seq, ordered.ocrData, ordered.ocrWidth, ordered.ocrHeight, ordered.pass
+                );
+            }
         }
     }
 }
@@ -549,14 +971,40 @@ void CameraCapture::stitchImagesAsync(quint64 requestId, const QStringList& imag
 
 // ── Hooks ──────────────────────────────────────────────────────────
 
+// 当前处于 lines_OCR 还是 paragraphs_OCR，供 OCR_capture 逐行抓图时透传。
+static thread_local int g_ocrCapturePass = 0;
+
+// paragraphs_OCR 内部会多次调用 OCR_capture（一次一行）；进入时抓上一行完整图，
+// 返回时只暂存当前行作为后备，手势结束时由 onScanComplete 统一发出。
+PEN_HOOK(void, _ZN8YCapture11OCR_captureEv, uint64 self) {
+    // 只在这里抓：进入 OCR_capture 时，all_result 里是上一行已经完全识别好的图；
+    // 返回时 all_result 可能只是当前行扫到一半的增量图，会和下一次进入抓的完整图重复。
+    // 最后一行由 onScanComplete 的最终 all_result 抓。上一轮扫描结束时标记跳过下一次
+    // 进入抓图，避免把上一轮最后一行带进新结果；当前行由后续进入或最终图补上。
+    auto& capture = mod::capture::CameraCapture::getInstance();
+    const bool skipEntry = capture.consumeEntrySkip();
+    if (!skipEntry) {
+        capture.onOcrCaptureLine(g_ocrCapturePass);
+    } else {
+        spdlog::info("[CameraCapture] OCR entry capture skipped: previous scan content");
+    }
+    origin(self);
+    // 返回时的 all_result 往往是当前行的增量图，只暂存为末行后备，正常不上传。
+    capture.onOcrCaptureLine(g_ocrCapturePass, true);
+}
+
 PEN_HOOK(uint64, _ZN8YCapture9lines_OCREii, uint64 self, uint32 a2, uint32 a3) {
+    g_ocrCapturePass = 1;
     uint64 ret = origin(self, a2, a3);
-    mod::capture::CameraCapture::getInstance().onScanComplete();
+    g_ocrCapturePass = 0;
+    mod::capture::CameraCapture::getInstance().onScanComplete(1);
     return ret;
 }
 
 PEN_HOOK(uint64, _ZN8YCapture14paragraphs_OCREii, uint64 self, uint32 a2, uint32 a3) {
+    g_ocrCapturePass = 2;
     uint64 ret = origin(self, a2, a3);
-    mod::capture::CameraCapture::getInstance().onScanComplete();
+    g_ocrCapturePass = 0;
+    mod::capture::CameraCapture::getInstance().onScanComplete(2);
     return ret;
 }

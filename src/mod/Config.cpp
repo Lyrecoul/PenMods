@@ -289,6 +289,10 @@ Config::Config() : Logger("Config") {
             }},
             {"math_render", {
                 {"enabled", false}
+            }},
+            // 扫描完成后的单词页按需用 DeepSeek OCR 重新识别本次扫描图（不影响本地扫描流程）。
+            {"ocr_button", {
+                {"enabled", false}
             }}
         }}
     };

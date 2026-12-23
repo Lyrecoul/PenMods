@@ -204,6 +204,7 @@ public:
     void submit(State state, bool dispatch) {
         {
             std::lock_guard<std::mutex> lock(mMutex);
+            if (!mDesired.mScreenOn && state.mScreenOn) mWakePending = true;
             mDesired = std::move(state);
             ++mRevision;
             if (dispatch) mPending = true;
@@ -235,29 +236,18 @@ private:
             mBusy = true;
             mCurrent = mDesired;
             const auto revision = mRevision;
+            const bool wake = std::exchange(mWakePending, false);
             lock.unlock();
-            // An off -> on screen transition is the reliable re-arm trigger.
-            // The wake reason string alone is not: ScreenManager may follow the
-            // screen-on notification with a deferred resume in the same event
-            // loop turn, and the coalesced request then carries that reason.
-            const bool screenOnEdge = mCurrent.mScreenOn && !mLastScreenOn;
-            mLastScreenOn           = mCurrent.mScreenOn;
-            const bool rearm        = screenOnEdge && mDegraded;
+            const bool rearm = wake && mDegraded;
             bool ok = false;
             try {
-                // The periodic request must still enter _applyImpl: it is the
+                // The periodic request must still enter _apply: it is the
                 // only place that notices a missing daemon, a touch device
                 // that appeared again, or a degraded configuration to repair.
                 const bool periodic = mCurrent.reason == "watchdog";
                 const bool unchanged = !mCurrent.configure
                     || (!periodic && !rearm && mCurrent.configRevision == mInstalledRevision && !_daemonPids().empty());
-                if (!unchanged) {
-                    mRearm = rearm;
-                    ok = _apply(mCurrent.reason.c_str());
-                    mRearm = false;
-                } else {
-                    ok = true;
-                }
+                ok = unchanged || _apply(mCurrent.reason.c_str(), rearm);
                 if (ok && mCurrent.configure) mInstalledRevision = mCurrent.configRevision;
                 ok = syncPause() && ok;
             } catch (const std::exception& e) {
@@ -267,6 +257,7 @@ private:
             }
             lock.lock();
             mBusy = false;
+            if (rearm && !ok) mWakePending = true;
             // Retry once per request; a new request interrupts the delay.
             if (!ok && !mPending && !mClosing && revision == mRevision && mRetriedRevision != revision) {
                 mRetriedRevision = revision;
@@ -326,8 +317,7 @@ private:
     const Config& _config();
     std::string _renderConfig(const Config& cfg) const;
     std::string _currentConfigContent(const Config& cfg) const;
-    bool _apply(const char* reason);
-    bool _applyImpl(const char* reason);
+    bool _apply(const char* reason, bool rearm);
     void _attemptTouchRecovery(const char* reason);
     bool _installConfig(const Config& cfg, const std::string& rendered, const char* reason);
     bool _stopDaemon(const char* reason);
@@ -355,8 +345,7 @@ private:
     std::string mSignalledPids;
     bool mDegraded = false;
     bool mStartedDegraded = false;
-    bool mLastScreenOn = true;
-    bool mRearm = false;
+    bool mWakePending = false;
     std::chrono::steady_clock::time_point mNextTouchRecovery{};
     std::thread mThread;
 };
@@ -539,18 +528,7 @@ std::string InputDaemon::Backend::_currentConfigContent(const Config& cfg) const
     return readFile(cfg.mPath.c_str());
 }
 
-bool InputDaemon::Backend::_apply(const char* reason) {
-    try {
-        return _applyImpl(reason);
-    } catch (const std::exception& e) {
-        error("[{}] 应用 input-event-daemon 配置异常（已忽略本次）：{}", reason, e.what());
-    } catch (...) {
-        error("[{}] 应用 input-event-daemon 配置未知异常（已忽略本次）", reason);
-    }
-    return false;
-}
-
-bool InputDaemon::Backend::_applyImpl(const char* reason) {
+bool InputDaemon::Backend::_apply(const char* reason, bool rearm) {
     const Config&     cfg      = _config();
     const std::string rendered = _renderConfig(cfg);
 
@@ -596,9 +574,8 @@ bool InputDaemon::Backend::_applyImpl(const char* reason) {
     // event on any remaining listener and the one-shot idle ladder stays
     // exhausted. Restarting the process resets idle_time for the new screen-on
     // session; this is the reason we cannot simply keep the running daemon.
-    // The worker computes this edge before the coalesced reason can change.
-    const bool rearm = mRearm && mDegraded;
-    if (configSame && activeSame && !pids.empty() && !rearm && runningDegraded == degraded) {
+    rearm = rearm && degraded;
+    if ((degraded || configSame) && activeSame && !pids.empty() && !rearm && runningDegraded == degraded) {
         // 配置没变就别重启：重启会清掉 daemon 的空闲状态并丢掉厂商的 freeze 状态
         // （实测下一次输入会走 [Idle] reset 把刚熄的屏幕点亮）。重复的相同调用降级到
         // debug，避免音频锁之类的频繁 toggle 刷屏。
@@ -626,7 +603,7 @@ bool InputDaemon::Backend::_applyImpl(const char* reason) {
     mSkipContent.clear();
 
     _logState("apply-begin", reason);
-    if (!configSame) {
+    if (!degraded && !configSame) {
         info("[{}] daemon 配置与渲染结果不同 → 重写配置并重启 daemon", reason);
     } else if (pids.empty()) {
         warn("[{}] 配置一致但 input-event-daemon 不在跑 → 重新拉起", reason);
@@ -638,11 +615,15 @@ bool InputDaemon::Backend::_applyImpl(const char* reason) {
     // 读到任何半写内容。（rename 是原子的；镜像旧 inode 那一步不是，原因见下。）
     if (!_stopDaemon(reason)) return false;
     mPauseKnown = false;
+    if (degraded && !activeSame && !_writeFileAtomic(kDegradedConfigPath, active)) {
+        error("[{}] 无法写入降级配置 {}", reason, kDegradedConfigPath);
+        return false;
+    }
 
     // 配置相同（例如只是 daemon 退出后重拉）时不要重写 flash；降级配置在触摸
     // 恢复后会变得与渲染结果不同，自然走重写路径。
     bool installed = true;
-    if (!configSame) {
+    if (!degraded && !configSame) {
         const std::string previous = _currentConfigContent(cfg);
         installed                  = _installConfig(cfg, rendered, reason);
         if (!installed) {
@@ -652,15 +633,6 @@ bool InputDaemon::Backend::_applyImpl(const char* reason) {
             }
         }
     }
-    if (degraded && !activeSame) {
-        // Keep the vendor configuration intact (it is also what init mounts at
-        // boot); only the running daemon reads this temporary file.
-        if (!_writeFileAtomic(kDegradedConfigPath, active)) {
-            error("[{}] 写入降级配置 {} 失败，按完整配置启动 daemon", reason, kDegradedConfigPath);
-            installed = false;
-        }
-    }
-
     const bool started = _startDaemon(reason, degraded);
     if (started) mStartedDegraded = degraded;
     _logState(started ? "apply-end" : "apply-end(daemon-missing)", reason);

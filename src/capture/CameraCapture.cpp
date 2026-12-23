@@ -583,16 +583,13 @@ void CameraCapture::onScanComplete(int pass) {
     // 上一轮扫描已经结束，all_result 里仍留着它的最后几行。下一次 OCR_capture 进入时
     // 抓到的就是这些旧行；只跳过这一次的进入抓图，避免旧文本混入新结果。
     mSkipNextEntryCapture.store(true, std::memory_order_relaxed);
-    if (!mCaptureEnabled) {
-        // 分配序号后必须有对应结果，否则 mNextScanEmit 会永远等这个不存在的序号，
-        // 之后所有扫描图片都发不出去（表现为拍完第一张后彻底无法继续拍）。
+    const bool ocrEndEnabled = ocrEnabled && !lineImagesReady && !finalImageReady;
+    if (!mCaptureEnabled && !ocrEndEnabled) {
         ScanResult skipped;
         skipped.suppressOutput = true;
         postScanResult(seq, skipped);
         return;
     }
-    // 只有逐行图和最终 all_result 都没拿到时，才退回使用手势结束时的单张图。
-    const bool ocrEndEnabled = ocrEnabled && !lineImagesReady && !finalImageReady;
     QElapsedTimer captureTimer;
     captureTimer.start();
 

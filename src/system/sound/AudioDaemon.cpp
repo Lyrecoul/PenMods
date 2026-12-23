@@ -163,7 +163,7 @@ int AudioDaemon::release(AudioSource source) {
 void AudioDaemon::acquireFilePlayback() { acquire(AudioSource::FILE_PLAY); }
 
 void AudioDaemon::releaseFilePlayback() {
-    while (sourceRefCount(AudioSource::FILE_PLAY) > 0) release(AudioSource::FILE_PLAY);
+    release(AudioSource::FILE_PLAY);
 }
 
 // ========== 决策接口（供 detour 调用） ==========
@@ -496,11 +496,11 @@ void AudioDaemon::recoverOutput(const QString& reason) {
 
 void AudioDaemon::_performOutputRecovery() {
     if (!mEnabled || mRecoverReason.isEmpty()) return;
-    if (mRefCount <= 0 && _countWakeLocks() <= 0 && mState == AudioDaemonState::IDLE) return;
-    const QString reason = mRecoverReason;
-    mRecoverReason.clear();
-    if (mRefCount > 0) {
-        // 等待防抖期间又有新的播放会话：只刷新输出，避免关闭动作打断它。
+    const QString reason = std::exchange(mRecoverReason, QString{});
+    const bool inUse = mRefCount > 0 || _countWakeLocks() > 0;
+    if (!inUse && mState == AudioDaemonState::IDLE) return;
+    if (inUse) {
+        // 内部引用与外部播放锁都表示仍有会话，只刷新输出。
         ensureOutput(reason);
         return;
     }

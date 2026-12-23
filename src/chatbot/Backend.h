@@ -32,13 +32,17 @@ using json = nlohmann::json;
 
 #include "chatbot/ContextBudget.h"
 #include "chatbot/HttpRequestRunner.h"
+#include "chatbot/ModelCatalog.h"
 #include "chatbot/PromptPrefix.h"
+#include "chatbot/RequestBuilder.h"
 #include "chatbot/SessionData.h"
 #include "chatbot/ShellToolExecutor.h"
 #include "chatbot/StreamParser.h"
 #include "chatbot/SessionStore.h"
 #include "chatbot/ToolCallTracker.h"
 #include "chatbot/ToolRegistry.h"
+#include "chatbot/UsageTracker.h"
+#include "chatbot/WebSearchService.h"
 #include "common/service/Logger.h"
 #include "shell/ShellCommandPolicy.h"
 
@@ -290,12 +294,12 @@ public:
     void    setProxyVisionPrompt(const QString& v);
 
     bool    getNativeSearchActive() const;
-    bool    getNativeSearchEnabled() const { return m_nativeSearchEnabled; }
+    bool    getNativeSearchEnabled() const { return m_webSearch.nativeEnabled(); }
     void    setNativeSearchEnabled(bool v);
-    QString getSearchProvider() const { return m_searchProvider; }
-    bool    getSearchEnabled() const { return m_searchEnabled; }
+    QString getSearchProvider() const { return m_webSearch.provider(); }
+    bool    getSearchEnabled() const { return m_webSearch.enabled(); }
     bool    getSearchConfigured() const { return searchConfigured(); }
-    int     getSearchCount() const { return m_searchCount; }
+    int     getSearchCount() const { return m_webSearch.count(); }
     void    setSearchProvider(const QString& provider);
     void    setSearchEnabled(bool v);
     void    setSearchCount(int count);
@@ -306,8 +310,8 @@ public:
     bool getDeepseekSessionTitleActive() const;
     bool getFileParsingActive() const;
 
-    bool getTavilyEnabled() const { return m_searchProvider == "tavily" && m_searchEnabled; }
-    bool getTavilyConfigured() const { return !m_searchTavilyKey.isEmpty(); }
+    bool getTavilyEnabled() const { return m_webSearch.tavilyEnabled(); }
+    bool getTavilyConfigured() const { return m_webSearch.tavilyConfigured(); }
     void setTavilyEnabled(bool v);
 
     bool    getShellToolEnabled() const { return m_shellExecutor.enabled(); }
@@ -502,7 +506,6 @@ private:
     );
 
     void       makeApiRequest(const QJsonArray& messages);
-    enum class PdfTransport { Unsupported, Inline, DeepSeek };
     struct ParsedPdf {
         QString id;
         qint64 expiresAt;
@@ -543,6 +546,7 @@ private:
     void invalidateBalance();
     // 重读 ai 配置（供 reloadConfig/resetService 复用；不新增 connect，不构造第二个 ChatBot）
     void applyAiConfigReload();
+    void wireToolCallbacks();
 
     QString m_currentStreamBuffer;
     QString m_currentReasoningBuffer;
@@ -553,11 +557,6 @@ private:
     QMap<int, json>    m_toolCallsBuffer;
     bool               m_serverToolCallActive = false;
     QString            m_serverToolCallName;
-    quint64            m_cacheSampleCount  = 0;
-    quint64            m_totalInputTokens  = 0;
-    quint64            m_totalCachedTokens = 0;
-    quint64            m_lastInputTokens   = 0;
-    quint64            m_lastCachedTokens  = 0;
 
     // 发送前本地清洗/校验的统计与"历史结构摘要"。只用于 400 时打日志定位问题：
     // 只有条数、工具调用数、协议、模型 id 与 payload 字节数，绝不含密钥或消息正文。
@@ -575,28 +574,8 @@ private:
     bool m_toolsEnabled = true;
     bool m_compactMode  = false;
 
-    // 用量统计按“当前会话”语义：每个会话各记各的，usageStats 只暴露当前会话。
-    // last* 是最近一次已完成请求的值（生成过程中保持上一轮，拿到 usage 才更新，界面不会
-    // 在生成中跳成 0）；session* 是该会话累计。耗时用单调时钟，tokPerSec 不受系统时间影响。
-    struct SessionUsage {
-        quint64 lastInputTokens     = 0;
-        quint64 lastOutputTokens    = 0;
-        quint64 lastCachedTokens    = 0;
-        quint64 lastCacheHitTokens  = 0;
-        quint64 lastCacheMissTokens = 0;
-        quint64 lastContextTokens   = 0;
-        quint64 sessionInputTokens  = 0;
-        quint64 sessionOutputTokens = 0;
-        quint64 sessionCachedTokens = 0;
-        double  tokPerSec           = 0.0;
-        qint64  lastDurationMs      = 0;
-    };
-    QHash<QString, SessionUsage> m_sessionUsage;
-    // 有的网关每个 chunk 都带 usage：只暂存最新快照，成功完成时提交一次。
-    QJsonObject   m_pendingUsage;
-    bool          m_usageCommitted = false;
-    QElapsedTimer m_requestTimer;
-    qint64        m_firstTokenMs = -1; // 首个内容/思维链 chunk 的到达时间，-1 表示还没到
+    // 用量统计与 API 缓存命中率（按会话隔离，单调时钟计时）
+    UsageTracker m_usageTracker;
 
     // 余额查询（异步、静默失败）。文本只在 UI 展示，不写日志。
     QString        m_balanceText    = QStringLiteral("未获取到");
@@ -606,22 +585,11 @@ private:
     QString        m_balanceReplyKey;
 
     // 多模型管理
-    json m_modelsData;
-
-    // 归一化后每个模型的提示（extraParams 非法/超长等），不写入配置文件，只在编辑页提示用
-    QHash<QString, QString> m_modelWarnings;
-    QString                 m_lastModelError;
-
-    static constexpr int kModelExtraParamsMaxBytes = 4096;      // extraParams 序列化后上限
-    static constexpr int kModelJsonMaxBytes        = 32 * 1024; // addModel 入参 JSON 上限
+    ModelCatalog m_modelCatalog;
 
     void initModels();
     void saveModels();
-    void normalizeModelsData();
-    json normalizeModel(const json& raw, const std::string& fallbackId, std::string& warning) const;
-    // extraParams 统一入口：只接受 JSON object；兼容旧版本存成字符串（含二次 stringify 的嵌套字符串）
-    static bool parseExtraParams(const json& raw, json& out, std::string& error);
-    void        applyModelConfig(const json& modelObj);
+    void applyModelConfig(const json& modelObj);
 
     // 多提示词管理
     json m_promptsData;
@@ -630,17 +598,7 @@ private:
     void savePrompts();
 
     // 网络搜索
-    bool    m_nativeSearchEnabled = true;
-
-    QString m_searchProvider    = "off"; // off | tavily | deepseek
-    bool    m_searchEnabled     = false;
-    int     m_searchCount       = 5;
-    bool    m_searchNeedContent = false;
-    int     m_searchMaxChars    = 6000;
-    QString m_searchTavilyKey;
-    QString m_searchTavilyDepth = "advanced";
-    QString m_searchDeepseekKey;
-    QString m_searchDeepseekBaseUrl = "https://api.deepseek.com";
+    WebSearchService m_webSearch;
 
     // 工具（Shell）总开关 / 简洁模式：读 ai.tools_enabled、ai.compact_mode；写回配置时只覆盖这两个 key。
     void initAssistantPreferences();
@@ -655,7 +613,6 @@ private:
     void    saveSearchConfig();
     bool    searchConfigured() const;
     bool    searchToolAvailable() const;
-    QString effectiveSearchKey() const;
 
     // 适配开关与 endpoint 域名的双重判定：请求侧所有 DeepSeek 扩展字段都过这一关，
     // 保证中转/第三方端点永远不会收到 DeepSeek 专有字段（否则 400）。
@@ -667,7 +624,6 @@ private:
     void applyNativeSessionTitle(const QString& title);
     // 落库/渲染前的正文清洗：仅在 DeepSeek 联网适配生效时剥掉内联引用角标
     QString sanitizeAnswerText(const QString& text) const;
-    QString formatSearchResults(const QString& query, const QJsonArray& results, bool includeContent) const;
     void    injectToolDefinitions(QJsonObject& requestBody);
     QVector<MessagePart> persistGeneratedImages(const QJsonArray& output);
     // 视觉代理路径专用：原图落盘成会话附件（仅本地查看，不发给主模型）
@@ -690,9 +646,6 @@ private:
     void                 warmAttachmentCache(const SessionData& session);
     void                 dispatchToolCalls(const QString& toolCallsJson);
     void                 executeWebSearch(const QString& toolCallId, const QString& query);
-    void                 executeTavilySearch(const QString& toolCallId, const QString& query);
-    void                 executeDeepSeekSearch(const QString& toolCallId, const QString& query);
-    void                 requestDeepSeekSearch(const QString& toolCallId, const QString& query, int attempt);
 
     // Shell tool
     ShellToolExecutor m_shellExecutor;

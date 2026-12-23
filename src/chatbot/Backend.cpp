@@ -11,10 +11,14 @@
 #include "chatbot/MarkdownParser.h"
 #include "chatbot/MathServerRuntime.h"
 #include "chatbot/MessageSanitizer.h"
+#include "chatbot/ModelCatalog.h"
 #include "chatbot/ModelConfig.h"
+#include "chatbot/RequestBuilder.h"
 #include "chatbot/SessionCodec.h"
 #include "chatbot/StreamParser.h"
 #include "chatbot/StreamText.h"
+#include "chatbot/UsageTracker.h"
+#include "chatbot/WebSearchService.h"
 #include "common/Event.h"
 #include "common/Utils.h"
 #include "common/service/Logger.h"
@@ -104,134 +108,20 @@ QString ChatBot::markdownToHtml(const QString& markdown) {
     return doc.toHtml();
 }
 
-QVariantMap ChatBot::getApiCacheStats() const {
-    const double totalRate = m_totalInputTokens > 0 ? 100.0 * static_cast<double>(m_totalCachedTokens)
-                                                          / static_cast<double>(m_totalInputTokens)
-                                                    : 0.0;
-    const double lastRate = m_lastInputTokens > 0
-                              ? 100.0 * static_cast<double>(m_lastCachedTokens) / static_cast<double>(m_lastInputTokens)
-                              : 0.0;
-    return {
-        {"sampleCount",       QVariant::fromValue<qulonglong>(m_cacheSampleCount) },
-        {"totalInputTokens",  QVariant::fromValue<qulonglong>(m_totalInputTokens) },
-        {"totalCachedTokens", QVariant::fromValue<qulonglong>(m_totalCachedTokens)},
-        {"totalRate",         totalRate                                           },
-        {"lastInputTokens",   QVariant::fromValue<qulonglong>(m_lastInputTokens)  },
-        {"lastCachedTokens",  QVariant::fromValue<qulonglong>(m_lastCachedTokens) },
-        {"lastRate",          lastRate                                            }
-    };
-}
+QVariantMap ChatBot::getApiCacheStats() const { return m_usageTracker.apiCacheStats(); }
 
 void ChatBot::resetApiCacheStats() {
-    m_cacheSampleCount  = 0;
-    m_totalInputTokens  = 0;
-    m_totalCachedTokens = 0;
-    m_lastInputTokens   = 0;
-    m_lastCachedTokens  = 0;
+    m_usageTracker.resetApiCacheStats();
     emit apiCacheStatsChanged();
 }
 
 QVariantMap ChatBot::getUsageStats() const {
-    // 只读快照，按“当前会话”语义：last* 是本会话最近一次已完成请求，session* 是本会话累计。
-    // 生成中不更新 last*，所以界面会保持上一轮完成的数值，等本轮 usage 到达再刷新。
-    // 键名与 QML 的契约见 task-11：新老键都在，assistant-ui 直接按名字取。
-    const auto found = m_sessionUsage.constFind(m_currentSessionId);
-    if (found == m_sessionUsage.constEnd()) {
-        return {
-            {"inputTokens",         QVariant::fromValue<qulonglong>(0)},
-            {"outputTokens",        QVariant::fromValue<qulonglong>(0)},
-            {"cachedTokens",        QVariant::fromValue<qulonglong>(0)},
-            {"cacheHitTokens",      QVariant::fromValue<qulonglong>(0)},
-            {"cacheMissTokens",     QVariant::fromValue<qulonglong>(0)},
-            {"totalInputTokens",    QVariant::fromValue<qulonglong>(0)},
-            {"totalOutputTokens",   QVariant::fromValue<qulonglong>(0)},
-            {"totalCachedTokens",   QVariant::fromValue<qulonglong>(0)},
-            {"sessionInputTokens",  QVariant::fromValue<qulonglong>(0)},
-            {"sessionCachedTokens", QVariant::fromValue<qulonglong>(0)},
-            {"sessionCacheRate",    0.0                                },
-            {"tokPerSec",           0.0                                },
-            {"contextTokens",       QVariant::fromValue<qulonglong>(0) },
-            {"maxContextSize",      m_maxContextSize                   },
-            {"lastDurationMs",      QVariant::fromValue<qlonglong>(0)  }
-        };
-    }
-    const auto& usage = *found;
-    const double cacheRate = usage.sessionInputTokens > 0
-                               ? 100.0 * static_cast<double>(usage.sessionCachedTokens)
-                                     / static_cast<double>(usage.sessionInputTokens)
-                               : 0.0;
-    return {
-        {"inputTokens",         QVariant::fromValue<qulonglong>(usage.lastInputTokens)   },
-        {"outputTokens",        QVariant::fromValue<qulonglong>(usage.lastOutputTokens)  },
-        {"cachedTokens",        QVariant::fromValue<qulonglong>(usage.lastCachedTokens)  },
-        {"cacheHitTokens",      QVariant::fromValue<qulonglong>(usage.lastCacheHitTokens) },
-        {"cacheMissTokens",     QVariant::fromValue<qulonglong>(usage.lastCacheMissTokens)},
-        {"totalInputTokens",    QVariant::fromValue<qulonglong>(usage.sessionInputTokens) },
-        {"totalOutputTokens",   QVariant::fromValue<qulonglong>(usage.sessionOutputTokens)},
-        {"totalCachedTokens",   QVariant::fromValue<qulonglong>(usage.sessionCachedTokens)},
-        {"sessionInputTokens",  QVariant::fromValue<qulonglong>(usage.sessionInputTokens) },
-        {"sessionCachedTokens", QVariant::fromValue<qulonglong>(usage.sessionCachedTokens)},
-        {"sessionCacheRate",    cacheRate                                               },
-        {"tokPerSec",           usage.tokPerSec                                         },
-        {"contextTokens",       QVariant::fromValue<qulonglong>(usage.lastContextTokens) },
-        {"maxContextSize",      m_maxContextSize                                        },
-        {"lastDurationMs",      QVariant::fromValue<qlonglong>(usage.lastDurationMs)     }
-    };
+    return m_usageTracker.usageStats(m_currentSessionId, m_maxContextSize);
 }
 
-// endpoint → 余额接口。DeepSeek 官方的余额固定在站点根（不带 /v1）；其它 OpenAI 兼容
-// 网关把 endpoint 的操作路径（/chat/completions 等）剥掉得到 baseUrl，再拼 /user/balance。
-QString ChatBot::balanceEndpoint() const {
-    const QUrl endpoint(m_apiEndpoint);
-    if (!endpoint.isValid() || endpoint.host().isEmpty()
-        || !endpoint.scheme().startsWith(QStringLiteral("http"), Qt::CaseInsensitive))
-        return QString();
-    if (endpoint.host().compare(QStringLiteral("api.deepseek.com"), Qt::CaseInsensitive) == 0)
-        return QStringLiteral("https://api.deepseek.com/user/balance");
+QString ChatBot::balanceEndpoint() const { return deriveBalanceEndpoint(m_apiEndpoint); }
 
-    static const QStringList operationSuffixes = {
-        QStringLiteral("/chat/completions"), QStringLiteral("/responses"), QStringLiteral("/messages"),
-        QStringLiteral("/completions")
-    };
-    QString path = endpoint.path();
-    for (const auto& suffix : operationSuffixes) {
-        if (path.endsWith(suffix, Qt::CaseInsensitive)) {
-            path.chop(suffix.size());
-            break;
-        }
-    }
-    while (path.endsWith(QLatin1Char('/'))) path.chop(1);
-    QString base = endpoint.scheme() + QStringLiteral("://") + endpoint.host();
-    if (endpoint.port() > 0) base += QLatin1Char(':') + QString::number(endpoint.port());
-    return base + path + QStringLiteral("/user/balance");
-}
-
-QString ChatBot::formatBalance(const QByteArray& body) const {
-    // 只解析金额字段；调用方保证原始响应不落日志（可能含账户信息）。
-    const QJsonObject object = QJsonDocument::fromJson(body).object();
-    if (object.isEmpty()) return QString();
-    QStringList balances;
-    for (const QJsonValue& value : object.value(QLatin1String("balance_infos")).toArray()) {
-        const QJsonObject info  = value.toObject();
-        const QString     total = info.value(QLatin1String("total_balance")).toVariant().toString();
-        if (total.isEmpty()) continue;
-        const QString currency = info.value(QLatin1String("currency")).toString();
-        balances << (currency.isEmpty() ? total : total + QLatin1Char(' ') + currency);
-    }
-    if (balances.isEmpty()) {
-        // 其它网关常见格式：{"balance":12.34,"currency":"USD"}，或包在 data 里。
-        const QJsonObject data    = object.value(QLatin1String("data")).toObject();
-        const QJsonObject source  = data.isEmpty() ? object : data;
-        const QString     balance = source.value(QLatin1String("balance")).toVariant().toString();
-        if (balance.isEmpty()) return QString();
-        const QString currency = source.value(QLatin1String("currency")).toString();
-        return currency.isEmpty() ? balance : balance + QLatin1Char(' ') + currency;
-    }
-    QString text = balances.join(QStringLiteral(" / "));
-    const QJsonValue available = object.value(QLatin1String("is_available"));
-    if (available.isBool() && !available.toBool()) text += QStringLiteral("（不可用）");
-    return text;
-}
+QString ChatBot::formatBalance(const QByteArray& body) const { return formatBalanceResponse(body); }
 
 void ChatBot::invalidateBalance() {
     bool changed = false;
@@ -318,102 +208,24 @@ void ChatBot::refreshBalance() {
     );
 }
 
-void ChatBot::noteFirstToken() {
-    if (m_firstTokenMs >= 0 || !m_requestTimer.isValid()) return;
-    m_firstTokenMs = m_requestTimer.elapsed();
-}
+void ChatBot::noteFirstToken() { m_usageTracker.noteFirstToken(); }
 
-void ChatBot::stageApiUsage(const QJsonObject& usage) {
-    // 只保存最新快照：生成中的 usage 可能是临时值，成功完成后才统一提交。
-    if (!usage.isEmpty()) m_pendingUsage = usage;
-}
+void ChatBot::stageApiUsage(const QJsonObject& usage) { m_usageTracker.stage(usage); }
 
 void ChatBot::commitApiUsage() {
-    if (m_usageCommitted || m_pendingUsage.isEmpty()) return;
-    m_usageCommitted = true;
-    const QJsonObject usage = m_pendingUsage;
-    m_pendingUsage          = QJsonObject();
-    quint64 input = static_cast<quint64>(usage["prompt_tokens"].toVariant().toULongLong());
-    if (input == 0) input = static_cast<quint64>(usage["input_tokens"].toVariant().toULongLong());
-
-    quint64           cached        = 0;
-    const QJsonObject promptDetails = usage["prompt_tokens_details"].toObject();
-    const QJsonObject inputDetails  = usage["input_tokens_details"].toObject();
-    cached                          = static_cast<quint64>(promptDetails["cached_tokens"].toVariant().toULongLong());
-    if (cached == 0) cached = static_cast<quint64>(inputDetails["cached_tokens"].toVariant().toULongLong());
-
-    const quint64 cacheHit  = static_cast<quint64>(usage["prompt_cache_hit_tokens"].toVariant().toULongLong());
-    const quint64 cacheMiss = static_cast<quint64>(usage["prompt_cache_miss_tokens"].toVariant().toULongLong());
-    if (cacheHit > 0 || cacheMiss > 0) {
-        cached = cacheHit;
-        input  = cacheHit + cacheMiss;
-    }
-
-    const quint64 cacheRead     = static_cast<quint64>(usage["cache_read_input_tokens"].toVariant().toULongLong());
-    const quint64 cacheCreation = static_cast<quint64>(usage["cache_creation_input_tokens"].toVariant().toULongLong());
-    if (cacheRead > 0 || cacheCreation > 0) {
-        cached  = cacheRead;
-        input  += cacheRead + cacheCreation;
-    }
-
-    // usageStats 属性：输出 token 从 completion_tokens（Chat Completions）或
-    // output_tokens（Responses / Anthropic 兼容）解析；tokPerSec 用"首个 token 之后"
-    // 的生成耗时算，避免把网络等待算进速度里。input 为 0 的网关也要记录输出。
-    quint64 output = static_cast<quint64>(usage["completion_tokens"].toVariant().toULongLong());
-    if (output == 0) output = static_cast<quint64>(usage["output_tokens"].toVariant().toULongLong());
-    if (input != 0 || cached != 0 || output != 0) {
-        const quint64 inputForStats = input > cached ? input : cached;
-        quint64       hit           = cacheHit;
-        quint64       miss          = cacheMiss;
-        if (hit == 0 && miss == 0) {
-            hit  = cached;
-            miss = inputForStats > cached ? inputForStats - cached : 0;
-        }
-        // 按会话累计：记录挂在发起该请求的会话上（请求期间切会话也不会记错）。
-        const QString usageSessionId = m_responseSessionId.isEmpty() ? m_currentSessionId : m_responseSessionId;
-        auto&         sessionUsage   = m_sessionUsage[usageSessionId];
-        const qint64  elapsed = m_requestTimer.isValid() ? static_cast<qint64>(m_requestTimer.elapsed()) : 0;
-        const qint64  generation =
-            (m_firstTokenMs >= 0 && elapsed > m_firstTokenMs) ? elapsed - m_firstTokenMs : elapsed;
-
-        sessionUsage.lastInputTokens     = inputForStats;
-        sessionUsage.lastOutputTokens    = output;
-        sessionUsage.lastCachedTokens    = cached;
-        sessionUsage.lastCacheHitTokens  = hit;
-        sessionUsage.lastCacheMissTokens = miss;
-        sessionUsage.lastContextTokens   = inputForStats;
-        sessionUsage.tokPerSec           = (generation > 0 && output > 0)
-                                               ? static_cast<double>(output) * 1000.0 / static_cast<double>(generation)
-                                               : 0.0;
-        sessionUsage.lastDurationMs      = elapsed;
-        sessionUsage.sessionInputTokens  += inputForStats;
-        sessionUsage.sessionOutputTokens += output;
-        sessionUsage.sessionCachedTokens += cached;
-        if (usageSessionId == m_currentSessionId) emit usageStatsChanged();
-    }
-
-    if (input == 0 && cached == 0) return;
-    if (input < cached) input = cached;
-
-    m_lastInputTokens    = input;
-    m_lastCachedTokens   = cached;
-    m_totalInputTokens  += input;
-    m_totalCachedTokens += cached;
-    ++m_cacheSampleCount;
-
-    const double lastRate  = input > 0 ? 100.0 * static_cast<double>(cached) / static_cast<double>(input) : 0.0;
-    const double totalRate = m_totalInputTokens > 0 ? 100.0 * static_cast<double>(m_totalCachedTokens)
-                                                          / static_cast<double>(m_totalInputTokens)
-                                                    : 0.0;
+    const QString usageSessionId = m_responseSessionId.isEmpty() ? m_currentSessionId : m_responseSessionId;
+    const auto    committed      = m_usageTracker.commit(usageSessionId);
+    if (committed.sessionUpdated && usageSessionId == m_currentSessionId) emit usageStatsChanged();
+    if (!committed.cacheUpdated) return;
     info(
         "API 缓存: 本次 {}/{} tokens ({:.1f}%), 累计 {}/{} ({:.1f}%), 样本 {}",
-        cached,
-        input,
-        lastRate,
-        m_totalCachedTokens,
-        m_totalInputTokens,
-        totalRate,
-        m_cacheSampleCount
+        committed.cached,
+        committed.input,
+        committed.lastRate,
+        committed.totalCached,
+        committed.totalInput,
+        committed.totalRate,
+        committed.sampleCount
     );
     emit apiCacheStatsChanged();
 }
@@ -477,7 +289,8 @@ ChatBot::ChatBot()
   m_defaultPrompt("你是一个有用的助手，使用中文回复用户的问题。"),
   m_isStreaming(true),
   m_extraParams(json::object()),
-  m_currentStreamBuffer("") {
+  m_currentStreamBuffer(""),
+  m_webSearch(&m_httpRunner) {
     m_markdownPool.setMaxThreadCount(1);
     m_markdownPool.setExpiryTimeout(10000);
     m_sessionSavePool.setMaxThreadCount(1);
@@ -512,33 +325,8 @@ ChatBot::ChatBot()
 
     initModels();
     initPrompts();
+    wireToolCallbacks();
     initSearch();
-    ShellToolExecutor::Callbacks shellCallbacks;
-    shellCallbacks.isRequestCurrent = [this](const QueuedShellExec& request) {
-        return isShellRequestCurrent(request);
-    };
-    shellCallbacks.updateTool = [this](
-                                    const QString& id,
-                                    const QString& status,
-                                    const QString& text,
-                                    const QString& result
-                                ) { updateTool(id, status, text, result); };
-    shellCallbacks.submitToolResult = [this](const QString& id, const QString& resultText) {
-        submitToolResultBatched(id, "shell_exec", resultText);
-    };
-    shellCallbacks.onPending = [this](const QString& id, const QString& command) {
-        emit shellCommandPending(id, command);
-    };
-    shellCallbacks.onStarted = [this](const QString& id, const QString& command) {
-        emit shellCommandStarted(id, command);
-    };
-    shellCallbacks.onFinished = [this](const QString& id, bool ok, const QString& summary, const QString& result) {
-        emit shellCommandFinished(id, ok, summary, result);
-    };
-    shellCallbacks.onConfigChanged = [this]() { emit shellToolConfigChanged(); };
-    shellCallbacks.logInfo         = [this](const std::string& msg) { info("{}", msg); };
-    shellCallbacks.logWarn         = [this](const std::string& msg) { warn("{}", msg); };
-    m_shellExecutor.setCallbacks(std::move(shellCallbacks));
     initShellTool();
     initMathRender();
     initSessions();
@@ -578,6 +366,56 @@ ChatBot::~ChatBot() {
 // 配置重载
 // -----------------------------------------------------------------------
 
+void ChatBot::wireToolCallbacks() {
+    WebSearchService::Callbacks searchCallbacks;
+    searchCallbacks.isCancelled    = [this]() { return m_cancelled; };
+    searchCallbacks.requestSeq     = [this]() { return m_requestSeq; };
+    searchCallbacks.fallbackApiKey = [this]() { return m_apiKey; };
+    searchCallbacks.submitToolResult =
+        [this](const QString& toolCallId, const QString& toolName, const QString& result) {
+            submitToolResultBatched(toolCallId, toolName, result);
+        };
+    searchCallbacks.onStarted = [this](const QString& toolCallId, const QString& query) {
+        emit webSearchStarted(toolCallId, query);
+        emit tavilySearchStarted(toolCallId, query);
+    };
+    searchCallbacks.onFinished =
+        [this](const QString& toolCallId, bool ok, const QString& summary, const QString& resultText) {
+            emit webSearchFinished(toolCallId, ok, summary, resultText);
+            emit tavilySearchFinished(toolCallId, ok, summary, resultText);
+        };
+    searchCallbacks.logInfo = [this](const std::string& msg) { info("{}", msg); };
+    searchCallbacks.logWarn = [this](const std::string& msg) { warn("{}", msg); };
+    m_webSearch.setCallbacks(std::move(searchCallbacks));
+
+    ShellToolExecutor::Callbacks shellCallbacks;
+    shellCallbacks.isRequestCurrent = [this](const QueuedShellExec& request) {
+        return isShellRequestCurrent(request);
+    };
+    shellCallbacks.updateTool = [this](
+                                    const QString& id,
+                                    const QString& status,
+                                    const QString& text,
+                                    const QString& result
+                                ) { updateTool(id, status, text, result); };
+    shellCallbacks.submitToolResult = [this](const QString& id, const QString& resultText) {
+        submitToolResultBatched(id, "shell_exec", resultText);
+    };
+    shellCallbacks.onPending = [this](const QString& id, const QString& command) {
+        emit shellCommandPending(id, command);
+    };
+    shellCallbacks.onStarted = [this](const QString& id, const QString& command) {
+        emit shellCommandStarted(id, command);
+    };
+    shellCallbacks.onFinished = [this](const QString& id, bool ok, const QString& summary, const QString& result) {
+        emit shellCommandFinished(id, ok, summary, result);
+    };
+    shellCallbacks.onConfigChanged = [this]() { emit shellToolConfigChanged(); };
+    shellCallbacks.logInfo         = [this](const std::string& msg) { info("{}", msg); };
+    shellCallbacks.logWarn         = [this](const std::string& msg) { warn("{}", msg); };
+    m_shellExecutor.setCallbacks(std::move(shellCallbacks));
+}
+
 void ChatBot::reloadConfig() {
     applyAiConfigReload();
     info("配置已重载");
@@ -610,32 +448,6 @@ void ChatBot::applyAiConfigReload() {
     initModels();
     initPrompts();
     initSearch();
-    ShellToolExecutor::Callbacks shellCallbacks;
-    shellCallbacks.isRequestCurrent = [this](const QueuedShellExec& request) {
-        return isShellRequestCurrent(request);
-    };
-    shellCallbacks.updateTool = [this](
-                                    const QString& id,
-                                    const QString& status,
-                                    const QString& text,
-                                    const QString& result
-                                ) { updateTool(id, status, text, result); };
-    shellCallbacks.submitToolResult = [this](const QString& id, const QString& resultText) {
-        submitToolResultBatched(id, "shell_exec", resultText);
-    };
-    shellCallbacks.onPending = [this](const QString& id, const QString& command) {
-        emit shellCommandPending(id, command);
-    };
-    shellCallbacks.onStarted = [this](const QString& id, const QString& command) {
-        emit shellCommandStarted(id, command);
-    };
-    shellCallbacks.onFinished = [this](const QString& id, bool ok, const QString& summary, const QString& result) {
-        emit shellCommandFinished(id, ok, summary, result);
-    };
-    shellCallbacks.onConfigChanged = [this]() { emit shellToolConfigChanged(); };
-    shellCallbacks.logInfo         = [this](const std::string& msg) { info("{}", msg); };
-    shellCallbacks.logWarn         = [this](const std::string& msg) { warn("{}", msg); };
-    m_shellExecutor.setCallbacks(std::move(shellCallbacks));
     initShellTool();
     initMathRender();
 
@@ -649,59 +461,8 @@ void ChatBot::applyAiConfigReload() {
 }
 
 void ChatBot::sanitizeConfig() {
-    cancelTitleRequest();
-    auto& config = mod::Config::getInstance();
-    config.sanitize();
-    config.reload();
-    emit autoTitleSettingsChanged();
-
-    json aiCfg = config.read("ai");
-    if (aiCfg.is_object()) {
-        bool old      = m_isStreaming;
-        m_isStreaming = aiCfg.value("streaming", true);
-        if (old != m_isStreaming) emit isStreamingChanged();
-    }
-    initAssistantPreferences();
-
-    initModels();
-    initPrompts();
-    initSearch();
-    ShellToolExecutor::Callbacks shellCallbacks;
-    shellCallbacks.isRequestCurrent = [this](const QueuedShellExec& request) {
-        return isShellRequestCurrent(request);
-    };
-    shellCallbacks.updateTool = [this](
-                                    const QString& id,
-                                    const QString& status,
-                                    const QString& text,
-                                    const QString& result
-                                ) { updateTool(id, status, text, result); };
-    shellCallbacks.submitToolResult = [this](const QString& id, const QString& resultText) {
-        submitToolResultBatched(id, "shell_exec", resultText);
-    };
-    shellCallbacks.onPending = [this](const QString& id, const QString& command) {
-        emit shellCommandPending(id, command);
-    };
-    shellCallbacks.onStarted = [this](const QString& id, const QString& command) {
-        emit shellCommandStarted(id, command);
-    };
-    shellCallbacks.onFinished = [this](const QString& id, bool ok, const QString& summary, const QString& result) {
-        emit shellCommandFinished(id, ok, summary, result);
-    };
-    shellCallbacks.onConfigChanged = [this]() { emit shellToolConfigChanged(); };
-    shellCallbacks.logInfo         = [this](const std::string& msg) { info("{}", msg); };
-    shellCallbacks.logWarn         = [this](const std::string& msg) { warn("{}", msg); };
-    m_shellExecutor.setCallbacks(std::move(shellCallbacks));
-    initShellTool();
-    initMathRender();
-
-    emit apiKeyChanged();
-    emit apiEndpointChanged();
-    emit modelChanged();
-    emit temperatureChanged();
-    emit defaultPromptChanged();
-    emit modelsChanged();
-    emit promptsChanged();
+    mod::Config::getInstance().sanitize();
+    applyAiConfigReload();
     info("配置已清洗");
     showToast("配置已清洗");
 }
@@ -1087,10 +848,6 @@ bool isPdfName(const QString& name) {
 }
 
 bool isPdfPart(const MessagePart& part) { return part.type == "file" && part.mimeType == "application/pdf"; }
-
-bool isOfficialHttps(const QUrl& endpoint, const QString& host) {
-    return endpoint.isValid() && endpoint.scheme() == "https" && endpoint.host() == host && endpoint.port(443) == 443;
-}
 
 QString pdfFileError(const QFileInfo& info, QFile& file) {
     if (!info.isAbsolute() || !info.isFile() || !info.isReadable() || !file.open(QIODevice::ReadOnly))
@@ -1612,15 +1369,8 @@ void ChatBot::callVisionProxy(
 ) {
     std::string proxyId = m_proxyVisionModelId.toStdString();
 
-    json proxyModel;
-    if (m_modelsData.contains("models") && m_modelsData["models"].is_array()) {
-        for (const auto& model : m_modelsData["models"]) {
-            if (model.is_object() && model.value("id", "") == proxyId) {
-                proxyModel = model;
-                break;
-            }
-        }
-    }
+    const json* proxyModelPtr = m_modelCatalog.findModel(proxyId);
+    const json  proxyModel    = proxyModelPtr ? *proxyModelPtr : json();
     if (proxyModel.empty() || !proxyModel.contains("endpoint") || !proxyModel["endpoint"].is_string()
         || !proxyModel.contains("modelId") || !proxyModel["modelId"].is_string()
         || (proxyModel.contains("apiKey") && !proxyModel["apiKey"].is_string())) {
@@ -2036,277 +1786,8 @@ void ChatBot::resolvePendingToolCalls(const QString& reason) {
 bool ChatBot::usesResponsesApi() const { return m_apiProtocol == "responses"; }
 
 QJsonArray ChatBot::messagesToResponsesInput(const QJsonArray& messages) const {
-    QJsonArray input;
-    for (const QJsonValue& value : messages) {
-        const QJsonObject message = value.toObject();
-        const QString     role    = message["role"].toString();
-
-        if (role == "tool") {
-            input.append(
-                QJsonObject{
-                    {"type",    "function_call_output"            },
-                    {"call_id", message["tool_call_id"].toString()},
-                    {"output",  message["content"].toString()     }
-            }
-            );
-            continue;
-        }
-
-        QJsonValue       content;
-        const QJsonValue contentValue = message["content"];
-        if (contentValue.isString()) {
-            content = contentValue;
-        } else if (contentValue.isArray()) {
-            QJsonArray responsesContent;
-            bool       hasUnsupportedMedia = false;
-            for (const QJsonValue& partValue : contentValue.toArray()) {
-                const QJsonObject part     = partValue.toObject();
-                const QString     partType = part["type"].toString();
-                if (partType == "text") {
-                    const QString text = part["text"].toString();
-                    if (!text.isEmpty())
-                        responsesContent.append(
-                            QJsonObject{
-                                {"type", "input_text"},
-                                {"text", text        }
-                        }
-                        );
-                } else if (partType == "image_url") {
-                    const QString imageUrl = part["image_url"].toObject()["url"].toString();
-                    if (!imageUrl.isEmpty())
-                        responsesContent.append(
-                            QJsonObject{
-                                {"type",      "input_image"},
-                                {"image_url", imageUrl     }
-                        }
-                        );
-                } else if (partType == "file") {
-                    QJsonObject file = part["file"].toObject();
-                    file["type"] = "input_file";
-                    responsesContent.append(file);
-                } else {
-                    hasUnsupportedMedia = true;
-                }
-            }
-            if (responsesContent.isEmpty() && hasUnsupportedMedia)
-                responsesContent.append(
-                    QJsonObject{
-                        {"type", "input_text"        },
-                        {"text", "[不支持的媒体输入]"}
-                }
-                );
-            content = responsesContent;
-        }
-
-        if ((content.isString() && !content.toString().isEmpty())
-            || (content.isArray() && !content.toArray().isEmpty()))
-            input.append(
-                QJsonObject{
-                    {"type",    "message"},
-                    {"role",    role     },
-                    {"content", content  }
-            }
-            );
-
-        if (message["tool_calls"].isArray()) {
-            for (const QJsonValue& toolValue : message["tool_calls"].toArray()) {
-                const QJsonObject tool     = toolValue.toObject();
-                const QJsonObject function = tool["function"].toObject();
-                input.append(
-                    QJsonObject{
-                        {"type",      "function_call"                 },
-                        {"call_id",   tool["id"].toString()           },
-                        {"name",      function["name"].toString()     },
-                        {"arguments", function["arguments"].toString()}
-                }
-                );
-            }
-        }
-    }
-    return input;
+    return mod::chatbot::messagesToResponsesInput(messages);
 }
-
-namespace {
-
-// -----------------------------------------------------------------------
-// DeepSeek 官方 API 适配的纯函数
-// -----------------------------------------------------------------------
-
-struct TextSpan {
-    int start = 0;
-    int end   = 0;
-};
-
-// 收集不应改动的位置区间：围栏代码块（``` / ~~~）、行内代码（`…`）、LaTeX（$$…$$、$…$、\(…\)、\[…\]）。
-QVector<TextSpan> protectedMarkupSpans(const QString& text) {
-    QVector<TextSpan> spans;
-    const int         size      = text.size();
-    int               i         = 0;
-    bool              lineStart = true; // 只允许空白出现在行首之前，围栏行才认
-
-    while (i < size) {
-        const QChar c = text.at(i);
-
-        if (lineStart && (c == '`' || c == '~')) {
-            int j = i;
-            while (j < size && text.at(j) == c) ++j;
-            if (j - i >= 3) {
-                const QChar fence  = c;
-                const int   length = j - i;
-                int         cursor = j;
-                int         close  = size;
-                bool        closed = false;
-                while (cursor < size) {
-                    int lineEnd = text.indexOf('\n', cursor);
-                    if (lineEnd < 0) lineEnd = size;
-                    int k = cursor;
-                    while (k < lineEnd && (text.at(k) == ' ' || text.at(k) == '\t')) ++k;
-                    int e = k;
-                    while (e < lineEnd && text.at(e) == fence) ++e;
-                    if (e - k >= length) {
-                        close  = lineEnd;
-                        closed = true;
-                        break;
-                    }
-                    cursor = lineEnd + 1;
-                }
-                // 未闭合的围栏按“保护到结尾”处理：宁可少剥，也不能删掉代码里的方括号
-                spans.append(TextSpan{i, close});
-                i         = close;
-                lineStart = false;
-                continue;
-            }
-        }
-
-        if (c == '`') {
-            const int pos = text.indexOf('`', i + 1);
-            const int end = pos < 0 ? size : pos + 1;
-            spans.append(TextSpan{i, end});
-            i         = end;
-            lineStart = false;
-            continue;
-        }
-
-        if (c == '$') {
-            if (i + 1 < size && text.at(i + 1) == '$') {
-                const int pos = text.indexOf(QStringLiteral("$$"), i + 2);
-                const int end = pos < 0 ? size : pos + 2;
-                spans.append(TextSpan{i, end});
-                i         = end;
-                lineStart = false;
-                continue;
-            }
-            const int pos = text.indexOf('$', i + 1);
-            // 单个 $ 只在内容含反斜杠时才当公式，避免把“$5 到 $10”这种金额整段保护起来
-            if (pos > i + 1 && text.mid(i + 1, pos - i - 1).contains('\\')) {
-                spans.append(TextSpan{i, pos + 1});
-                i         = pos + 1;
-                lineStart = false;
-                continue;
-            }
-        }
-
-        if (c == '\\' && i + 1 < size) {
-            const QChar next = text.at(i + 1);
-            if (next == '[' || next == '(') {
-                const QString terminator = next == '[' ? QStringLiteral("\\]") : QStringLiteral("\\)");
-                const int     pos        = text.indexOf(terminator, i + 2);
-                const int     end        = pos < 0 ? size : pos + 2;
-                spans.append(TextSpan{i, end});
-                i         = end;
-                lineStart = false;
-                continue;
-            }
-        }
-
-        if (c == '\n')
-            lineStart = true;
-        else if (lineStart && c != ' ' && c != '\t')
-            lineStart = false;
-        ++i;
-    }
-    return spans;
-}
-
-// 内联引用角标：官方 API 的引用是结构化字段（ChatCompletions message.annotations[].url_citation、
-// Responses output_text.annotations），正文里没有角标；[citation:N] 只是官方 demo 客户端的渲染约定。
-// 但中转/第三方兼容端点会把 [citation:1]、[1]、【1】 直接写进正文，气泡里就成了无意义编号，
-// 所以落库/渲染前统一剥掉（保留正文，不动结构化 annotations —— 那部分本来就被丢弃）。
-//
-// 保守规则（宁可漏剥，也不能误删内容）：只剥“紧跟标点/空白/行首”的纯数字编号，
-// 因此 foo[1]（下标）、[1,2]（数组或公式）、[1]: url（引用式链接定义）都不会被删；
-// 代码块/行内代码/公式内部完全不处理（见 protectedMarkupSpans）。
-QString stripInlineCitationMarkers(const QString& text) {
-    if (text.isEmpty()) return text;
-
-    static const QRegularExpression marker(QStringLiteral(
-        R"((^|[\s,.;:!?，。、；：！？)】"'])[ \t]*(?:\[\s*(?:citation\s*[:：]\s*)?\d{1,3}\s*\]|【\s*\d{1,3}\s*】)(?![ \t]*[:：]))"
-    ));
-    if (!marker.isValid()) return text;
-
-    const QVector<TextSpan> spans = protectedMarkupSpans(text);
-    const auto isProtected = [&spans](int position) {
-        for (const auto& span : spans)
-            if (position >= span.start && position < span.end) return true;
-        return false;
-    };
-
-    QString out;
-    out.reserve(text.size());
-    int             copied = 0;
-    QRegularExpressionMatchIterator it = marker.globalMatch(text);
-    while (it.hasNext()) {
-        const QRegularExpressionMatch match       = it.next();
-        const int                     matchStart  = match.capturedStart(0);
-        const int                     markerStart = match.capturedEnd(1); // 组 1 = 前置标点或行首
-        if (matchStart < copied) continue;
-        // 角标本体或它前面的标点落在受保护区里就不动
-        if (isProtected(markerStart) || isProtected(match.capturedEnd(0) - 1)) continue;
-        out += text.mid(copied, matchStart - copied);
-        // 前置分隔符是同一行内的空白时跟角标一起删掉，否则会留下 “fact .” 或双空格；
-        // 含换行的空白保留，避免把两行粘在一起。
-        const QString lead = match.captured(1);
-        const bool    dropLeadWhitespace =
-            !lead.isEmpty() && lead.trimmed().isEmpty() && !lead.contains('\n') && !lead.contains('\r');
-        if (!dropLeadWhitespace) out += lead;
-        copied = match.capturedEnd(0);
-    }
-    if (copied == 0) return text;
-    out += text.mid(copied);
-    return out;
-}
-
-// 用户元信息标记（latest_reminder）：`<date>,<weekday>,<location>,<platform>,<language>`。
-//
-// 官方文档（https://api-docs.deepseek.com/guides/latest_reminder）逐字规定：
-//   • `date`     = `YYYY-MM-DD`
-//   • `weekday`  = 该日期对应的星期，**用 language 指定的语言书写**（`Monday` / `星期一`）
-//   • `location` = 可选、可为空、可含逗号；设备没有定位能力，所以这里永远是空字段（仍然占位）
-//   • `platform` = **只能是 `App` 或 `Web`**
-//   • `language` = 官方枚举里的一项，且要写成该语言自己的写法（中文是 `中文`，不是 `zh`/`Chinese`）
-// 格式里任何一处不符都返回 `400` 并点名出错字段，所以这里不发可变内容：固定中文 + App，
-// 形如 `2026-11-22,星期六,,App,中文`。
-//
-// 日期取**本地日期**（设备时区）。设备通常没有把时区配成 Asia/Shanghai，甚至停在 UTC，
-// 所以日志里额外带上 UTC 偏移，真机核对时一眼就能看出日期偏没偏。
-QString buildLatestReminderContent() {
-    static const char* const zhWeekdays[] = {"星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"};
-
-    const QDateTime now   = QDateTime::currentDateTime();
-    int             index = now.date().dayOfWeek() - 1;
-    if (index < 0 || index > 6) index = 0;
-
-    return now.date().toString(QStringLiteral("yyyy-MM-dd")) + QStringLiteral(",")
-         + QString::fromUtf8(zhWeekdays[index]) + QStringLiteral(",,App,中文");
-}
-
-// 新建会话的占位标题不算“已有标题”：原生标题/本地自动标题都可以覆盖它。
-// 与旧版会话加载时 manualTitle 的判定（"新对话"/"未命名对话"）保持一致。
-bool isPlaceholderSessionTitle(const QString& title) {
-    return title.isEmpty() || title.startsWith(QStringLiteral("新对话")) || title == QStringLiteral("未命名对话");
-}
-
-} // namespace
 
 QVector<MessagePart> ChatBot::persistGeneratedImages(const QJsonArray& output) {
     QVector<MessagePart> parts;
@@ -2557,20 +2038,16 @@ struct ChatBot::PdfRequest {
     }
 };
 
-ChatBot::PdfTransport ChatBot::pdfTransport() const {
-    const QUrl endpoint(m_apiEndpoint);
-    if (endpoint.host() == "api.deepseek.com") {
-        const QString route = usesResponsesApi() ? QStringLiteral("/responses") : QStringLiteral("/chat/completions");
-        const QString path = endpoint.path();
-        const bool supportedPath = path == route || path == "/v1" + route;
-        return getFileParsingActive() && supportedPath && m_model == "deepseek-flash"
-            ? PdfTransport::DeepSeek : PdfTransport::Unsupported;
-    }
-    if (!endpoint.isValid() || endpoint.scheme() != "https" || endpoint.host().isEmpty())
-        return PdfTransport::Unsupported;
-    if (m_capPdf || (m_capVision && isOfficialHttps(endpoint, QStringLiteral("api.openai.com"))))
-        return PdfTransport::Inline;
-    return PdfTransport::Unsupported;
+PdfTransport ChatBot::pdfTransport() const {
+    return selectPdfTransport({
+        m_apiEndpoint,
+        m_model,
+        usesResponsesApi(),
+        m_deepseekAdapter,
+        m_capFileParsing,
+        m_capPdf,
+        m_capVision,
+    });
 }
 
 bool ChatBot::getCapPdf() const { return pdfTransport() != PdfTransport::Unsupported; }
@@ -2593,10 +2070,7 @@ void ChatBot::makeApiRequest(const QJsonArray& messages) {
 
     // 用量统计：清空本轮暂存快照和计时；对外数值保持上一轮完成值
     // （生成过程中查看用量显示的是上一轮缓存/速率，不会跳 0），本轮成功完成后再提交。
-    m_requestTimer.start();
-    m_firstTokenMs    = -1;
-    m_pendingUsage    = QJsonObject();
-    m_usageCommitted  = false;
+    m_usageTracker.beginRequest();
 
     if (m_apiKey.isEmpty()) {
         emit errorOccurred("API 密钥未设置\n请进入「设置」页面配置有效的 API 密钥后重试");
@@ -2791,172 +2265,83 @@ struct ChatBot::ContextRequest {
 };
 
 void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
-    // 发送前统一规整 tool_calls 序列
-    QJsonArray safeMessages = messages;
-    normalizeToolMessageSequence(safeMessages);
+    const bool deepseekAdapter    = deepseekAdapterActive();
+    const bool requestNativeTitle = nativeTitleRequestWanted();
 
-    // 再清一遍非结构性问题（未知角色、空消息、失效附件），然后做本地校验：校验不过就
-    // 把原因写进日志和界面提示，不发这个注定 400 的请求体。历史本身始终不动。
-    QStringList sanitizeIssues;
-    const int   sanitizeRepairs = sanitizeRequestMessages(safeMessages, &sanitizeIssues);
-    m_lastSanitizeRepairs       = sanitizeRepairs;
-    if (sanitizeRepairs > 0) {
-        QString detail = sanitizeIssues.mid(0, 8).join(QStringLiteral("；"));
-        if (sanitizeIssues.size() > 8) detail += QStringLiteral("；…");
-        warn("请求体本地清洗: {} 处修复: {}", sanitizeRepairs, detail.toStdString());
+    ChatRequestOptions opts;
+    opts.model              = m_model;
+    opts.temperature        = m_temperature;
+    opts.isStreaming        = m_isStreaming;
+    opts.usesResponsesApi   = usesResponsesApi();
+    opts.capReasoning       = m_capReasoning;
+    opts.reasoningEffort    = m_reasoningEffort;
+    opts.deepseekAdapter    = deepseekAdapter;
+    opts.capMetaMarker      = m_capMetaMarker;
+    opts.requestNativeTitle = requestNativeTitle;
+    opts.hasPdf             = hasPdf;
+    opts.toolsEnabled       = m_toolsEnabled;
+    if (!m_extraParams.empty()) {
+        const QJsonDocument epDoc = QJsonDocument::fromJson(QByteArray::fromStdString(m_extraParams.dump()));
+        if (epDoc.isObject()) opts.extraParams = epDoc.object();
     }
-    const QString structureError = validateRequestMessages(safeMessages);
-    if (!structureError.isEmpty()) {
-        error("请求体本地校验失败，已阻止发送: {}（会话历史未改动）", structureError.toStdString());
+    opts.injectTools = searchToolAvailable() || (m_toolsEnabled && m_capToolCall && getShellToolEnabled())
+                    || (!deepseekAdapter && getNativeSearchActive() && m_webSearch.nativeEnabled())
+                    || (!deepseekAdapter && usesResponsesApi() && m_capImageGeneration)
+                    || (deepseekAdapter && (m_capNativeWebTools || m_capReadUrl));
+    opts.toolOptions.usesResponsesApi    = usesResponsesApi();
+    opts.toolOptions.deepseekAdapter     = deepseekAdapter;
+    opts.toolOptions.anthropicEndpoint   = m_apiEndpoint.contains(QStringLiteral("/messages"), Qt::CaseInsensitive);
+    opts.toolOptions.capNativeWebTools   = m_capNativeWebTools;
+    opts.toolOptions.nativeSearchEnabled = m_webSearch.nativeEnabled();
+    opts.toolOptions.nativeSearchActive  = getNativeSearchActive();
+    opts.toolOptions.capReadUrl          = m_capReadUrl;
+    opts.toolOptions.capImageGeneration  = m_capImageGeneration;
+    opts.toolOptions.searchToolAvailable = searchToolAvailable();
+    opts.toolOptions.toolsEnabled        = m_toolsEnabled;
+    opts.toolOptions.capToolCall         = m_capToolCall;
+    opts.toolOptions.shellMode           = m_shellExecutor.mode();
+
+    ChatRequestBuildResult built = buildChatRequest(opts, messages);
+    m_lastSanitizeRepairs        = built.sanitizeRepairs;
+    if (built.sanitizeRepairs > 0) {
+        QString detail = built.sanitizeIssues.mid(0, 8).join(QStringLiteral("；"));
+        if (built.sanitizeIssues.size() > 8) detail += QStringLiteral("；…");
+        warn("请求体本地清洗: {} 处修复: {}", built.sanitizeRepairs, detail.toStdString());
+    }
+    if (!built.ok) {
+        error(
+            "{}本地校验失败，已阻止发送: {}（会话历史未改动）",
+            usesResponsesApi() ? "Responses 输入" : "请求体",
+            built.error.toStdString()
+        );
         emit errorOccurred(
-            "对话历史结构异常，已阻止发送（不向接口发注定 400 的请求）\n" + structureError
+            "对话历史结构异常，已阻止发送（不向接口发注定 400 的请求）\n" + built.error
             + "\n详细原因已写入日志；对话历史未被改动。"
         );
         return;
     }
 
-    // 适配判据只算一次：所有 DeepSeek 专有字段都受它保护（开关 + 官方域名双门槛）
-    const bool deepseekAdapter = deepseekAdapterActive();
-
-    // 元信息标记（设置页「元信息标记」开关，caps.metaMarker）。
-    //
-    // 官方只认 `{"role":"latest_reminder","content":"<date>,<weekday>,<loc>,<platform>,<lang>"}`，
-    // 且**只在 Messages API / Chat Completions API 生效**；Responses API 明确不支持。做法：
-    //   • 官方 Chat Completions：在**最后一条 user 消息之前**插入这条消息。官方要求它必须
-    //     "directly followed by a user message"，也不能夹在 tool_use 与 tool_result 之间，
-    //     所以插入点是"最后一条 user 消息的下标"，其后紧邻的就是那条 user 消息本身。
-    //   • Responses（以及非官方端点）：**不注入**。既不发官方 role（会被 400），也不用一条
-    //     system 消息假装有效 —— 设置页在该开关下方直接写明"当前接口类型不支持元信息标记"，
-    //     宁可明确告知不支持，也不要静默无效。
-    // 开关关着时这条分支整个不执行（每一轮请求都会经过这里，不关就不打日志，避免噪音）。
-    const bool metaMarkerRouteOk = deepseekAdapter && !usesResponsesApi();
-    if (m_capMetaMarker && !metaMarkerRouteOk) {
+    if (built.metaMarkerRouteUnsupported) {
         info(
             "[MetaMarker] 未注入：protocol={} deepseekAdapter={}（官方 latest_reminder 仅支持 "
             "Messages / Chat Completions，且需要 DeepSeek 官方端点）",
             usesResponsesApi() ? "responses" : "chat_completions",
             deepseekAdapter
         );
-    } else if (m_capMetaMarker) {
-        int insertAt = -1;
-        for (int i = safeMessages.size() - 1; i >= 0; --i) {
-            if (safeMessages.at(i).toObject().value("role").toString() == QStringLiteral("user")) {
-                insertAt = i;
-                break;
-            }
-        }
-        if (insertAt < 0) {
-            warn("[MetaMarker] 未注入：本轮没有 user 消息，无处插入 latest_reminder");
-        } else {
-            const QString reminder    = buildLatestReminderContent();
-            const int     totalBefore = safeMessages.size();
-            safeMessages.insert(
-                insertAt,
-                QJsonObject{{"role", QStringLiteral("latest_reminder")}, {"content", reminder}}
-            );
-            // 用 info 而不是 debug：release 构建默认只打 info，这样设备日志里 grep "[MetaMarker]"
-            // 就能直接核对 content、插入位置，以及"紧随其后的是不是 user"（官方硬要求）。
-            info(
-                "[MetaMarker] 已注入 content=\"{}\" 位置=index {}/{}，紧随其后 role={}（UTC 偏移 {} 秒）",
-                reminder.toStdString(),
-                insertAt,
-                totalBefore,
-                safeMessages.at(insertAt + 1).toObject().value("role").toString().toStdString(),
-                QDateTime::currentDateTime().offsetFromUtc()
-            );
-        }
+    } else if (built.metaMarkerMissingUser) {
+        warn("[MetaMarker] 未注入：本轮没有 user 消息，无处插入 latest_reminder");
+    } else if (built.metaMarkerInjected) {
+        info(
+            "[MetaMarker] 已注入 content=\"{}\" 位置=index {}/{}，紧随其后 role={}（UTC 偏移 {} 秒）",
+            built.metaMarkerContent.toStdString(),
+            built.metaMarkerInsertAt,
+            built.metaMarkerTotalBefore,
+            built.metaMarkerNextRole.toStdString(),
+            QDateTime::currentDateTime().offsetFromUtc()
+        );
     }
 
-    QJsonObject requestBody;
-    requestBody["model"] = m_model;
-    const QJsonArray wireMessages = usesResponsesApi() ? messagesToResponsesInput(safeMessages) : safeMessages;
-    if (usesResponsesApi()) {
-        // Responses 的 input 是扁平 item 列表，单独校验一次（call_id 配对等）。
-        const QString inputError = validateResponsesInput(wireMessages);
-        if (!inputError.isEmpty()) {
-            error("Responses 输入本地校验失败，已阻止发送: {}（会话历史未改动）", inputError.toStdString());
-            emit errorOccurred(
-                "对话历史结构异常，已阻止发送（不向接口发注定 400 的请求）\n" + inputError
-                + "\n详细原因已写入日志；对话历史未被改动。"
-            );
-            return;
-        }
-    }
-    requestBody[usesResponsesApi() ? "input" : "messages"] = wireMessages;
-    requestBody["temperature"] = m_temperature;
-    requestBody["stream"]      = m_isStreaming;
-    if (m_isStreaming && !usesResponsesApi())
-        requestBody["stream_options"] = QJsonObject{
-            {"include_usage", true}
-        };
-
-    if (m_capReasoning) {
-        if (usesResponsesApi()) {
-            QJsonObject reasoning{
-                {"summary", "auto"}
-            };
-            if (!m_reasoningEffort.isEmpty()) reasoning["effort"] = m_reasoningEffort;
-            requestBody["reasoning"] = reasoning;
-        } else if (!m_reasoningEffort.isEmpty()) {
-            requestBody["reasoning_effort"] = m_reasoningEffort;
-        }
-    }
-
-    // 会话标题由 DeepSeek 随对话响应返回，模型的 sessionTitle 能力独立控制。
-    const bool requestNativeTitle = nativeTitleRequestWanted();
-    if (requestNativeTitle) requestBody["title"] = QJsonObject{{"enabled", true}};
-
-    // 合并 extraParams（模型自定义参数，可覆盖默认字段）。messages/input 是本地规整并校验
-    // 过的对话结构，不能让自定义参数在最后一步替换掉；model 在附件处理路径上也必须保持
-    // 与 PDF/vision 决策一致。
-    if (!m_extraParams.empty()) {
-        QJsonDocument epDoc = QJsonDocument::fromJson(QByteArray::fromStdString(m_extraParams.dump()));
-        if (epDoc.isObject()) {
-            const auto epObj = epDoc.object();
-            for (auto it = epObj.constBegin(); it != epObj.constEnd(); ++it) {
-                if (it.key() == "messages" || it.key() == "input") continue;
-                if (hasPdf && it.key() == "model") continue;
-                if (requestNativeTitle && it.key() == "title") continue;
-                requestBody[it.key()] = it.value();
-            }
-        }
-    }
-
-    // 工具（Shell）总开关只作用于 shell_exec：extraParams 可能自带 tools/tool_choice，
-    // 这里在最终请求体上过滤一遍，但不能把联网搜索等其它工具一起删掉。
-    if (!m_toolsEnabled) {
-        QJsonArray filtered;
-        const QJsonArray tools = requestBody.value(QStringLiteral("tools")).toArray();
-        for (const auto& toolValue : tools) {
-            const QJsonObject tool = toolValue.toObject();
-            QString name = tool.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
-            if (name.isEmpty()) name = tool.value(QStringLiteral("name")).toString();
-            if (name == QLatin1String("shell_exec")) continue;
-            filtered.append(tool);
-        }
-        if (filtered.isEmpty()) {
-            requestBody.remove(QStringLiteral("tools"));
-            requestBody.remove(QStringLiteral("tool_choice"));
-        } else {
-            requestBody[QStringLiteral("tools")] = filtered;
-            const auto choice = requestBody.value(QStringLiteral("tool_choice")).toObject();
-            if (choice.value(QStringLiteral("name")).toString() == QLatin1String("shell_exec")
-                || choice.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString()
-                       == QLatin1String("shell_exec")) {
-                requestBody.remove(QStringLiteral("tool_choice"));
-            }
-        }
-    }
-
-    // 注入本地函数工具和服务端工具。
-    // DeepSeek 适配下服务端联网由 deepseek_web_search/deepseek_read_url 承担，
-    // 官方明确不允许它们与 web_search / image_generation 同时声明，所以这几种组合互斥。
-    if (searchToolAvailable() || (m_toolsEnabled && m_capToolCall && getShellToolEnabled())
-        || (!deepseekAdapter && getNativeSearchActive() && m_nativeSearchEnabled)
-        || (!deepseekAdapter && usesResponsesApi() && m_capImageGeneration)
-        || (deepseekAdapter && (m_capNativeWebTools || m_capReadUrl))) {
-        injectToolDefinitions(requestBody);
-    }
+    QJsonObject requestBody = std::move(built.body);
 
     const auto session = m_sessions.constFind(m_currentSessionId);
     // 历史不设上限、也不会因为压缩而丢：压缩只重写上面这份 requestBody 副本，
@@ -3000,41 +2385,6 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
     }
     sendApiRequest(requestBody, seq, hasPdf || deepseekAdapter, requestNativeTitle);
 }
-
-namespace {
-
-// 各家的 usage 字段不一致：OpenAI 的 prompt_tokens_details.cached_tokens、DeepSeek 的
-// prompt_cache_hit_tokens/prompt_cache_miss_tokens、Anthropic 的 cache_read_input_tokens/
-// cache_creation_input_tokens。压缩摘要请求只需要往日志里写一行"这次复用掉多少"，所以单独解析，
-// 不改主对话的 usage 统计（API 缓存统计仍只统计主请求，语义不变）。
-void usageInputCached(const QJsonObject& usage, quint64* input, quint64* cached) {
-    quint64 in  = static_cast<quint64>(usage["prompt_tokens"].toVariant().toULongLong());
-    if (in == 0) in = static_cast<quint64>(usage["input_tokens"].toVariant().toULongLong());
-
-    quint64 hit =
-        static_cast<quint64>(usage["prompt_tokens_details"].toObject()["cached_tokens"].toVariant().toULongLong());
-    if (hit == 0)
-        hit = static_cast<quint64>(usage["input_tokens_details"].toObject()["cached_tokens"].toVariant().toULongLong());
-
-    const quint64 cacheHit  = static_cast<quint64>(usage["prompt_cache_hit_tokens"].toVariant().toULongLong());
-    const quint64 cacheMiss = static_cast<quint64>(usage["prompt_cache_miss_tokens"].toVariant().toULongLong());
-    if (cacheHit > 0 || cacheMiss > 0) {
-        hit = cacheHit;
-        in  = cacheHit + cacheMiss;
-    }
-
-    const quint64 cacheRead     = static_cast<quint64>(usage["cache_read_input_tokens"].toVariant().toULongLong());
-    const quint64 cacheCreation = static_cast<quint64>(usage["cache_creation_input_tokens"].toVariant().toULongLong());
-    if (cacheRead > 0 || cacheCreation > 0) {
-        hit = cacheRead;
-        in += cacheRead + cacheCreation;
-    }
-    if (in < hit) in = hit;
-    *input  = in;
-    *cached = hit;
-}
-
-} // namespace
 
 // 前缀指纹日志：缓存只认"与上次请求字节一致的前缀"。命中率异常时要能一眼看出是从第几条
 // 消息开始失效、原因是 system prompt / 工具定义变了，还是历史被改写（压缩、编辑、重发）。
@@ -3115,128 +2465,64 @@ void ChatBot::logCachePrefix(const QJsonObject& requestBody) {
 // 要把整个窗口重新计费一次），而且分块合并会发多次请求。参考 dsh-compaction-basic 的
 // "Summarization reuses the provider's warm prefix" 设计。
 void ChatBot::requestContextSummary(const std::shared_ptr<ContextRequest>& context) {
-    const auto  model = context->body.value("model").toString();
-    QJsonObject body{{"model", model}, {"stream", false}};
-    for (const auto field : {"provider", "service_tier"}) {
-        if (context->body.contains(field)) body[field] = context->body.value(field);
-    }
+    QJsonObject body;
 
     if (!context->summaryStarted) {
         context->summaryStarted = true;
-        const QJsonArray prefix = context->plan.replayInput;
-        if (!prefix.isEmpty()) {
-            QJsonObject replay = body;
-            // 工具定义排在前缀最前面，摘要调用必须原样带上才能命中缓存；但只有客户端 function
-            // 工具能靠 tool_choice=none 保证不被调用。服务端工具（DeepSeek 联网/读链接、
-            // OpenAI web_search、image_generation 等）可能真的去联网/生图，宁可不带（前缀缺
-            // 一段，消息部分仍然是热的）。
-            const QJsonValue toolsValue = context->body.value("tools");
-            bool             clientToolsOnly = toolsValue.isArray() && !toolsValue.toArray().isEmpty();
-            for (const auto& toolValue : toolsValue.toArray()) {
-                if (toolValue.toObject().value("type").toString() != QLatin1String("function")) {
-                    clientToolsOnly = false;
-                    break;
-                }
-            }
-            if (clientToolsOnly) {
-                replay["tools"]       = toolsValue;
-                replay["tool_choice"] = QStringLiteral("none");
-            } else if (toolsValue.isArray() && !toolsValue.toArray().isEmpty()) {
-                info(
-                    "[Cache] 摘要请求未复用工具定义：含服务端工具 {} 个，避免压缩期间触发联网/生图",
-                    toolsValue.toArray().size()
-                );
-            }
-
-            const QString instruction = contextSummaryInstruction();
-            if (context->responses) {
-                QJsonArray input = prefix;
-                input.append(
-                    QJsonObject{
-                        {"type",    "message"                                            },
-                        {"role",    "user"                                               },
-                        {"content", QJsonArray{QJsonObject{{"type", "input_text"}, {"text", instruction}}}}
-                    }
-                );
-                replay["input"]             = input;
-                replay["store"]             = false;
-                replay["max_output_tokens"] = context->plan.outputTokens;
-            } else {
-                QJsonArray messages = prefix;
-                messages.append(QJsonObject{{"role", "user"}, {"content", instruction}});
-                replay["messages"] = messages;
-                const bool completionLimit = model.startsWith("o1") || model.startsWith("o3")
-                                          || model.startsWith("o4") || model.startsWith("gpt-5");
-                replay[completionLimit ? "max_completion_tokens" : "max_tokens"] = context->plan.outputTokens;
-            }
-
-            // 只有整个前缀（含输出上限与工具定义）都在上下文预算内时才复用；超长历史继续
-            // 整段重放会直接超出摘要模型窗口，必须回退到分块摘要（旧行为）。
-            if (contextRequestFits(replay, context->responses, context->maxTokens)) {
-                context->replayFits = true;
-                body                = replay;
-                info(
-                    "[Cache] 上下文压缩：摘要请求复用主请求前缀 {} 条（估算 {} tok），输出上限 {} tok",
-                    prefix.size(),
-                    estimateContextTokens(QJsonValue(prefix)),
-                    context->plan.outputTokens
-                );
-            } else {
-                info(
-                    "[Cache] 上下文压缩：复用前缀超出上下文预算（{} 条，估算 {} tok），改用分块摘要",
-                    prefix.size(),
-                    estimateContextTokens(QJsonValue(prefix))
-                );
-            }
+        const auto replay = buildContextSummaryReplayRequest(
+            context->body,
+            context->plan,
+            context->responses,
+            context->maxTokens
+        );
+        if (replay.skippedServerTools) {
+            info(
+                "[Cache] 摘要请求未复用工具定义：含服务端工具 {} 个，避免压缩期间触发联网/生图",
+                replay.skippedToolsCount
+            );
+        }
+        if (replay.ok) {
+            context->replayFits = true;
+            body                = std::move(replay.body);
+            info(
+                "[Cache] 上下文压缩：摘要请求复用主请求前缀 {} 条（估算 {} tok），输出上限 {} tok",
+                context->plan.replayInput.size(),
+                replay.prefixTokens,
+                context->plan.outputTokens
+            );
+        } else if (!context->plan.replayInput.isEmpty()) {
+            info(
+                "[Cache] 上下文压缩：复用前缀超出上下文预算（{} 条，估算 {} tok），改用分块摘要",
+                context->plan.replayInput.size(),
+                replay.prefixTokens
+            );
         }
     }
 
-    // replayFits 时 body 已在上面的首次调用里组装为"主请求前缀 + 摘要指令"。
     if (!context->replayFits) {
         if (context->plan.chunks.isEmpty()) {
-            // 没有可复用的前缀，也没有可分块的记录：退回现有上下文。
             handleContextSummaryFailure(*context);
             return;
         }
-        const QString previous = context->plan.summary.text;
-        const QString chunk    = context->plan.chunks.takeFirst();
-        const QString input = previous.isEmpty() ? chunk : "已有摘要：\n" + previous + "\n\n新增记录：\n" + chunk;
-        if (context->responses) {
-            body["input"] = QJsonArray{
-                QJsonObject{
-                    {"type",    "message"                },
-                    {"role",    "system"                 },
-                    {"content", contextSummaryPrompt()   }
-                },
-                QJsonObject{
-                    {"type",    "message"      },
-                    {"role",    "user"         },
-                    {"content", input          }
-                }
-            };
-            body["store"]             = false;
-            body["max_output_tokens"] = context->plan.outputTokens;
-        } else {
-            body["messages"] = QJsonArray{
-                QJsonObject{{"role", "system"}, {"content", contextSummaryPrompt()}},
-                QJsonObject{{"role", "user"},   {"content", input}               }
-            };
-            const bool completionLimit = model.startsWith("o1") || model.startsWith("o3") || model.startsWith("o4")
-                                      || model.startsWith("gpt-5");
-            body[completionLimit ? "max_completion_tokens" : "max_tokens"] = context->plan.outputTokens;
+        const QString chunk = context->plan.chunks.takeFirst();
+        if (!buildContextSummaryChunkRequest(
+                context->body,
+                context->plan.summary.text,
+                chunk,
+                context->plan.outputTokens,
+                context->responses,
+                context->maxTokens,
+                &body
+            )) {
+            info("[Cache] 上下文压缩：摘要请求仍超出上下文预算，放弃本次压缩");
+            handleContextSummaryFailure(*context);
+            return;
         }
         info(
             "[Cache] 上下文压缩：分块摘要，剩余 {} 块（本块估算 {} tok）",
             context->plan.chunks.size(),
-            estimateContextTokens(QJsonValue(input))
+            estimateContextTokens(QJsonValue(chunk))
         );
-    }
-
-    // 摘要请求本身也不能超过模型窗口：分块后仍超限时退回现有上下文，而不是发一个注定 400 的请求。
-    if (!contextRequestFits(body, context->responses, context->maxTokens)) {
-        info("[Cache] 上下文压缩：摘要请求仍超出上下文预算，放弃本次压缩");
-        handleContextSummaryFailure(*context);
-        return;
     }
 
     constexpr qint64 maxReplyBytes = 128 * 1024;
@@ -3265,29 +2551,14 @@ void ChatBot::requestContextSummary(const std::shared_ptr<ContextRequest>& conte
         }
 
         if (response.value("usage").isObject()) {
-            quint64 input = 0;
-            quint64 cached = 0;
-            usageInputCached(response.value("usage").toObject(), &input, &cached);
-            const double rate = input > 0 ? 100.0 * static_cast<double>(cached) / static_cast<double>(input) : 0.0;
-            info("[Cache] 压缩摘要请求: 缓存 {}/{} tokens ({:.1f}%)", cached, input, rate);
+            const auto parsed = parseUsageTokens(response.value("usage").toObject());
+            const double rate =
+                parsed.input > 0 ? 100.0 * static_cast<double>(parsed.cached) / static_cast<double>(parsed.input) : 0.0;
+            info("[Cache] 压缩摘要请求: 缓存 {}/{} tokens ({:.1f}%)", parsed.cached, parsed.input, rate);
         }
 
-        QString summary;
-        if (context->responses) {
-            if (response.value("status").toString() == "completed")
-                summary = responseOutputText(response.value("output").toArray());
-        } else {
-            const auto choices = response.value("choices").toArray();
-            if (!choices.isEmpty()) {
-                const auto choice = choices.first().toObject();
-                const auto reason = choice.value("finish_reason").toString();
-                const auto message = choice.value("message").toObject();
-                if ((reason.isEmpty() || reason == "stop") && message.value("tool_calls").toArray().isEmpty())
-                    summary = message.value("content").toString();
-            }
-        }
-        context->plan.summary.text = splitEmbeddedContent(summary).answer.trimmed();
-        if (!context->plan.summary.text.isEmpty() && context->plan.summary.text.toUtf8().size() <= 64 * 1024) {
+        context->plan.summary.text = extractContextSummaryText(response, context->responses);
+        if (!context->plan.summary.text.isEmpty()) {
             // 分块摘要逐块推进，全部完成后才把合并摘要写回主请求。
             if (!context->replayFits && !context->plan.chunks.isEmpty()) {
                 requestContextSummary(context);
@@ -3327,43 +2598,13 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
 
     // 历史结构摘要，只含计数/协议/模型 id（不含密钥与正文）：接口回 400 时和错误详情
     // 一起写日志，用来区分"本地历史损坏"还是"参数/能力不被该模型接受"。
-    {
-        const QJsonArray wireMessages = requestBody.value(usesResponsesApi() ? "input" : "messages").toArray();
-        int              toolCalls    = 0;
-        int              toolResults  = 0;
-        QSet<QString>    roleKinds;
-        for (const QJsonValue& value : wireMessages) {
-            const QJsonObject item = value.toObject();
-            if (usesResponsesApi()) {
-                const QString type = item.value(QLatin1String("type")).toString();
-                roleKinds.insert(type);
-                if (type == QLatin1String("function_call")) ++toolCalls;
-                else if (type == QLatin1String("function_call_output")) ++toolResults;
-            } else {
-                const QString role = item.value(QLatin1String("role")).toString();
-                roleKinds.insert(role);
-                if (role == QLatin1String("tool")) ++toolResults;
-                toolCalls += item.value(QLatin1String("tool_calls")).toArray().size();
-            }
-        }
-        QStringList kinds = roleKinds.values();
-        std::sort(kinds.begin(), kinds.end());
-        m_lastRequestFacts = QStringLiteral(
-                                 "model=%1 protocol=%2 payload=%3B wire=%4 条 roles=[%5] tool_calls=%6 "
-                                 "tool_results=%7 本地清洗=%8 处"
-                             )
-                                 .arg(m_model)
-                                 .arg(
-                                     usesResponsesApi() ? QStringLiteral("responses")
-                                                        : QStringLiteral("chat_completions")
-                                 )
-                                 .arg(requestData.size())
-                                 .arg(wireMessages.size())
-                                 .arg(kinds.join(QLatin1Char(',')))
-                                 .arg(toolCalls)
-                                 .arg(toolResults)
-                                 .arg(m_lastSanitizeRepairs);
-    }
+    m_lastRequestFacts = buildRequestFacts(
+        requestBody,
+        m_model,
+        usesResponsesApi(),
+        requestData.size(),
+        m_lastSanitizeRepairs
+    );
 
     // 前缀指纹（只读诊断）：逐条比较与上次请求的短哈希，日志说明本轮前缀能复用多少、
     // 从第几条开始失效。开销是每条消息一次短哈希（超长 base64 会折叠），不影响请求内容。
@@ -3807,41 +3048,26 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
 
         if (isStream) finishStream(false);
 
-        int        httpStatus   = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        QByteArray responseBody = reply->readAll();
-        // 错误体统一解析（error.message / error / message / detail），单行化并截断到 200 字；
-        // 解析不出来才退回截断后的原文，绝不把整段响应体弹给用户。
-        const QString detailMsg = extractHttpErrorMessage(responseBody);
-
-        QString suggestion;
-        if (httpStatus == 401 || httpStatus == 403) suggestion = "API 密钥无效或已过期";
-        else if (httpStatus == 400 || httpStatus == 422) suggestion = "请求被服务端拒绝：历史结构或请求参数不被该模型接受";
-        else if (httpStatus == 429) suggestion = "请求频率过高，请稍后再试";
-        else if (httpStatus >= 500) suggestion = "AI 服务端异常，请稍后重试";
-        else if (
-            reply->error() == QNetworkReply::ConnectionRefusedError
-            || reply->error() == QNetworkReply::HostNotFoundError || reply->error() == QNetworkReply::TimeoutError
-        )
-            suggestion = "无法连接到 AI 服务，请检查网络连接";
-        else suggestion = reply->errorString();
-
-        QStringList parts;
-        if (httpStatus > 0) parts << QString("状态码: %1").arg(httpStatus);
-        if (!detailMsg.isEmpty()) parts << detailMsg;
-        parts << suggestion;
+        const int        httpStatus   = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray responseBody = reply->readAll();
+        QString          detailMsg;
+        const QString    formattedError = formatApiHttpError(
+            httpStatus,
+            reply->error(),
+            reply->errorString(),
+            responseBody,
+            m_lastSanitizeRepairs,
+            &detailMsg
+        );
         if (httpStatus == 400 || httpStatus == 422) {
-            // 本地校验已经保证结构自洽，仍被拒绝时把结构摘要写进日志（不含密钥/正文）：
-            // 用户反馈 400 时可以直接判断是历史损坏还是模型/参数不兼容。
             warn(
                 "API {} 拒绝请求: {} | 历史结构: {}",
                 httpStatus,
                 detailMsg.toStdString(),
                 m_lastRequestFacts.toStdString()
             );
-            if (m_lastSanitizeRepairs > 0)
-                parts << QString("本次已自动清洗 %1 处历史结构，可重试一次").arg(m_lastSanitizeRepairs);
         }
-        emit errorOccurred("API 请求失败\n" + parts.join("\n"));
+        emit errorOccurred(formattedError);
     }
 
     m_httpRunner.untrack(reply);
@@ -4162,7 +3388,7 @@ bool ChatBot::resetService() {
     m_responseSessionId.clear();
     m_streamEndEmitted = false;
     m_cancelled        = false;
-    m_lastModelError.clear();
+    m_modelCatalog.clearLastError();
 
     // 7) 重读 AI 配置：复用 reloadConfig 的路径（applyAiConfigReload），不新增信号连接、不新建单例。
     bool ok = true;
@@ -4340,125 +3566,40 @@ void ChatBot::setProxyVisionPrompt(const QString& v) {
 // 多模型管理
 // -----------------------------------------------------------------------
 
-namespace {
-
-bool containsKey(const json& obj, const char* key) { return obj.is_object() && obj.find(key) != obj.end(); }
-
-std::string readString(const json& obj, const char* key, const std::string& fallback = std::string()) {
-    if (!obj.is_object()) return fallback;
-    const auto it = obj.find(key);
-    if (it == obj.end() || !it->is_string()) return fallback;
-    return it->get<std::string>();
-}
-
-int readInt(const json& obj, const char* key, int fallback) {
-    if (!obj.is_object()) return fallback;
-    const auto it = obj.find(key);
-    if (it == obj.end()) return fallback;
-    if (it->is_number_integer()) return it->get<int>();
-    if (it->is_number_unsigned()) return static_cast<int>(it->get<unsigned>());
-    if (it->is_number_float()) return static_cast<int>(it->get<double>());
-    if (it->is_string()) {
-        try {
-            return std::stoi(it->get<std::string>());
-        } catch (...) {}
-    }
-    return fallback;
-}
-
-double readDouble(const json& obj, const char* key, double fallback) {
-    if (!obj.is_object()) return fallback;
-    const auto it = obj.find(key);
-    if (it == obj.end()) return fallback;
-    if (it->is_number()) return it->get<double>();
-    if (it->is_string()) {
-        try {
-            return std::stod(it->get<std::string>());
-        } catch (...) {}
-    }
-    return fallback;
-}
-
-bool readBool(const json& obj, const char* key, bool fallback) {
-    if (!obj.is_object()) return fallback;
-    const auto it = obj.find(key);
-    if (it == obj.end()) return fallback;
-    if (it->is_boolean()) return it->get<bool>();
-    if (it->is_number()) return it->get<double>() != 0.0;
-    if (it->is_string()) {
-        const std::string value = it->get<std::string>();
-        if (value == "true" || value == "1") return true;
-        if (value == "false" || value == "0" || value.empty()) return false;
-    }
-    return fallback;
-}
-
-std::string trimCopy(std::string value) {
-    const auto notSpace = [](unsigned char c) { return !std::isspace(c); };
-    value.erase(value.begin(), std::find_if(value.begin(), value.end(), notSpace));
-    value.erase(std::find_if(value.rbegin(), value.rend(), notSpace).base(), value.end());
-    return value;
-}
-
-} // namespace
-
-bool ChatBot::parseExtraParams(const json& raw, json& out, std::string& error) {
-    return mod::chatbot::parseExtraParams(raw, out, error);
-}
-
 void ChatBot::initModels() {
     json aiCfg = mod::Config::getInstance().read("ai");
     if (!aiCfg.is_object()) aiCfg = json::object();
 
-    m_modelWarnings.clear();
+    ModelCatalog::DefaultModelSeed seed;
+    seed.id          = m_model.toStdString();
+    seed.endpoint    = m_apiEndpoint.toStdString();
+    seed.apiKey      = m_apiKey.toStdString();
+    seed.modelId     = m_model.toStdString();
+    seed.temperature = m_temperature;
 
-    const bool hasModels = aiCfg.contains("models") && aiCfg["models"].is_array() && !aiCfg["models"].empty();
-    m_modelsData         = json::object();
-    if (hasModels) {
-        m_modelsData["models"]        = aiCfg["models"];
-        m_modelsData["activeModelId"] = readString(aiCfg, "activeModelId", "");
-    } else {
-        info("创建默认模型配置");
-        json defaultModel                 = emptyModelTemplate();
-        defaultModel["id"]                = m_model.toStdString();
-        defaultModel["name"]              = "DeepSeek V4.1 Flash";
-        defaultModel["provider"]          = "DeepSeek";
-        defaultModel["endpoint"]          = m_apiEndpoint.toStdString();
-        defaultModel["apiKey"]            = m_apiKey.toStdString();
-        defaultModel["modelId"]           = m_model.toStdString();
-        defaultModel["temperature"]       = m_temperature;
-        defaultModel["proxyVisionPrompt"] = kDefaultProxyVisionPrompt;
-        m_modelsData["models"]            = json::array({defaultModel});
-        m_modelsData["activeModelId"]     = m_model.toStdString();
+    std::map<std::string, std::string> warnings;
+    const bool                         created = m_modelCatalog.initFromAiConfig(aiCfg, seed, &warnings);
+    if (created) info("创建默认模型配置");
+    for (const auto& entry : warnings) {
+        warn("模型 {} 的自定义请求体参数已忽略：{}", entry.first, entry.second);
     }
+    if (created) saveModels();
 
-    normalizeModelsData();
-    if (!hasModels) saveModels();
-
-    const std::string activeId = readString(m_modelsData, "activeModelId", "");
-    for (const auto& model : m_modelsData["models"]) {
-        if (!activeId.empty() && readString(model, "id", "") == activeId) {
-            applyModelConfig(model);
-            break;
-        }
+    if (const json* active = m_modelCatalog.activeModel()) {
+        applyModelConfig(*active);
     }
 }
 
 void ChatBot::saveModels() {
     json aiCfg = mod::Config::getInstance().read("ai");
-    if (!aiCfg.is_object()) aiCfg = json::object();
-    // 只写入归一化后的模型数据；编辑页临时字段在 normalizeModel 里已经剥离。
-    aiCfg["models"]        = m_modelsData.value("models", json::array());
-    aiCfg["activeModelId"] = readString(m_modelsData, "activeModelId", "");
+    m_modelCatalog.writeToAiConfig(aiCfg);
     mod::Config::getInstance().write("ai", aiCfg);
 }
 
 void ChatBot::setReasoningEffort(const QString& effort) {
-    // 值域与模型设置页 ModelDetailPage.qml 的 reasoningEffortLabel 完全一致：
-    // ""（默认）/ none（关闭）/ minimal（极低）/ low（低）/ medium（中）/ high（高）/ xhigh（极高）。
     static const QStringList allowed = {
-        QString(),       QStringLiteral("none"), QStringLiteral("minimal"), QStringLiteral("low"),
-        QStringLiteral("medium"), QStringLiteral("high"), QStringLiteral("xhigh")
+        QString(),                QStringLiteral("none"), QStringLiteral("minimal"), QStringLiteral("low"),
+        QStringLiteral("medium"), QStringLiteral("high"), QStringLiteral("xhigh"),
     };
     if (!allowed.contains(effort)) {
         warn("忽略非法的 reasoningEffort: {}", effort.toStdString());
@@ -4466,392 +3607,135 @@ void ChatBot::setReasoningEffort(const QString& effort) {
     }
     if (m_reasoningEffort == effort) return;
     m_reasoningEffort = effort;
-    // 只写当前活动模型：多个模型各留各的 effort，切换模型后按各自配置生效。
-    const std::string activeId = readString(m_modelsData, "activeModelId", "");
-    bool              updated  = false;
-    for (auto& model : m_modelsData["models"]) {
-        if (!model.is_object() || readString(model, "id", "") != activeId) continue;
-        model["reasoningEffort"] = effort.toStdString();
-        updated                  = true;
-        break;
-    }
-    if (updated) saveModels();
+    if (m_modelCatalog.setActiveReasoningEffort(effort.toStdString())) saveModels();
     emit reasoningEffortChanged();
     info("活动模型的 reasoningEffort 已设为: {}", effort.toStdString());
 }
 
-// 单个模型归一化：缺字段补默认、错类型转默认，并兼容旧格式（extraParams 字符串、
-// capabilities 缺失/字符串数组、旧 nativeWebSearch 键名等）。必须幂等。
-json ChatBot::normalizeModel(const json& raw, const std::string& fallbackId, std::string& warning) const {
-    return mod::chatbot::normalizeModel(raw, fallbackId, warning);
-}
-
-void ChatBot::normalizeModelsData() {
-    m_modelWarnings.clear();
-    std::map<std::string, std::string> warnings;
-    mod::chatbot::normalizeModelsData(m_modelsData, warnings);
-    for (const auto& entry : warnings) {
-        m_modelWarnings.insert(QString::fromStdString(entry.first), QString::fromStdString(entry.second));
-        warn("模型 {} 的自定义请求体参数已忽略：{}", entry.first, entry.second);
-    }
-}
-
 void ChatBot::applyModelConfig(const json& modelObj) {
-    std::string warning;
-    const json  norm = mod::chatbot::normalizeModel(modelObj, "", warning);
+    const ActiveModelConfig cfg = parseActiveModelConfig(modelObj);
 
     const QString previousEndpoint = m_apiEndpoint;
     const QString previousKey      = m_apiKey;
-    m_apiEndpoint = QString::fromStdString(readString(norm, "endpoint", ""));
-    m_apiKey      = QString::fromStdString(readString(norm, "apiKey", ""));
+    m_apiEndpoint                  = QString::fromStdString(cfg.endpoint);
+    m_apiKey                       = QString::fromStdString(cfg.apiKey);
     if (m_apiEndpoint != previousEndpoint || m_apiKey != previousKey) invalidateBalance();
-    m_model                   = QString::fromStdString(readString(norm, "modelId", ""));
-    m_apiProtocol             = QString::fromStdString(readString(norm, "apiProtocol", "chat_completions"));
-    m_temperature             = readDouble(norm, "temperature", 0.7);
-    m_extraParams             = norm.value("extraParams", json::object());
-    m_maxContextSize          = readInt(norm, "maxContextSize", 0);
-    m_reasoningEffort         = QString::fromStdString(readString(norm, "reasoningEffort", ""));
-    m_nativeWebSearchEnabled  = readBool(norm, "nativeWebSearchEnabled", false);
-    m_nativeWebSearchProvider = QString::fromStdString(readString(norm, "nativeWebSearchProvider", "auto"));
-    m_deepseekAdapter         = readBool(norm, "deepseekAdapter", false);
+    m_model                   = QString::fromStdString(cfg.modelId);
+    m_apiProtocol             = QString::fromStdString(cfg.apiProtocol);
+    m_temperature             = cfg.temperature;
+    m_extraParams             = cfg.extraParams;
+    m_maxContextSize          = cfg.maxContextSize;
+    m_reasoningEffort         = QString::fromStdString(cfg.reasoningEffort);
+    m_nativeWebSearchEnabled  = cfg.nativeWebSearchEnabled;
+    m_nativeWebSearchProvider = QString::fromStdString(cfg.nativeWebSearchProvider);
+    m_deepseekAdapter         = cfg.deepseekAdapter;
 
     const QString oldProxyVisionModelId = m_proxyVisionModelId;
     const QString oldProxyVisionPrompt  = m_proxyVisionPrompt;
-    m_proxyVisionModelId                = QString::fromStdString(readString(norm, "proxyVisionModelId", ""));
-    m_proxyVisionPrompt                 = QString::fromStdString(readString(norm, "proxyVisionPrompt", kDefaultProxyVisionPrompt));
+    m_proxyVisionModelId                = QString::fromStdString(cfg.proxyVisionModelId);
+    m_proxyVisionPrompt                 = QString::fromStdString(cfg.proxyVisionPrompt);
 
-    const json cap       = norm.value("capabilities", defaultCapabilities());
-    m_capText            = readBool(cap, "text", true);
-    m_capVision          = readBool(cap, "vision", false);
-    m_capAudio           = readBool(cap, "audio", false);
-    m_capToolCall        = readBool(cap, "toolCall", false);
-    m_capReasoning       = readBool(cap, "reasoning", false);
-    m_capImageGeneration = readBool(cap, "imageGeneration", false);
-    m_capPdf             = readBool(cap, "pdf", false);
-    m_capNativeWebTools  = readBool(cap, "nativeWebTools", false);
-    m_capFileParsing     = readBool(cap, "fileParsing", false);
-    m_capReadUrl         = readBool(cap, "readUrl", false);
-    m_capSessionTitle    = readBool(cap, "sessionTitle", false);
-    m_capMetaMarker      = readBool(cap, "metaMarker", false);
+    m_capText            = cfg.capText;
+    m_capVision          = cfg.capVision;
+    m_capAudio           = cfg.capAudio;
+    m_capToolCall        = cfg.capToolCall;
+    m_capReasoning       = cfg.capReasoning;
+    m_capImageGeneration = cfg.capImageGeneration;
+    m_capPdf             = cfg.capPdf;
+    m_capNativeWebTools  = cfg.capNativeWebTools;
+    m_capFileParsing     = cfg.capFileParsing;
+    m_capReadUrl         = cfg.capReadUrl;
+    m_capSessionTitle    = cfg.capSessionTitle;
+    m_capMetaMarker      = cfg.capMetaMarker;
     emit activeModelCapabilitiesChanged();
-    // reasoningEffort 是活动模型的字段，切模型后 QML 的绑定要跟着刷新。
     emit reasoningEffortChanged();
     if (oldProxyVisionModelId != m_proxyVisionModelId || oldProxyVisionPrompt != m_proxyVisionPrompt)
         emit proxyVisionSettingsChanged();
 }
 
-QString ChatBot::getModels() {
-    const std::string activeId = readString(m_modelsData, "activeModelId", "");
-    json              out      = json::object();
-    json              list     = json::array();
-    for (const auto& model : m_modelsData.value("models", json::array())) {
-        json copy = model;
-        copy.erase("apiKey"); // 旧资源库同样拿不到完整密钥；保存时未提交 apiKey 不会清空已存值
-        copy["apiKeySet"] = !readString(model, "apiKey", "").empty();
-        copy["isActive"]  = readString(model, "id", "") == activeId;
-        list.push_back(std::move(copy));
-    }
-    out["models"]        = list;
-    out["activeModelId"] = activeId;
-    return QString::fromStdString(out.dump(2));
-}
+QString ChatBot::getModels() { return QString::fromStdString(m_modelCatalog.modelsJson()); }
 
-QString ChatBot::getModelSummaries() {
-    // 列表页只需要的字段：不含 apiKey / extraParams / prompts，避免每次刷新序列化整份配置
-    const std::string activeId = readString(m_modelsData, "activeModelId", "");
-    const json        models   = m_modelsData.value("models", json::array());
-    json              out      = json::object();
-    json              list     = json::array();
-    for (const auto& model : models) {
-        const std::string id            = readString(model, "id", "");
-        json              capabilities  = json::object();
-        const json&       cap           = model["capabilities"];
-        capabilities["text"]            = readBool(cap, "text", true);
-        capabilities["vision"]          = readBool(cap, "vision", false);
-        capabilities["audio"]           = readBool(cap, "audio", false);
-        capabilities["toolCall"]        = readBool(cap, "toolCall", false);
-        capabilities["reasoning"]       = readBool(cap, "reasoning", false);
-        capabilities["imageGeneration"] = readBool(cap, "imageGeneration", false);
-        capabilities["pdf"]             = readBool(cap, "pdf", false);
-        capabilities["fileParsing"]     = readBool(cap, "fileParsing", false);
-        capabilities["nativeWebTools"]  = readBool(cap, "nativeWebTools", false);
-        capabilities["readUrl"]         = readBool(cap, "readUrl", false);
-        capabilities["sessionTitle"]    = readBool(cap, "sessionTitle", false);
-        capabilities["metaMarker"]      = readBool(cap, "metaMarker", false);
-        list.push_back(
-            json{
-                {"id", id},
-                {"name", readString(model, "name", id)},
-                {"provider", readString(model, "provider", "")},
-                {"modelId", readString(model, "modelId", "")},
-                {"endpoint", readString(model, "endpoint", "")},
-                {"apiProtocol", readString(model, "apiProtocol", "chat_completions")},
-                {"deepseekAdapter", readBool(model, "deepseekAdapter", false)},
-                {"apiKeySet", !readString(model, "apiKey", "").empty()},
-                {"isActive", id == activeId},
-                {"hasWarning", m_modelWarnings.contains(QString::fromStdString(id))},
-                {"capabilities", capabilities},
-        }
-        );
-    }
-    out["models"]        = list;
-    out["activeModelId"] = activeId;
-    return QString::fromStdString(out.dump());
-}
+QString ChatBot::getModelSummaries() { return QString::fromStdString(m_modelCatalog.modelSummariesJson()); }
 
 QString ChatBot::getModelDetail(const QString& modelId) {
-    json detail;
-    if (modelId.isEmpty()) {
-        detail = emptyModelTemplate();
-    } else {
-        const std::string id    = modelId.toStdString();
-        bool              found = false;
-        for (const auto& model : m_modelsData.value("models", json::array())) {
-            if (readString(model, "id", "") != id) continue;
-            detail = model;
-            found  = true;
-            break;
-        }
-        if (!found) {
-            // 页面打开期间模型被删掉：返回 missing 让 QML 关闭页面并刷新列表，而不是永远空白
-            detail            = emptyModelTemplate();
-            detail["id"]      = id;
-            detail["name"]    = id;
-            detail["missing"] = true;
-        }
-    }
-
-    const std::string id = readString(detail, "id", "");
-    detail["isNew"]      = modelId.isEmpty();
-    detail["isActive"] =
-        !modelId.isEmpty() && !detail.value("missing", false) && id == readString(m_modelsData, "activeModelId", "");
-    // 完整 apiKey 不交给 QML：编辑表单只需要知道“是否已配置”，保存时未提交 apiKey 就不会改动已存密钥
-    detail["apiKeySet"] = !readString(detail, "apiKey", "").empty();
-    detail.erase("apiKey");
-    if (!modelId.isEmpty() && m_modelWarnings.contains(modelId))
-        detail["normalizeWarning"] = m_modelWarnings.value(modelId).toStdString();
-    return QString::fromStdString(detail.dump(2));
+    return QString::fromStdString(m_modelCatalog.modelDetailJson(modelId.toStdString()));
 }
 
 bool ChatBot::addModel(const QString& modelJson) {
-    m_lastModelError.clear();
-
-    const QByteArray payload = modelJson.toUtf8();
-    if (payload.size() > kModelJsonMaxBytes) {
-        m_lastModelError = QStringLiteral("模型配置过大（上限 32 KiB）");
-        warn("添加模型失败：入参 {} 字节，超过上限 {}", payload.size(), kModelJsonMaxBytes);
-        return false;
-    }
-    QJsonDocument doc = QJsonDocument::fromJson(payload);
-    if (!doc.isObject()) {
-        m_lastModelError = QStringLiteral("模型配置格式错误");
-        warn("添加模型失败：JSON 不是 object");
-        return false;
-    }
-    const json raw = json::parse(doc.toJson(QJsonDocument::Compact).toStdString(), nullptr, false);
-    if (!raw.is_object()) {
-        m_lastModelError = QStringLiteral("模型配置格式错误");
-        warn("添加模型失败：JSON 解析失败");
+    const auto result = m_modelCatalog.upsertModelJson(modelJson.toStdString());
+    if (!result.ok) {
+        warn("添加模型失败：{}", result.error);
         return false;
     }
 
-    auto& models = m_modelsData["models"];
-    if (!models.is_array()) models = json::array();
-
-    const std::string requestedId = readString(raw, "id", "");
-    json*             existing    = nullptr;
-    if (!requestedId.empty()) {
-        for (auto& model : models) {
-            if (readString(model, "id", "") == requestedId) {
-                existing = &model;
-                break;
-            }
+    if (result.activeAffected) {
+        if (const json* active = m_modelCatalog.activeModel()) {
+            applyModelConfig(*active);
+            emit apiEndpointChanged();
+            emit apiKeyChanged();
+            emit modelChanged();
+            emit apiProtocolChanged();
+            emit temperatureChanged();
         }
-    }
-    const bool updating = existing != nullptr;
-
-    json merged = updating ? *existing : emptyModelTemplate();
-    if (!updating) {
-        const std::string baseId =
-            requestedId.empty() ? slugifyModelId(readString(raw, "name", "")) : slugifyModelId(requestedId);
-        const auto idTaken = [&models](const std::string& candidate) {
-            for (const auto& model : models)
-                if (readString(model, "id", "") == candidate) return true;
-            return false;
-        };
-        std::string unique = baseId;
-        int         suffix = 2;
-        while (idTaken(unique)) unique = baseId + "-" + std::to_string(suffix++);
-        merged["id"] = unique;
-    }
-
-    // 逐字段合并：只覆盖提交了的字段，未编辑字段保持原值（旧配置里的未知字段也原样保留）
-    if (containsKey(raw, "name")) merged["name"] = readString(raw, "name", "");
-    if (containsKey(raw, "provider")) merged["provider"] = readString(raw, "provider", "");
-    if (containsKey(raw, "endpoint")) merged["endpoint"] = readString(raw, "endpoint", "");
-    if (containsKey(raw, "modelId")) merged["modelId"] = readString(raw, "modelId", "");
-    if (containsKey(raw, "apiProtocol")) merged["apiProtocol"] = readString(raw, "apiProtocol", "chat_completions");
-    if (containsKey(raw, "temperature")) merged["temperature"] = readDouble(raw, "temperature", 0.7);
-    if (containsKey(raw, "maxContextSize")) merged["maxContextSize"] = readInt(raw, "maxContextSize", 0);
-    if (containsKey(raw, "reasoningEffort")) merged["reasoningEffort"] = readString(raw, "reasoningEffort", "");
-    if (containsKey(raw, "nativeWebSearchEnabled"))
-        merged["nativeWebSearchEnabled"] = readBool(raw, "nativeWebSearchEnabled", false);
-    if (containsKey(raw, "nativeWebSearchProvider"))
-        merged["nativeWebSearchProvider"] = readString(raw, "nativeWebSearchProvider", "auto");
-    if (containsKey(raw, "proxyVisionModelId"))
-        merged["proxyVisionModelId"] = readString(raw, "proxyVisionModelId", "");
-    if (containsKey(raw, "proxyVisionPrompt")) merged["proxyVisionPrompt"] = readString(raw, "proxyVisionPrompt", "");
-    if (containsKey(raw, "deepseekAdapter"))
-        merged["deepseekAdapter"] = readBool(raw, "deepseekAdapter", false);
-    if (containsKey(raw, "capabilities")) {
-        json caps = raw["capabilities"];
-        if (updating && caps.is_object()) {
-            // Unsubmitted capabilities retain their prior values for older model editors.
-            for (const char* key : {"pdf", "fileParsing", "nativeWebTools", "readUrl", "sessionTitle", "metaMarker"}) {
-                if (!caps.contains(key)) caps[key] = readBool((*existing)["capabilities"], key, false);
-            }
-        }
-        merged["capabilities"] = std::move(caps);
-    }
-    if (containsKey(raw, "apiKey")) {
-        const std::string key = readString(raw, "apiKey", "");
-        // 空字符串视为“不修改已存密钥”：旧资源库只能拿到脱敏数据；需要显式清空时传 clearApiKey=true
-        if (!key.empty() || !updating) merged["apiKey"] = key;
-    }
-    if (readBool(raw, "clearApiKey", false)) merged["apiKey"] = "";
-
-    if (containsKey(raw, "extraParams")) {
-        json        extraParams;
-        std::string extraParamsError;
-        if (!parseExtraParams(raw["extraParams"], extraParams, extraParamsError)) {
-            m_lastModelError = QString::fromStdString(extraParamsError);
-            warn("添加模型失败：{}", extraParamsError);
-            return false;
-        }
-        merged["extraParams"] = extraParams;
-    }
-
-    std::string       warning;
-    json              normalized = normalizeModel(merged, readString(merged, "id", "model"), warning);
-    const std::string modelId    = readString(normalized, "id", "");
-    if (readString(normalized, "name", "").empty()) {
-        m_lastModelError = QStringLiteral("模型名称不能为空");
-        return false;
-    }
-    if (readString(normalized, "endpoint", "").empty()) {
-        m_lastModelError = QStringLiteral("接口地址不能为空");
-        return false;
-    }
-    if (readString(normalized, "modelId", "").empty()) {
-        m_lastModelError = QStringLiteral("模型 ID 不能为空");
-        return false;
-    }
-    if (warning.empty()) m_modelWarnings.remove(QString::fromStdString(modelId));
-    else m_modelWarnings.insert(QString::fromStdString(modelId), QString::fromStdString(warning));
-
-    if (updating) *existing = normalized;
-    else models.push_back(normalized);
-
-    // 若更新的是当前活动模型，立即重新应用配置
-    if (updating && readString(m_modelsData, "activeModelId", "") == modelId) {
-        applyModelConfig(normalized);
-        emit apiEndpointChanged();
-        emit apiKeyChanged();
-        emit modelChanged();
-        emit apiProtocolChanged();
-        emit temperatureChanged();
     }
 
     saveModels();
     emit modelsChanged();
-    info("模型已{}: {}", updating ? "更新" : "添加", modelId);
+    info("模型已{}: {}", result.updated ? "更新" : "添加", result.modelId);
     return true;
 }
 
 bool ChatBot::removeModel(const QString& modelId) {
-    m_lastModelError.clear();
-    const std::string id = modelId.toStdString();
-
-    auto& models = m_modelsData["models"];
-    if (!models.is_array()) {
-        m_lastModelError = QStringLiteral("模型列表不可用");
+    const std::string id     = modelId.toStdString();
+    const auto        result = m_modelCatalog.removeModel(id);
+    if (!result.ok) {
+        warn("删除模型失败：id={} ({})", id, result.error);
         return false;
     }
-    for (auto it = models.begin(); it != models.end(); ++it) {
-        if (!it->is_object() || readString(*it, "id", "") != id) continue;
 
-        models.erase(it);
-        m_modelWarnings.remove(modelId);
-        if (readString(m_modelsData, "activeModelId", "") == id) {
-            const std::string nextId      = models.empty() ? "" : readString(models[0], "id", "");
-            m_modelsData["activeModelId"] = nextId;
-            if (!models.empty()) {
-                applyModelConfig(models[0]);
-                emit apiEndpointChanged();
-                emit apiKeyChanged();
-                emit modelChanged();
-                emit apiProtocolChanged();
-                emit temperatureChanged();
-            }
+    if (result.activeChanged && result.hasNextActive) {
+        if (const json* active = m_modelCatalog.activeModel()) {
+            applyModelConfig(*active);
+            emit apiEndpointChanged();
+            emit apiKeyChanged();
+            emit modelChanged();
+            emit apiProtocolChanged();
+            emit temperatureChanged();
         }
-        // 清理其他模型对已删除模型的视觉代理引用
-        for (auto& model : models)
-            if (model.is_object() && readString(model, "proxyVisionModelId", "") == id)
-                model["proxyVisionModelId"] = "";
-        // 若当前活动模型的代理引用恰好是被删除的模型，通知 QML
-        if (m_proxyVisionModelId == modelId) {
-            m_proxyVisionModelId.clear();
-            emit proxyVisionSettingsChanged();
-        }
-        saveModels();
-        emit modelsChanged();
-        info("模型已删除: {}", id);
-        return true;
     }
-    m_lastModelError = QStringLiteral("未找到要删除的模型");
-    warn("删除模型失败：未找到 id={}", id);
-    return false;
+    if (m_proxyVisionModelId == modelId) {
+        m_proxyVisionModelId.clear();
+        emit proxyVisionSettingsChanged();
+    }
+    saveModels();
+    emit modelsChanged();
+    info("模型已删除: {}", id);
+    return true;
 }
 
 bool ChatBot::setActiveModel(const QString& modelId) {
-    m_lastModelError.clear();
     const std::string id = modelId.toStdString();
-    for (const auto& model : m_modelsData["models"]) {
-        if (!model.is_object() || readString(model, "id", "") != id) continue;
-
-        m_modelsData["activeModelId"] = id;
-        applyModelConfig(model);
-        saveModels();
-        emit modelsChanged();
-        emit apiEndpointChanged();
-        emit apiKeyChanged();
-        emit modelChanged();
-        emit apiProtocolChanged();
-        emit temperatureChanged();
-        info("活动模型已切换为: {}", id);
-        return true;
+    if (!m_modelCatalog.setActiveModel(id)) {
+        warn("切换模型失败：未找到 id={}", id);
+        return false;
     }
-    m_lastModelError = QStringLiteral("未找到要切换的模型");
-    warn("切换模型失败：未找到 id={}", id);
-    return false;
+    if (const json* active = m_modelCatalog.activeModel()) applyModelConfig(*active);
+    saveModels();
+    emit modelsChanged();
+    emit apiEndpointChanged();
+    emit apiKeyChanged();
+    emit modelChanged();
+    emit apiProtocolChanged();
+    emit temperatureChanged();
+    info("活动模型已切换为: {}", id);
+    return true;
 }
 
-QString ChatBot::getActiveModel() {
-    const std::string activeId = readString(m_modelsData, "activeModelId", "");
-    for (const auto& model : m_modelsData.value("models", json::array())) {
-        if (readString(model, "id", "") != activeId) continue;
-        json result = model;
-        result.erase("apiKey"); // 旧资源库只需要 id / 能力标志，不返回完整密钥
-        result["apiKeySet"] = !readString(model, "apiKey", "").empty();
-        result["isActive"]  = true;
-        return QString::fromStdString(result.dump(2));
-    }
-    return "{}";
-}
+QString ChatBot::getActiveModel() { return QString::fromStdString(m_modelCatalog.activeModelJson()); }
 
-QString ChatBot::getActiveModelId() { return QString::fromStdString(readString(m_modelsData, "activeModelId", "")); }
+QString ChatBot::getActiveModelId() { return QString::fromStdString(m_modelCatalog.activeModelId()); }
 
-QString ChatBot::getLastModelError() { return m_lastModelError; }
+QString ChatBot::getLastModelError() { return QString::fromStdString(m_modelCatalog.lastError()); }
 
 int ChatBot::extraParamsMaxBytes() { return kModelExtraParamsMaxBytes; }
 
@@ -5154,17 +4038,13 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
         frequency,
         attempt
     );
-    const auto modelId = getAutoTitleModelId().toStdString();
-    json       model;
-    for (const auto& candidate : m_modelsData["models"])
-        if (candidate.value("id", "") == modelId) {
-            model = candidate;
-            break;
-        }
-    if (!model.is_object()) {
+    const auto  modelId  = getAutoTitleModelId().toStdString();
+    const json* modelPtr = m_modelCatalog.findModel(modelId);
+    if (!modelPtr) {
         warn("Auto-title skipped: selected model is missing (session={}, round={})", sessionId.toStdString(), round);
         return;
     }
+    const json model = *modelPtr;
     const QString endpoint = QString::fromStdString(model.value("endpoint", ""));
     const QString key      = QString::fromStdString(model.value("apiKey", ""));
     if (endpoint.isEmpty() || key.isEmpty()) {
@@ -5173,98 +4053,24 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
         return;
     }
 
-    // 标题只需要“用户问什么 + 助手答什么”：整段历史（尤其工具结果）既费 token，又容易
-    // 把话题带偏。这里只取首条用户输入、最近一条用户输入、本轮最终回答，各自截断，
-    // 总长控制在 ~1200 字符以内（纯文本、不含附件内容）。
-    const auto extractText = [](const MessageData& message) {
-        QString text = message.content;
-        for (const auto& part : message.parts)
-            if (part.type == "text") text += QLatin1Char('\n') + part.text;
-        // data:/base64 是机器载荷（历史里的内联图可能仍在），不能进标题 prompt。
-        if (text.contains("data:", Qt::CaseInsensitive) || text.contains("base64", Qt::CaseInsensitive))
-            return QString();
-        return text.simplified();
-    };
-    QString firstUserText;
-    QString lastUserText;
-    QString finalAnswerText;
-    for (const auto& message : session.messages) {
-        if (message.role != "user") continue;
-        const QString text = extractText(message);
-        if (text.isEmpty()) continue;
-        if (firstUserText.isEmpty()) firstUserText = text.left(240);
-        lastUserText = text.left(400);
-    }
-    for (auto it = session.messages.crbegin(); it != session.messages.crend(); ++it) {
-        if (it->role != "assistant") continue;
-        if (!it->toolCallsJson.isEmpty() && it->toolCallsJson != "[]") continue;
-        finalAnswerText = extractText(*it).left(400);
-        if (!finalAnswerText.isEmpty()) break;
-    }
-    if (firstUserText.isEmpty() && lastUserText.isEmpty() && finalAnswerText.isEmpty()) return;
+    const QString prompt = buildAutoTitlePrompt(session.messages);
+    if (prompt.isEmpty()) return;
 
-    QString prompt = QStringLiteral(
-        "请综合用户的问题和助手的回答，概括这段对话的主题，生成一个不超过16个汉字的标题。"
-        "只输出标题，不要解释、引号、标点列表或工具调用。\n\n"
-    );
-    if (!firstUserText.isEmpty()) prompt += QStringLiteral("用户：") + firstUserText + QLatin1Char('\n');
-    if (!lastUserText.isEmpty() && lastUserText != firstUserText)
-        prompt += QStringLiteral("用户（最近）：") + lastUserText + QLatin1Char('\n');
-    if (!finalAnswerText.isEmpty()) prompt += QStringLiteral("助手（最近回复）：") + finalAnswerText;
     const bool  responses = model.value("apiProtocol", "chat_completions") == "responses";
     const bool  anthropic = !responses && endpoint.contains("/messages");
-    QJsonObject body;
-    // Preserve provider-specific model parameters, then enforce a bounded text-only request.
+    QJsonObject extraParams;
     if (model.contains("extraParams")) {
         const auto       extra = model["extraParams"];
         const QByteArray bytes = QByteArray::fromStdString(extra.is_string() ? extra.get<std::string>() : extra.dump());
-        body                   = QJsonDocument::fromJson(bytes).object();
+        extraParams            = QJsonDocument::fromJson(bytes).object();
     }
-    for (const auto& field :
-         {"tools",
-          "tool_choice",
-          "parallel_tool_calls",
-          "stream_options",
-          "messages",
-          "input",
-          "instructions",
-          "response_format",
-          "text",
-          "modalities",
-          "audio",
-          "max_tokens",
-          "max_completion_tokens",
-          "max_output_tokens",
-          "previous_response_id",
-          "conversation",
-          "prompt",
-          "store"})
-        body.remove(field);
-    body["model"]  = QString::fromStdString(model.value("modelId", ""));
-    body["stream"] = false;
-    // 标题最多 16 个汉字：非推理模型 64 个输出 token 足够（原来是 256，纯浪费）；推理模型
-    // 的思维链也算输出 token，保留 128 的余量，否则可能只吐思考、不吐标题。字段名仍按各家
-    // 规范（o1/o3/o4/gpt-5 走 max_completion_tokens，其它走 max_tokens）。
-    const QString titleModelName = QString::fromStdString(model.value("modelId", ""));
-    const bool    reasoningTitleModel =
-        titleModelName.startsWith("o1") || titleModelName.startsWith("o3") || titleModelName.startsWith("o4")
-        || titleModelName.startsWith("gpt-5") || titleModelName.contains("reasoner", Qt::CaseInsensitive)
-        || titleModelName.contains("thinking", Qt::CaseInsensitive);
-    const int titleTokenLimit = reasoningTitleModel ? 128 : 64;
-    if (responses) {
-        body["input"]             = prompt;
-        body["store"]             = false;
-        body["max_output_tokens"] = titleTokenLimit;
-    } else {
-        body["messages"] = QJsonArray{
-            QJsonObject{{"role", "user"}, {"content", prompt}}
-        };
-        const auto name = body["model"].toString();
-        const bool completionLimit =
-            !anthropic
-            && (name.startsWith("o1") || name.startsWith("o3") || name.startsWith("o4") || name.startsWith("gpt-5"));
-        body[completionLimit ? "max_completion_tokens" : "max_tokens"] = titleTokenLimit;
-    }
+    const QJsonObject body = buildAutoTitleRequestBody(
+        QString::fromStdString(model.value("modelId", "")),
+        extraParams,
+        prompt,
+        responses,
+        anthropic
+    );
     HttpRequestOptions opts;
     opts.contentType = QStringLiteral("application/json");
     if (anthropic) opts.anthropicApiKey = key.toUtf8();
@@ -5312,32 +4118,14 @@ void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
                      configSnapshot == autoTitleConfig());
                 return;
             }
-            bool sameModel = false;
-            for (const auto& candidate : m_modelsData["models"])
-                if (candidate.value("id", "") == modelId && candidate == model) sameModel = true;
+            const json* currentModel = m_modelCatalog.findModel(modelId);
+            const bool  sameModel    = currentModel != nullptr && *currentModel == model;
             auto& target = m_sessions[sessionId];
             if (!sameModel || target.manualTitle || target.completedRounds != round
                 || !sameConversation(target.messages, conversationSnapshot))
                 return;
-            const auto object = QJsonDocument::fromJson(resp.body).object();
-            QString    title;
-            if (responses) {
-                if (object["status"].toString() != "completed") return;
-                title = responseOutputText(object["output"].toArray());
-            } else if (anthropic) {
-                if (object["stop_reason"].toString() != "end_turn") return;
-                for (const auto& block : object["content"].toArray())
-                    if (block.toObject()["type"].toString() == "text") title += block.toObject()["text"].toString();
-            } else {
-                const auto choices = object["choices"].toArray();
-                if (choices.isEmpty()) return;
-                const auto choice = choices.first().toObject();
-                if (choice["finish_reason"].toString() != "stop") return;
-                title = choice["message"].toObject()["content"].toString();
-            }
-            title = splitEmbeddedContent(title).answer.simplified();
-            if (title.isEmpty() || title.size() > 80 || title.contains("data:", Qt::CaseInsensitive)) return;
-            const QString candidate = title.left(32);
+            const QString candidate = extractAutoTitleResponse(resp.body, responses, anthropic);
+            if (candidate.isEmpty()) return;
             // 标题没变就不要写盘、也不要发 sessionsChanged（列表重排/闪烁都来自多余的通知）。
             if (candidate == target.title) {
                 debug(
@@ -5411,7 +4199,7 @@ QString ChatBot::createSession(const QString& title) {
     if (m_sessions.contains(m_currentSessionId) && currentMessages().isEmpty()) {
         cancelRequest();
         // 复用同一个空会话开新对话：用量统计同样归零（“新会话”语义）。
-        m_sessionUsage.remove(m_currentSessionId);
+        m_usageTracker.removeSession(m_currentSessionId);
         emit usageStatsChanged();
         return m_currentSessionId;
     }
@@ -5430,7 +4218,7 @@ QString ChatBot::createSession(const QString& title) {
     m_sessions.insert(session.id, session);
     m_currentSessionId = session.id;
     // 新会话从零开始统计用量。
-    m_sessionUsage.remove(session.id);
+    m_usageTracker.removeSession(session.id);
     saveSessions();
     emit messagesChanged();
     emit sessionsChanged();
@@ -5455,7 +4243,7 @@ bool ChatBot::deleteSession(const QString& sessionId) {
     }
     m_observedMessages.remove(sessionId);
     m_sessions.remove(sessionId);
-    m_sessionUsage.remove(sessionId);
+    m_usageTracker.removeSession(sessionId);
     AttachmentManager::removeSession(QFileInfo(sessionsFilePath()).absolutePath(), sessionId);
     if (m_currentSessionId == sessionId) {
         cancelTitleRequest();
@@ -5524,91 +4312,30 @@ void ChatBot::initSearch() {
     json aiCfg = mod::Config::getInstance().read("ai");
     if (aiCfg.is_null() || !aiCfg.is_object()) return;
 
-    json s = json::object();
-    if (aiCfg.contains("search") && aiCfg["search"].is_object()) s = aiCfg["search"];
-
-    const auto strOf = [](const json& o, const char* key, const std::string& def) {
-        return (o.contains(key) && o[key].is_string()) ? o[key].get<std::string>() : def;
-    };
-    const auto intOf = [](const json& o, const char* key, int def) {
-        return (o.contains(key) && o[key].is_number_integer()) ? o[key].get<int>() : def;
-    };
-    const auto boolOf = [](const json& o, const char* key, bool def) {
-        return (o.contains(key) && o[key].is_boolean()) ? o[key].get<bool>() : def;
-    };
-
-    QString provider = QString::fromStdString(strOf(s, "provider", "off"));
-    if (provider != "off" && provider != "tavily" && provider != "deepseek") provider = "off";
-
-    m_nativeSearchEnabled   = boolOf(s, "native_enabled", true);
-    m_searchProvider        = provider;
-    m_searchEnabled         = boolOf(s, "enabled", false);
-    m_searchCount           = qBound(1, intOf(s, "count", 5), 50);
-    m_searchNeedContent     = boolOf(s, "need_content", false);
-    m_searchMaxChars        = qBound(500, intOf(s, "max_chars", 6000), 20000);
-    m_searchTavilyKey       = QString::fromStdString(strOf(s, "tavily_api_key", ""));
-    m_searchTavilyDepth     = QString::fromStdString(strOf(s, "tavily_search_depth", "advanced"));
-    m_searchDeepseekKey     = QString::fromStdString(strOf(s, "deepseek_api_key", ""));
-    m_searchDeepseekBaseUrl = QString::fromStdString(strOf(s, "deepseek_base_url", "https://api.deepseek.com"));
-    if (m_searchDeepseekBaseUrl.trimmed().isEmpty()) m_searchDeepseekBaseUrl = "https://api.deepseek.com";
-
-    // 迁移旧的 ai.tavily：只在新的配置还没有任何内容时执行一次
-    const json old = (aiCfg.contains("tavily") && aiCfg["tavily"].is_object()) ? aiCfg["tavily"] : json::object();
-    if (m_searchTavilyKey.isEmpty() && m_searchProvider == "off") {
-        const QString oldKey = QString::fromStdString(strOf(old, "api_key", ""));
-        if (!oldKey.isEmpty()) {
-            m_searchTavilyKey   = oldKey;
-            m_searchTavilyDepth = QString::fromStdString(strOf(old, "search_depth", "advanced"));
-            m_searchCount       = qBound(1, intOf(old, "max_results", 5), 50);
-            m_searchEnabled     = boolOf(old, "enabled", false);
-            m_searchProvider    = m_searchEnabled ? "tavily" : "off";
-            saveSearchConfig();
-            info("已迁移旧的 Tavily 配置到 ai.search");
-        }
+    bool migrated = false;
+    m_webSearch.initFromAiConfig(aiCfg, &migrated);
+    if (migrated) {
+        saveSearchConfig();
+        info("已迁移旧的 Tavily 配置到 ai.search");
     }
 
     emit searchConfigChanged();
     emit tavilyConfigChanged();
     info(
         "网络搜索配置已加载, provider={}, enabled={}, configured={}",
-        m_searchProvider.toStdString(),
-        m_searchEnabled,
+        m_webSearch.provider().toStdString(),
+        m_webSearch.enabled(),
         searchConfigured()
     );
 }
 
 void ChatBot::saveSearchConfig() {
     json aiCfg = mod::Config::getInstance().read("ai");
-    if (aiCfg.is_null() || !aiCfg.is_object()) aiCfg = json::object();
-    if (!aiCfg.contains("search") || !aiCfg["search"].is_object()) aiCfg["search"] = json::object();
-
-    json& s                  = aiCfg["search"];
-    s["native_enabled"]      = m_nativeSearchEnabled;
-    s["provider"]            = m_searchProvider.toStdString();
-    s["enabled"]             = m_searchEnabled;
-    s["count"]               = m_searchCount;
-    s["need_content"]        = m_searchNeedContent;
-    s["max_chars"]           = m_searchMaxChars;
-    s["tavily_api_key"]      = m_searchTavilyKey.toStdString();
-    s["tavily_search_depth"] = m_searchTavilyDepth.toStdString();
-    s["deepseek_api_key"]    = m_searchDeepseekKey.toStdString();
-    s["deepseek_base_url"]   = m_searchDeepseekBaseUrl.toStdString();
-
-    // 旧字段同步一份，回退旧版本时仍可用
-    if (!aiCfg.contains("tavily") || !aiCfg["tavily"].is_object()) aiCfg["tavily"] = json::object();
-    aiCfg["tavily"]["api_key"]      = m_searchTavilyKey.toStdString();
-    aiCfg["tavily"]["search_depth"] = m_searchTavilyDepth.toStdString();
-    aiCfg["tavily"]["max_results"]  = m_searchCount;
-    aiCfg["tavily"]["enabled"]      = (m_searchProvider == "tavily" && m_searchEnabled);
-
+    m_webSearch.writeToAiConfig(aiCfg);
     mod::Config::getInstance().write("ai", aiCfg, true);
 }
 
-bool ChatBot::searchConfigured() const {
-    if (m_searchProvider == "tavily") return !m_searchTavilyKey.isEmpty();
-    if (m_searchProvider == "deepseek") return !effectiveSearchKey().isEmpty();
-    return false;
-}
+bool ChatBot::searchConfigured() const { return m_webSearch.configured(m_apiKey); }
 
 bool ChatBot::getNativeSearchActive() const {
     // DeepSeek 原生联网工具同样接管上层搜索服务：开启后上层「搜索服务」冻结为「DeepSeek 原生」，
@@ -5623,9 +4350,7 @@ bool ChatBot::getNativeSearchActive() const {
 // -----------------------------------------------------------------------
 
 bool ChatBot::deepseekAdapterActive() const {
-    // 唯一判定点：模型开了适配开关 **且** endpoint 指向官方域名。
-    // 域名是硬门槛——中转/第三方端点收到 DeepSeek 专有字段会直接 400。
-    return m_deepseekAdapter && isOfficialHttps(QUrl(m_apiEndpoint), QStringLiteral("api.deepseek.com"));
+    return isDeepSeekAdapterActive(m_deepseekAdapter, m_apiEndpoint);
 }
 
 bool ChatBot::getDeepseekAdapterActive() const { return deepseekAdapterActive(); }
@@ -5681,20 +4406,14 @@ void ChatBot::applyNativeSessionTitle(const QString& title) {
 }
 
 void ChatBot::setNativeSearchEnabled(bool v) {
-    if (m_nativeSearchEnabled == v) return;
-    m_nativeSearchEnabled = v;
+    if (!m_webSearch.setNativeEnabled(v)) return;
     saveSearchConfig();
     emit searchConfigChanged();
 }
 
 bool ChatBot::searchToolAvailable() const {
     // 厂商搜索接管当前模型的搜索；保留外部服务配置，供切回其他模型时使用。
-    return !getNativeSearchActive() && m_capToolCall && m_searchEnabled && searchConfigured();
-}
-
-QString ChatBot::effectiveSearchKey() const {
-    if (m_searchProvider == "deepseek") return m_searchDeepseekKey.isEmpty() ? m_apiKey : m_searchDeepseekKey;
-    return m_searchTavilyKey;
+    return !getNativeSearchActive() && m_capToolCall && m_webSearch.enabled() && searchConfigured();
 }
 
 void ChatBot::setSearchProvider(const QString& provider) {
@@ -5704,26 +4423,21 @@ void ChatBot::setSearchProvider(const QString& provider) {
         info("忽略搜索服务切换：当前由 DeepSeek 原生联网工具接管（保留原选择）");
         return;
     }
-    const QString p = (provider == "tavily" || provider == "deepseek") ? provider : "off";
-    if (m_searchProvider == p) return;
-    m_searchProvider = p;
+    if (!m_webSearch.setProvider(provider)) return;
     saveSearchConfig();
     emit searchConfigChanged();
     emit tavilyConfigChanged();
 }
 
 void ChatBot::setSearchEnabled(bool v) {
-    if (m_searchEnabled == v) return;
-    m_searchEnabled = v;
+    if (!m_webSearch.setEnabled(v)) return;
     saveSearchConfig();
     emit searchConfigChanged();
     emit tavilyConfigChanged();
 }
 
 void ChatBot::setSearchCount(int count) {
-    count = qBound(1, count, 50);
-    if (m_searchCount == count) return;
-    m_searchCount = count;
+    if (!m_webSearch.setCount(count)) return;
     saveSearchConfig();
     emit searchConfigChanged();
     emit tavilyConfigChanged();
@@ -5731,74 +4445,26 @@ void ChatBot::setSearchCount(int count) {
 
 // 旧属性：只映射 Tavily，保留给旧版资源库
 void ChatBot::setTavilyEnabled(bool v) {
-    m_searchEnabled = v;
-    if (v && m_searchProvider == "off") m_searchProvider = "tavily";
+    m_webSearch.setTavilyEnabled(v);
     saveSearchConfig();
     emit searchConfigChanged();
     emit tavilyConfigChanged();
 }
 
-QString ChatBot::getSearchConfig() {
-    json obj;
-    obj["nativeEnabled"]   = m_nativeSearchEnabled;
-    obj["provider"]        = m_searchProvider.toStdString();
-    obj["enabled"]         = m_searchEnabled;
-    obj["count"]           = m_searchCount;
-    obj["needContent"]     = m_searchNeedContent;
-    obj["tavilyApiKey"]    = m_searchTavilyKey.toStdString();
-    obj["deepseekApiKey"]  = m_searchDeepseekKey.toStdString();
-    obj["deepseekBaseUrl"] = m_searchDeepseekBaseUrl.toStdString();
-    return QString::fromStdString(obj.dump(2));
-}
+QString ChatBot::getSearchConfig() { return m_webSearch.configJson(); }
 
 void ChatBot::setSearchConfig(const QString& configJson) {
-    QJsonDocument doc = QJsonDocument::fromJson(configJson.toUtf8());
-    if (!doc.isObject()) return;
-
-    QJsonObject obj = doc.object();
-    if (obj.contains("nativeEnabled")) m_nativeSearchEnabled = obj["nativeEnabled"].toBool();
-    if (obj.contains("provider")) {
-        const QString p = obj["provider"].toString();
-        if (p == "off" || p == "tavily" || p == "deepseek") m_searchProvider = p;
-    }
-    if (obj.contains("enabled")) m_searchEnabled = obj["enabled"].toBool();
-    if (obj.contains("count")) m_searchCount = qBound(1, obj["count"].toInt(5), 50);
-    if (obj.contains("needContent")) m_searchNeedContent = obj["needContent"].toBool();
-    if (obj.contains("tavilyApiKey")) m_searchTavilyKey = obj["tavilyApiKey"].toString();
-    if (obj.contains("deepseekApiKey")) m_searchDeepseekKey = obj["deepseekApiKey"].toString();
-    if (obj.contains("deepseekBaseUrl")) {
-        const QString url       = obj["deepseekBaseUrl"].toString().trimmed();
-        m_searchDeepseekBaseUrl = url.isEmpty() ? "https://api.deepseek.com" : url;
-    }
-
+    if (!m_webSearch.applyConfigJson(configJson)) return;
     saveSearchConfig();
     emit searchConfigChanged();
     emit tavilyConfigChanged();
     info("网络搜索配置已保存");
 }
 
-QString ChatBot::getTavilyConfig() {
-    json obj;
-    obj["apiKey"]      = m_searchTavilyKey.toStdString();
-    obj["searchDepth"] = m_searchTavilyDepth.toStdString();
-    obj["maxResults"]  = m_searchCount;
-    obj["enabled"]     = getTavilyEnabled();
-    return QString::fromStdString(obj.dump(2));
-}
+QString ChatBot::getTavilyConfig() { return m_webSearch.tavilyConfigJson(); }
 
 void ChatBot::setTavilyConfig(const QString& configJson) {
-    QJsonDocument doc = QJsonDocument::fromJson(configJson.toUtf8());
-    if (!doc.isObject()) return;
-
-    QJsonObject obj = doc.object();
-    if (obj.contains("apiKey")) m_searchTavilyKey = obj["apiKey"].toString();
-    if (obj.contains("searchDepth")) m_searchTavilyDepth = obj["searchDepth"].toString();
-    if (obj.contains("maxResults")) m_searchCount = qBound(1, obj["maxResults"].toInt(5), 50);
-    if (obj.contains("enabled")) {
-        m_searchEnabled = obj["enabled"].toBool();
-        if (m_searchEnabled && m_searchProvider == "off") m_searchProvider = "tavily";
-    }
-
+    if (!m_webSearch.applyTavilyConfigJson(configJson)) return;
     saveSearchConfig();
     emit searchConfigChanged();
     emit tavilyConfigChanged();
@@ -5811,7 +4477,7 @@ void ChatBot::injectToolDefinitions(QJsonObject& requestBody) {
     opts.deepseekAdapter     = deepseekAdapterActive();
     opts.anthropicEndpoint   = m_apiEndpoint.contains(QStringLiteral("/messages"), Qt::CaseInsensitive);
     opts.capNativeWebTools   = m_capNativeWebTools;
-    opts.nativeSearchEnabled = m_nativeSearchEnabled;
+    opts.nativeSearchEnabled = m_webSearch.nativeEnabled();
     opts.nativeSearchActive  = getNativeSearchActive();
     opts.capReadUrl          = m_capReadUrl;
     opts.capImageGeneration  = m_capImageGeneration;
@@ -5924,219 +4590,7 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
 }
 
 void ChatBot::executeWebSearch(const QString& toolCallId, const QString& query) {
-    if (m_searchProvider == "deepseek") executeDeepSeekSearch(toolCallId, query);
-    else executeTavilySearch(toolCallId, query);
-}
-
-QString ChatBot::formatSearchResults(const QString& query, const QJsonArray& results, bool includeContent) const {
-    QString   formatted           = QString("网络搜索结果（查询: \"%1\"）：\n\n").arg(query);
-    int       count               = 0;
-    const int perItemContentLimit = 1500;
-
-    for (const auto& val : results) {
-        QJsonObject r = val.toObject();
-
-        QString title = r["title"].toString();
-        QString url   = r["url"].toString();
-        // summary 是官方给模型阅读的长摘要；snippet/content 作为兼容回退
-        QString summary = r["summary"].toString();
-        if (summary.isEmpty()) summary = r["snippet"].toString();
-        if (summary.isEmpty()) summary = r["content"].toString();
-        if (summary.isEmpty() && url.isEmpty()) continue;
-
-        QStringList meta;
-        QString     date = r["date"].toString();
-        if (date.isEmpty()) date = r["published_date"].toString();
-        if (!date.isEmpty()) meta << date;
-        const QString site = r["site_name"].toString();
-        if (!site.isEmpty()) meta << site;
-
-        QString item = QString("%1. %2\n   %3\n").arg(++count).arg(title.isEmpty() ? url : title).arg(url);
-        if (!meta.isEmpty()) item += "   " + meta.join(" | ") + "\n";
-
-        if (!summary.isEmpty()) {
-            if (summary.length() > 800) summary = summary.left(800) + "…";
-            summary.replace("\n", " ");
-            item += "   " + summary + "\n";
-        }
-        item += "\n";
-
-        if (includeContent) {
-            QString content = r["content"].toString();
-            if (!content.isEmpty()) {
-                if (content.length() > perItemContentLimit) content = content.left(perItemContentLimit) + "…";
-                item += content + "\n\n";
-            }
-        }
-
-        if (formatted.length() + item.length() > m_searchMaxChars) {
-            formatted += "（结果已按长度截断）\n";
-            break;
-        }
-        formatted += item;
-    }
-
-    return count == 0 ? QString() : formatted;
-}
-
-void ChatBot::executeTavilySearch(const QString& toolCallId, const QString& query) {
-    info("Tavily 搜索: {}", query.toStdString());
-    emit webSearchStarted(toolCallId, query);
-    emit tavilySearchStarted(toolCallId, query);
-
-    QJsonObject body;
-    body["query"]        = query;
-    body["search_depth"] = m_searchTavilyDepth;
-    body["max_results"]  = m_searchCount;
-
-    HttpRequestOptions opts;
-    opts.contentType = QStringLiteral("application/json");
-    opts.bearerToken = m_searchTavilyKey.toUtf8();
-    const QByteArray data = QJsonDocument(body).toJson(QJsonDocument::Compact);
-
-    m_httpRunner.post(
-        this,
-        QUrl("https://api.tavily.com/search"),
-        data,
-        opts,
-        [this, toolCallId, query](const HttpResponse& resp) {
-            if (m_cancelled) return;
-
-            const auto       netError = resp.error;
-            const QString    errMsg   = resp.errorString;
-            const QByteArray raw      = resp.body;
-
-        if (netError != QNetworkReply::NoError) {
-            warn("Tavily 搜索失败: {}", errMsg.toStdString());
-            submitToolResultBatched(toolCallId, "web_search", "搜索失败: " + errMsg);
-            emit webSearchFinished(toolCallId, false, errMsg, errMsg);
-            emit tavilySearchFinished(toolCallId, false, errMsg, errMsg);
-            return;
-        }
-
-        QJsonDocument doc = QJsonDocument::fromJson(raw);
-        if (!doc.isObject()) {
-            submitToolResultBatched(toolCallId, "web_search", "搜索失败: 响应格式错误");
-            emit webSearchFinished(toolCallId, false, "响应格式错误", "响应格式错误");
-            emit tavilySearchFinished(toolCallId, false, "响应格式错误", "响应格式错误");
-            return;
-        }
-
-        const QJsonArray results   = doc.object()["results"].toArray();
-        const QString    formatted = formatSearchResults(query, results, true);
-        if (formatted.isEmpty()) {
-            submitToolResultBatched(toolCallId, "web_search", "未找到相关结果");
-            emit webSearchFinished(toolCallId, true, "未找到结果", "未找到相关结果");
-            emit tavilySearchFinished(toolCallId, true, "未找到结果", "未找到相关结果");
-            return;
-        }
-
-        const int count = results.size();
-        submitToolResultBatched(toolCallId, "web_search", formatted);
-        emit webSearchFinished(toolCallId, true, QString("找到 %1 条结果").arg(count), formatted);
-        emit tavilySearchFinished(toolCallId, true, QString("找到 %1 条结果").arg(count), formatted);
-        info("Tavily 搜索完成，找到 {} 条结果", count);
-    });
-}
-
-void ChatBot::executeDeepSeekSearch(const QString& toolCallId, const QString& query) {
-    info("DeepSeek 搜索: {}", query.toStdString());
-    emit webSearchStarted(toolCallId, query);
-    emit tavilySearchStarted(toolCallId, query);
-    requestDeepSeekSearch(toolCallId, query, 0);
-}
-
-void ChatBot::requestDeepSeekSearch(const QString& toolCallId, const QString& query, int attempt) {
-    const QString key = effectiveSearchKey();
-    if (key.isEmpty()) {
-        const QString err = "未配置 DeepSeek API Key";
-        submitToolResultBatched(toolCallId, "web_search", "搜索失败: " + err);
-        emit webSearchFinished(toolCallId, false, err, err);
-        emit tavilySearchFinished(toolCallId, false, err, err);
-        return;
-    }
-
-    QJsonObject body;
-    body["query"]        = query;
-    body["count"]        = m_searchCount;
-    body["need_content"] = m_searchNeedContent;
-
-    // 允许配置 http(s)://host 或 http(s)://host/v1
-    QString base = m_searchDeepseekBaseUrl.trimmed();
-    while (base.endsWith('/')) base.chop(1);
-    if (base.endsWith("/v1")) base.chop(3);
-    const QUrl url(base + "/v1/tools/search");
-
-    HttpRequestOptions opts;
-    opts.contentType = QStringLiteral("application/json");
-    opts.bearerToken = key.toUtf8();
-    const QByteArray data = QJsonDocument(body).toJson(QJsonDocument::Compact);
-
-    m_httpRunner.post(
-        this,
-        url,
-        data,
-        opts,
-        [this, toolCallId, query, attempt](const HttpResponse& resp) {
-            if (m_cancelled) return;
-
-            const int        httpStatus  = resp.httpStatus;
-            const auto       netError    = resp.error;
-            const QString    netErrorStr = resp.errorString;
-            const QByteArray raw         = resp.body;
-
-        if (netError != QNetworkReply::NoError) {
-            const bool retryable = (httpStatus == 408 || httpStatus == 429 || httpStatus >= 500);
-            if (retryable && attempt < 1) {
-                info("DeepSeek 搜索暂时失败（HTTP {}），1.5s 后重试", httpStatus);
-                const auto seq = m_requestSeq;
-                QTimer::singleShot(1500, this, [this, toolCallId, query, attempt, seq]() {
-                    if (m_cancelled || seq != m_requestSeq) return;
-                    requestDeepSeekSearch(toolCallId, query, attempt + 1);
-                });
-                return;
-            }
-
-            QString errMsg;
-            // DeepSeek 错误格式：{"error":{"message":"...", ...}}
-            const QJsonObject errObj = QJsonDocument::fromJson(raw).object()["error"].toObject();
-            if (errObj.contains("message")) errMsg = errObj["message"].toString();
-            if (errMsg.isEmpty()) {
-                if (httpStatus == 401) errMsg = "DeepSeek API Key 无效";
-                else if (httpStatus == 402) errMsg = "DeepSeek 账户余额不足，请充值后重试";
-                else if (httpStatus == 429) errMsg = "搜索请求过于频繁，请稍后再试";
-                else errMsg = netErrorStr;
-            }
-            warn("DeepSeek 搜索失败: HTTP {}, {}", httpStatus, errMsg.toStdString());
-            submitToolResultBatched(toolCallId, "web_search", "搜索失败: " + errMsg);
-            emit webSearchFinished(toolCallId, false, errMsg, errMsg);
-            emit tavilySearchFinished(toolCallId, false, errMsg, errMsg);
-            return;
-        }
-
-        QJsonDocument doc = QJsonDocument::fromJson(raw);
-        if (!doc.isObject()) {
-            submitToolResultBatched(toolCallId, "web_search", "搜索失败: 响应格式错误");
-            emit webSearchFinished(toolCallId, false, "响应格式错误", "响应格式错误");
-            emit tavilySearchFinished(toolCallId, false, "响应格式错误", "响应格式错误");
-            return;
-        }
-
-        const QJsonArray results   = doc.object()["results"].toArray();
-        const QString    formatted = formatSearchResults(query, results, m_searchNeedContent);
-        if (formatted.isEmpty()) {
-            submitToolResultBatched(toolCallId, "web_search", "未找到相关结果");
-            emit webSearchFinished(toolCallId, true, "未找到结果", "未找到相关结果");
-            emit tavilySearchFinished(toolCallId, true, "未找到结果", "未找到相关结果");
-            return;
-        }
-
-        const int count = results.size();
-        submitToolResultBatched(toolCallId, "web_search", formatted);
-        emit webSearchFinished(toolCallId, true, QString("找到 %1 条结果").arg(count), formatted);
-        emit tavilySearchFinished(toolCallId, true, QString("找到 %1 条结果").arg(count), formatted);
-        info("DeepSeek 搜索完成，找到 {} 条结果", count);
-    });
+    m_webSearch.execute(this, toolCallId, query);
 }
 
 

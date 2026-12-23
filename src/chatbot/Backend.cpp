@@ -22,7 +22,6 @@
 #include "mod/Config.h"
 #include "mod/Mod.h"
 #include "shell/ShellCommandPolicy.h"
-#include "shell/ShellPrivileges.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -514,6 +513,32 @@ ChatBot::ChatBot()
     initModels();
     initPrompts();
     initSearch();
+    ShellToolExecutor::Callbacks shellCallbacks;
+    shellCallbacks.isRequestCurrent = [this](const QueuedShellExec& request) {
+        return isShellRequestCurrent(request);
+    };
+    shellCallbacks.updateTool = [this](
+                                    const QString& id,
+                                    const QString& status,
+                                    const QString& text,
+                                    const QString& result
+                                ) { updateTool(id, status, text, result); };
+    shellCallbacks.submitToolResult = [this](const QString& id, const QString& resultText) {
+        submitToolResultBatched(id, "shell_exec", resultText);
+    };
+    shellCallbacks.onPending = [this](const QString& id, const QString& command) {
+        emit shellCommandPending(id, command);
+    };
+    shellCallbacks.onStarted = [this](const QString& id, const QString& command) {
+        emit shellCommandStarted(id, command);
+    };
+    shellCallbacks.onFinished = [this](const QString& id, bool ok, const QString& summary, const QString& result) {
+        emit shellCommandFinished(id, ok, summary, result);
+    };
+    shellCallbacks.onConfigChanged = [this]() { emit shellToolConfigChanged(); };
+    shellCallbacks.logInfo         = [this](const std::string& msg) { info("{}", msg); };
+    shellCallbacks.logWarn         = [this](const std::string& msg) { warn("{}", msg); };
+    m_shellExecutor.setCallbacks(std::move(shellCallbacks));
     initShellTool();
     initMathRender();
     initSessions();
@@ -545,11 +570,8 @@ ChatBot::~ChatBot() {
     cancelTitleRequest();
     invalidateBalance();
     finishSessionSaves();
-    // 清理排队/待确认/正在执行的 shell 命令；进程组 kill 在 cleanupShellExec 中处理。
-    m_pendingShellExecs.clear();
-    m_queuedShellExecs.clear();
-    const auto activeKeys = m_activeShellExecs.keys();
-    for (const auto& key : activeKeys) cleanupShellExec(key);
+    // 清理排队/待确认/正在执行的 shell 命令；进程组 kill 在 ShellToolExecutor::cleanup 中处理。
+    m_shellExecutor.clearAll();
 }
 
 // -----------------------------------------------------------------------
@@ -588,6 +610,32 @@ void ChatBot::applyAiConfigReload() {
     initModels();
     initPrompts();
     initSearch();
+    ShellToolExecutor::Callbacks shellCallbacks;
+    shellCallbacks.isRequestCurrent = [this](const QueuedShellExec& request) {
+        return isShellRequestCurrent(request);
+    };
+    shellCallbacks.updateTool = [this](
+                                    const QString& id,
+                                    const QString& status,
+                                    const QString& text,
+                                    const QString& result
+                                ) { updateTool(id, status, text, result); };
+    shellCallbacks.submitToolResult = [this](const QString& id, const QString& resultText) {
+        submitToolResultBatched(id, "shell_exec", resultText);
+    };
+    shellCallbacks.onPending = [this](const QString& id, const QString& command) {
+        emit shellCommandPending(id, command);
+    };
+    shellCallbacks.onStarted = [this](const QString& id, const QString& command) {
+        emit shellCommandStarted(id, command);
+    };
+    shellCallbacks.onFinished = [this](const QString& id, bool ok, const QString& summary, const QString& result) {
+        emit shellCommandFinished(id, ok, summary, result);
+    };
+    shellCallbacks.onConfigChanged = [this]() { emit shellToolConfigChanged(); };
+    shellCallbacks.logInfo         = [this](const std::string& msg) { info("{}", msg); };
+    shellCallbacks.logWarn         = [this](const std::string& msg) { warn("{}", msg); };
+    m_shellExecutor.setCallbacks(std::move(shellCallbacks));
     initShellTool();
     initMathRender();
 
@@ -618,6 +666,32 @@ void ChatBot::sanitizeConfig() {
     initModels();
     initPrompts();
     initSearch();
+    ShellToolExecutor::Callbacks shellCallbacks;
+    shellCallbacks.isRequestCurrent = [this](const QueuedShellExec& request) {
+        return isShellRequestCurrent(request);
+    };
+    shellCallbacks.updateTool = [this](
+                                    const QString& id,
+                                    const QString& status,
+                                    const QString& text,
+                                    const QString& result
+                                ) { updateTool(id, status, text, result); };
+    shellCallbacks.submitToolResult = [this](const QString& id, const QString& resultText) {
+        submitToolResultBatched(id, "shell_exec", resultText);
+    };
+    shellCallbacks.onPending = [this](const QString& id, const QString& command) {
+        emit shellCommandPending(id, command);
+    };
+    shellCallbacks.onStarted = [this](const QString& id, const QString& command) {
+        emit shellCommandStarted(id, command);
+    };
+    shellCallbacks.onFinished = [this](const QString& id, bool ok, const QString& summary, const QString& result) {
+        emit shellCommandFinished(id, ok, summary, result);
+    };
+    shellCallbacks.onConfigChanged = [this]() { emit shellToolConfigChanged(); };
+    shellCallbacks.logInfo         = [this](const std::string& msg) { info("{}", msg); };
+    shellCallbacks.logWarn         = [this](const std::string& msg) { warn("{}", msg); };
+    m_shellExecutor.setCallbacks(std::move(shellCallbacks));
     initShellTool();
     initMathRender();
 
@@ -1738,23 +1812,19 @@ void ChatBot::callVisionProxy(
 // -----------------------------------------------------------------------
 
 // Display state is scoped to a response and session, independently of API call IDs.
-static bool toolTerminal(const QString& state) {
-    return state == "done" || state == "error" || state == "cancelled";
-}
-
 void ChatBot::attachResponseMetadata(MessageData& message) const {
-    message.messageId = m_responseMessageId;
-    message.toolStates = m_responseToolStates;
+    message.messageId  = m_responseMessageId;
+    message.toolStates = m_toolTracker.states();
 }
 
 void ChatBot::persistPartialResponse() {
     if (m_responseMessageId.isEmpty() || m_responseSessionId != m_currentSessionId) return;
     for (const auto& message : currentMessages())
         if (message.messageId == m_responseMessageId) return;
-    if (m_currentStreamBuffer.isEmpty() && m_currentReasoningBuffer.isEmpty() && m_responseToolStates.isEmpty()) return;
+    if (m_currentStreamBuffer.isEmpty() && m_currentReasoningBuffer.isEmpty() && !m_toolTracker.hasStates()) return;
     MessageData message;
-    message.role = "assistant";
-    message.content = sanitizeAnswerText(m_currentStreamBuffer);
+    message.role      = "assistant";
+    message.content   = sanitizeAnswerText(m_currentStreamBuffer);
     message.reasoning = m_currentReasoningBuffer;
     attachResponseMetadata(message);
     currentMessages().append(message);
@@ -1765,9 +1835,8 @@ void ChatBot::persistPartialResponse() {
 QVariantList ChatBot::getToolStates() const {
     QVariantList states;
     for (const auto& message : currentMessages()) states += message.toolStates;
-    if (m_responseSessionId == m_currentSessionId
-        && (hasForegroundReplies() || !m_toolCallBatch.isEmpty())) {
-        for (const auto& value : m_responseToolStates) {
+    if (m_responseSessionId == m_currentSessionId && (hasForegroundReplies() || m_toolTracker.hasBatch())) {
+        for (const auto& value : m_toolTracker.states()) {
             bool found = false;
             for (const auto& stored : states) found |= stored.toMap().value("key") == value.toMap().value("key");
             if (!found) states.append(value);
@@ -1778,41 +1847,33 @@ QVariantList ChatBot::getToolStates() const {
 
 void ChatBot::publishTool(QVariantMap state) {
     if (m_responseSessionId != m_currentSessionId) return;
-    // One card represents this response's tool batch. Anchor it where the first
-    // tool appeared; later status updates must not move it past the answer.
-    auto anchor = m_responseToolStates.isEmpty() ? QVariantMap{} : m_responseToolStates.first().toMap();
-    if (anchor.isEmpty()) {
+    int answerOffset    = m_currentStreamBuffer.size();
+    int reasoningOffset = m_currentReasoningBuffer.size();
+    if (!m_toolTracker.hasStates()) {
         // Non-streaming local calls are published after their assistant message
         // is saved, without going through the streaming text buffers.
         for (const auto& message : currentMessages()) {
             if (message.messageId != m_responseMessageId) continue;
-            anchor["answerOffset"] = message.content.size();
-            anchor["reasoningOffset"] = message.reasoning.size();
+            answerOffset    = message.content.size();
+            reasoningOffset = message.reasoning.size();
             break;
         }
     }
-    state["answerOffset"] = anchor.value("answerOffset", m_currentStreamBuffer.size());
-    state["reasoningOffset"] = anchor.value("reasoningOffset", m_currentReasoningBuffer.size());
-    bool found = false;
-    for (auto& value : m_responseToolStates) {
-        const auto old = value.toMap();
-        if (old.value("key") != state.value("key")) continue;
-        if (toolTerminal(old.value("state").toString())) return;
-        value = state;
-        found = true;
-        break;
+    QVariantMap published;
+    bool        terminal = false;
+    if (!m_toolTracker.publishState(std::move(state), answerOffset, reasoningOffset, &published, &terminal)) {
+        return;
     }
-    if (!found) m_responseToolStates.append(state);
     bool persisted = false;
     for (auto& message : currentMessages()) {
         if (message.messageId != m_responseMessageId) continue;
-        message.toolStates = m_responseToolStates;
-        persisted = true;
+        message.toolStates = m_toolTracker.states();
+        persisted          = true;
         break;
     }
     // Save terminal states before a continuation can fail or the page is reopened.
-    if (persisted && toolTerminal(state.value("state").toString())) saveSessions();
-    emit toolStateChanged(state);
+    if (persisted && terminal) saveSessions();
+    emit toolStateChanged(published);
     emit toolStatesChanged();
 }
 
@@ -1823,49 +1884,59 @@ void ChatBot::prepareTool(int index, const json& call) {
     const auto arguments = fn.contains("arguments") && fn["arguments"].is_string()
         ? QString::fromStdString(fn["arguments"].get<std::string>()) : QString();
     const auto callId = QString::fromStdString(call.value("id", ""));
-    auto key = m_responseMessageId + ":tool:" + QString::number(index);
-    if (!callId.isEmpty()) {
-        for (const auto& value : m_responseToolStates) {
-            const auto previous = value.toMap();
-            if (!previous.value("server").toBool() && previous.value("callId").toString() == callId) {
-                key = previous.value("key").toString();
-                break;
-            }
-        }
-    }
-    QVariantMap state{
-        {"key", key},
-        {"batchId", m_responseMessageId}, {"sessionId", m_currentSessionId},
-        {"callId", callId},
-        {"name", name}, {"arguments", arguments},
-        {"state", "preparing"}, {"text", "准备调用：" + (name.isEmpty() ? QString("工具") : name)},
-        {"result", ""}, {"server", false}
-    };
-    publishTool(state);
+    publishTool(m_toolTracker.buildPreparedState(index, callId, name, arguments, m_responseMessageId, m_currentSessionId));
 }
 
 void ChatBot::updateTool(const QString& callId, const QString& status, const QString& text, const QString& result) {
-    for (const auto& value : m_responseToolStates) {
-        auto state = value.toMap();
-        if (state.value("callId").toString() != callId || state.value("server").toBool()) continue;
-        state["state"] = status;
-        state["text"] = text;
-        state["result"] = result;
-        publishTool(state);
+    if (m_responseSessionId != m_currentSessionId) return;
+    int answerOffset    = m_currentStreamBuffer.size();
+    int reasoningOffset = m_currentReasoningBuffer.size();
+    if (!m_toolTracker.hasStates()) {
+        for (const auto& message : currentMessages()) {
+            if (message.messageId != m_responseMessageId) continue;
+            answerOffset    = message.content.size();
+            reasoningOffset = message.reasoning.size();
+            break;
+        }
+    }
+    QVariantMap published;
+    bool        terminal = false;
+    if (!m_toolTracker.updateState(callId, status, text, result, answerOffset, reasoningOffset, &published, &terminal)) {
         return;
     }
+    bool persisted = false;
+    for (auto& message : currentMessages()) {
+        if (message.messageId != m_responseMessageId) continue;
+        message.toolStates = m_toolTracker.states();
+        persisted          = true;
+        break;
+    }
+    if (persisted && terminal) saveSessions();
+    emit toolStateChanged(published);
+    emit toolStatesChanged();
 }
 
 void ChatBot::finishOutstandingTools(const QString& status, const QString& reason) {
-    const auto states = m_responseToolStates;
-    for (const auto& value : states) {
-        auto state = value.toMap();
-        if (toolTerminal(state.value("state").toString())) continue;
-        state["state"] = status;
-        state["text"] = reason;
-        state["result"] = reason;
-        publishTool(state);
+    if (m_responseSessionId != m_currentSessionId) return;
+    bool       anyTerminal = false;
+    const auto updated     = m_toolTracker.finishOutstanding(
+        status,
+        reason,
+        m_currentStreamBuffer.size(),
+        m_currentReasoningBuffer.size(),
+        &anyTerminal
+    );
+    if (updated.isEmpty()) return;
+    bool persisted = false;
+    for (auto& message : currentMessages()) {
+        if (message.messageId != m_responseMessageId) continue;
+        message.toolStates = m_toolTracker.states();
+        persisted          = true;
+        break;
     }
+    if (persisted && anyTerminal) saveSessions();
+    for (const auto& state : updated) emit toolStateChanged(state);
+    emit toolStatesChanged();
 }
 
 void ChatBot::updateServerTool(const QJsonObject& item, const QString& status) {
@@ -1901,24 +1972,16 @@ void ChatBot::submitToolResult(const QString& toolCallId, const QString& toolNam
 }
 
 void ChatBot::submitToolResultBatched(const QString& toolCallId, const QString& toolName, const QString& result) {
-    bool accepted = false;
-    for (auto& entry : m_toolCallBatch) {
-        if (entry.id == toolCallId && !entry.resolved) {
-            accepted = true;
-            entry.resolved = true;
-            entry.result   = result;
-            break;
-        }
-    }
-    if (!accepted) return;
-    if (!m_toolFlushScheduled) {
-        m_toolFlushScheduled = true;
+    Q_UNUSED(toolName);
+    if (!m_toolTracker.submitResult(toolCallId, result)) return;
+    if (!m_toolTracker.flushScheduled()) {
+        m_toolTracker.setFlushScheduled(true);
         const auto batch = m_responseMessageId;
         const auto session = m_currentSessionId;
         const auto seq = m_requestSeq;
         QTimer::singleShot(0, this, [this, batch, session, seq]() {
             if (seq != m_requestSeq || batch != m_responseMessageId || session != m_currentSessionId) return;
-            m_toolFlushScheduled = false;
+            m_toolTracker.setFlushScheduled(false);
             tryFlushToolBatch();
         });
     }
@@ -1926,21 +1989,17 @@ void ChatBot::submitToolResultBatched(const QString& toolCallId, const QString& 
 
 void ChatBot::tryFlushToolBatch() {
     if (m_cancelled) return;
-    if (m_toolCallBatch.isEmpty()) return;
-
-    for (const auto& entry : m_toolCallBatch) {
-        if (!entry.resolved) return;
-    }
+    const auto ready = m_toolTracker.takeReadyBatch();
+    if (ready.isEmpty()) return;
 
     // 所有 tool call 都已完成，按顺序提交结果
-    for (const auto& entry : m_toolCallBatch) {
+    for (const auto& entry : ready) {
         MessageData toolMsg;
         toolMsg.role       = "tool";
         toolMsg.toolCallId = entry.id;
         toolMsg.content    = entry.result;
         currentMessages().append(toolMsg);
     }
-    m_toolCallBatch.clear();
 
     QJsonArray apiMessages = buildApiMessagesFromHistory();
 
@@ -1954,20 +2013,16 @@ void ChatBot::tryFlushToolBatch() {
 
 // 把尚未落库的工具调用结果补进历史
 void ChatBot::resolvePendingToolCalls(const QString& reason) {
-    if (m_toolCallBatch.isEmpty()) return;
+    const auto resolved = m_toolTracker.resolvePending(reason);
+    if (resolved.isEmpty()) return;
 
-    bool appended = false;
-    for (const auto& entry : m_toolCallBatch) {
-        if (entry.id.isEmpty()) continue;
+    for (const auto& entry : resolved) {
         MessageData toolMsg;
         toolMsg.role       = "tool";
         toolMsg.toolCallId = entry.id;
-        toolMsg.content    = entry.resolved ? entry.result : reason;
+        toolMsg.content    = entry.result;
         currentMessages().append(toolMsg);
-        appended = true;
     }
-    m_toolCallBatch.clear();
-    if (!appended) return;
 
     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     saveSessions();
@@ -2346,7 +2401,7 @@ void ChatBot::finishStream(bool success) {
     if (!success) persistPartialResponse();
     if (success && !m_cancelled) completedRound();
     // Client tools continue after this response; only unfinished server tools end here.
-    const auto states = m_responseToolStates;
+    const auto states = m_toolTracker.states();
     for (const auto& value : states) {
         auto state = value.toMap();
         if (state.value("server").toBool() && state.value("state").toString() == "running") {
@@ -2357,7 +2412,7 @@ void ChatBot::finishStream(bool success) {
     }
     // A stream ending with incomplete client arguments must not leave a card
     // indefinitely preparing. Dispatched tools are pending/running by this point.
-    const auto remaining = m_responseToolStates;
+    const auto remaining = m_toolTracker.states();
     for (const auto& value : remaining) {
         auto state = value.toMap();
         if (state.value("state").toString() != "preparing") continue;
@@ -2531,8 +2586,8 @@ void ChatBot::makeApiRequest(const QJsonArray& messages) {
     m_streamProtocolCompleted = false;
     m_responseMessageId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     m_responseSessionId = m_currentSessionId;
-    m_responseToolStates.clear();
-    m_toolFlushScheduled = false;
+    m_toolTracker.clearStates();
+    m_toolTracker.setFlushScheduled(false);
     resetStreamState();
     m_lastSanitizeRepairs = 0; // 本轮请求的本地清洗计数，postApiRequest 会重新写入
 
@@ -2896,7 +2951,7 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
     // 注入本地函数工具和服务端工具。
     // DeepSeek 适配下服务端联网由 deepseek_web_search/deepseek_read_url 承担，
     // 官方明确不允许它们与 web_search / image_generation 同时声明，所以这几种组合互斥。
-    if (searchToolAvailable() || (m_toolsEnabled && m_capToolCall && m_shellToolEnabled)
+    if (searchToolAvailable() || (m_toolsEnabled && m_capToolCall && getShellToolEnabled())
         || (!deepseekAdapter && getNativeSearchActive() && m_nativeSearchEnabled)
         || (!deepseekAdapter && usesResponsesApi() && m_capImageGeneration)
         || (deepseekAdapter && (m_capNativeWebTools || m_capReadUrl))) {
@@ -3439,7 +3494,7 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
                                 dispatchToolCalls(toolCallsJson);
                             } else if (
                                 !m_currentStreamBuffer.isEmpty() || !m_currentReasoningBuffer.isEmpty()
-                                || !m_responseToolStates.isEmpty()
+                                || m_toolTracker.hasStates()
                             ) {
                                 MessageData assistantMsg;
                                 assistantMsg.role      = "assistant";
@@ -3517,7 +3572,7 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
                         } else if (
                             !m_cancelled
                             && (!m_currentStreamBuffer.isEmpty() || !m_currentReasoningBuffer.isEmpty()
-                                || !m_responseToolStates.isEmpty())
+                                || m_toolTracker.hasStates())
                         ) {
                             MessageData assistantMsg;
                             assistantMsg.role      = "assistant";
@@ -3578,7 +3633,7 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                     emit messagesChanged();
                 }
                 dispatchToolCalls(toolCallsJson);
-            } else if (!m_currentStreamBuffer.isEmpty() || !m_currentReasoningBuffer.isEmpty() || !m_responseToolStates.isEmpty()) {
+            } else if (!m_currentStreamBuffer.isEmpty() || !m_currentReasoningBuffer.isEmpty() || m_toolTracker.hasStates()) {
                 if (!m_cancelled) {
                     MessageData assistantMsg;
                     assistantMsg.role      = "assistant";
@@ -3656,7 +3711,7 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
                     saveSessions();
                     emit messagesChanged();
                     dispatchToolCalls(toolCallsJson);
-                } else if (!m_cancelled && (!content.isEmpty() || !reasoning.isEmpty() || !m_responseToolStates.isEmpty())) {
+                } else if (!m_cancelled && (!content.isEmpty() || !reasoning.isEmpty() || m_toolTracker.hasStates())) {
                     MessageData assistantMsg;
                     assistantMsg.role      = "assistant";
                     assistantMsg.content   = content;
@@ -4028,7 +4083,7 @@ void ChatBot::clearHistory() {
 
     currentMessages().clear();
     m_sessions[m_currentSessionId].contextSummary = {};
-    m_responseToolStates.clear();
+    m_toolTracker.clearStates();
     m_responseMessageId.clear();
     m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     saveSessions();
@@ -4039,15 +4094,7 @@ void ChatBot::clearHistory() {
 
 // 中止 shell 调用，只发信号不写历史
 void ChatBot::abortPendingShellExecs(const QString& reason) {
-    QStringList shellKeys;
-    for (auto it = m_activeShellExecs.constBegin(); it != m_activeShellExecs.constEnd(); ++it)
-        shellKeys.append(it.key());
-    for (const auto& key : shellKeys) cleanupShellExec(key);
-
-    while (!m_pendingShellExecs.isEmpty()) {
-        auto pending = m_pendingShellExecs.takeFirst();
-        emit shellCommandFinished(pending.toolCallId, false, reason, pending.command);
-    }
+    m_shellExecutor.abortPending(reason);
 }
 
 void ChatBot::resetStreamState() {
@@ -4070,7 +4117,7 @@ void ChatBot::cancelRequest() {
     abortActiveReplies();
     finishOutstandingTools("cancelled", "已取消");
     abortPendingShellExecs("用户取消了请求");
-    m_toolFlushScheduled = false;
+    m_toolTracker.setFlushScheduled(false);
 
     persistPartialResponse();
     resetStreamState();
@@ -4109,10 +4156,8 @@ bool ChatBot::resetService() {
     persistPartialResponse();
 
     // 6) 清空流式/工具调用的临时状态；不 touch m_sessions/currentMessages（保留历史与已保存消息）。
-    m_toolCallBatch.clear();
-    m_toolFlushScheduled = false;
+    m_toolTracker.clearAll();
     resetStreamState();
-    m_responseToolStates.clear();
     m_responseMessageId.clear();
     m_responseSessionId.clear();
     m_streamEndEmitted = false;
@@ -5017,12 +5062,7 @@ void ChatBot::completedRound() {
         || (answer.content.isEmpty() && answer.parts.isEmpty()))
         return;
     // 工具结果还没提交（批处理未 flush）说明这一轮没结束，不能计轮。
-    if (!m_toolCallBatch.isEmpty()) return;
-    for (const auto& value : m_responseToolStates) {
-        const auto state = value.toMap();
-        // 服务端工具由模型侧执行，最终回答到达时状态可能仍是 running，不参与判定。
-        if (!state.value("server").toBool() && !toolTerminal(state.value("state").toString())) return;
-    }
+    if (m_toolTracker.hasBatch() || m_toolTracker.hasActiveNonServerTool()) return;
     QString userId;
     for (auto it = session.messages.crbegin(); it != session.messages.crend(); ++it) {
         if (it->role == "user") {
@@ -5348,8 +5388,8 @@ bool ChatBot::switchSession(const QString& sessionId) {
 
     // 先收尾旧会话进行中的请求与工具调用
     cancelTitleRequest();
-    if (hasForegroundReplies() || !m_toolCallBatch.isEmpty() || !m_pendingShellExecs.isEmpty()
-        || !m_activeShellExecs.isEmpty() || !m_queuedShellExecs.isEmpty()) {
+    if (hasForegroundReplies() || m_toolTracker.hasBatch() || m_shellExecutor.hasPending()
+        || m_shellExecutor.hasActive() || m_shellExecutor.hasQueued()) {
         cancelRequest();
     }
     // 不在这里丢弃"空"的旧会话：空会话不写索引，一旦它离开 m_sessions，紧随其后的
@@ -5382,8 +5422,8 @@ QString ChatBot::createSession(const QString& title) {
     session.createdAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     session.updatedAt = session.createdAt;
 
-    if (hasForegroundReplies() || !m_toolCallBatch.isEmpty() || !m_pendingShellExecs.isEmpty()
-        || !m_activeShellExecs.isEmpty() || !m_queuedShellExecs.isEmpty()) {
+    if (hasForegroundReplies() || m_toolTracker.hasBatch() || m_shellExecutor.hasPending()
+        || m_shellExecutor.hasActive() || m_shellExecutor.hasQueued()) {
         cancelRequest();
     }
 
@@ -5404,8 +5444,8 @@ bool ChatBot::deleteSession(const QString& sessionId) {
     if (sessionId == m_currentSessionId) cancelTitleRequest();
     // 删除当前会话前先收尾进行中的请求
     if (sessionId == m_currentSessionId
-        && (hasForegroundReplies() || !m_toolCallBatch.isEmpty() || !m_pendingShellExecs.isEmpty()
-            || !m_activeShellExecs.isEmpty() || !m_queuedShellExecs.isEmpty())) {
+        && (hasForegroundReplies() || m_toolTracker.hasBatch() || m_shellExecutor.hasPending()
+            || m_shellExecutor.hasActive() || m_shellExecutor.hasQueued())) {
         cancelRequest();
     }
 
@@ -5766,133 +5806,20 @@ void ChatBot::setTavilyConfig(const QString& configJson) {
 }
 
 void ChatBot::injectToolDefinitions(QJsonObject& requestBody) {
-    // 工具总开关只管“本地可执行工具”（shell_exec）：关闭后不再向模型声明 shell，
-    // 但联网搜索（Tavily / DeepSeek 原生联网 / OpenAI web_search）和其它服务端工具
-    // 仍由各自的开关决定，不能被这个开关连带关掉。历史里已有的 tool_calls/tool 结果
-    // 保持原样，请求结构依然自洽。
-    QJsonArray tools;
-
-    const bool deepseekAdapter = deepseekAdapterActive();
-    // Anthropic Messages 兼容端点的服务端工具必须显式带 name（官方指南）
-    const bool anthropic = m_apiEndpoint.contains(QStringLiteral("/messages"), Qt::CaseInsensitive);
-
-    if (deepseekAdapter && m_capNativeWebTools && m_nativeSearchEnabled) {
-        QJsonObject tool{
-            {"type", QStringLiteral("deepseek_web_search")}
-        };
-        if (anthropic) tool["name"] = QStringLiteral("deepseek_web_search");
-        tools.append(tool);
-    }
-
-    if (deepseekAdapter && m_capReadUrl) {
-        QJsonObject tool{
-            {"type", QStringLiteral("deepseek_read_url")}
-        };
-        if (anthropic) tool["name"] = QStringLiteral("deepseek_read_url");
-        tools.append(tool);
-    }
-
-    // 服务端工具互斥：DeepSeek 原生工具存在时不能再声明 web_search / image_generation（官方会 400）
-    if (!deepseekAdapter && usesResponsesApi() && m_capImageGeneration)
-        tools.append(
-            QJsonObject{
-                {"type", "image_generation"}
-        }
-        );
-
-    if (!deepseekAdapter && getNativeSearchActive() && m_nativeSearchEnabled)
-        tools.append(
-            QJsonObject{
-                {"type", "web_search"}
-        }
-        );
-
-    if (searchToolAvailable()) {
-        QJsonObject funcParam;
-        funcParam["type"] = "object";
-
-        QJsonObject queryProp;
-        queryProp["type"] = "string";
-        queryProp["description"] =
-            "The search query in the user's language. Supports site:, -site:, lang:, after:, before: and quoted "
-            "phrases.";
-
-        QJsonObject properties;
-        properties["query"] = queryProp;
-
-        funcParam["properties"] = properties;
-        funcParam["required"]   = QJsonArray({"query"});
-
-        QJsonObject func;
-        func["name"]        = "web_search";
-        func["description"] = "Search the web for up-to-date information. Use when the user asks about current events, "
-                              "recent facts, anything after your training data, or when a fact needs verification. "
-                              "Returns titles, URLs, dates and summaries.";
-        func["parameters"]  = funcParam;
-
-        if (usesResponsesApi()) {
-            func["type"] = "function";
-            tools.append(func);
-        } else {
-            QJsonObject tool;
-            tool["type"]     = "function";
-            tool["function"] = func;
-            tools.append(tool);
-        }
-    }
-
-    if (m_toolsEnabled && m_capToolCall && m_shellMode != mod::shell::ToolMode::Off) {
-        QJsonObject funcParam;
-        funcParam["type"] = "object";
-
-        QJsonObject commandProp;
-        commandProp["type"]        = "string";
-        commandProp["description"] = "The shell command to execute (runs via /bin/sh -c)";
-
-        QJsonObject properties;
-        properties["command"] = commandProp;
-
-        funcParam["properties"] = properties;
-        funcParam["required"]   = QJsonArray({"command"});
-
-        QJsonObject func;
-        func["name"] = "shell_exec";
-        if (m_shellMode == mod::shell::ToolMode::Automatic) {
-            func["description"] =
-                "Execute a shell command on the user's Linux device. Automatic mode only executes a strict "
-                "read-only web-fetch policy: curl (http/https public URLs only) piped into head/tail/grep/cut/tr/"
-                "sort/uniq/wc/cat reading stdin. Commands outside the policy are rejected. Use it to fetch web "
-                "pages after web_search; do not try file/*nix admin operations.";
-        } else if (m_shellMode == mod::shell::ToolMode::Restricted) {
-            func["description"] = "Execute /bin/sh commands without per-command approval as unprivileged UID 65533. "
-                                  "Working directory persists until app restart. No privilege escalation. "
-                                  "Network and world-readable/writable files remain accessible. This is not a sandbox. "
-                                  "Blocklist, timeout and output limits apply.";
-        } else if (m_shellMode == mod::shell::ToolMode::Full) {
-            func["description"] = "Execute /bin/sh commands without per-command approval with full application "
-                                  "privileges (root on this device). Use only for the user requested task. "
-                                  "Blocklist, timeout and output limits still apply.";
-        } else {
-            func["description"] = "Execute a shell command on the user's Linux device. Requires user approval. "
-                                  "Use for file operations, system queries, diagnostics, package management, etc.";
-        }
-        func["parameters"] = funcParam;
-
-        if (usesResponsesApi()) {
-            func["type"] = "function";
-            tools.append(func);
-        } else {
-            QJsonObject tool;
-            tool["type"]     = "function";
-            tool["function"] = func;
-            tools.append(tool);
-        }
-    }
-
-    if (!tools.isEmpty()) {
-        requestBody["tools"]       = tools;
-        requestBody["tool_choice"] = "auto";
-    }
+    ToolRegistryOptions opts;
+    opts.usesResponsesApi    = usesResponsesApi();
+    opts.deepseekAdapter     = deepseekAdapterActive();
+    opts.anthropicEndpoint   = m_apiEndpoint.contains(QStringLiteral("/messages"), Qt::CaseInsensitive);
+    opts.capNativeWebTools   = m_capNativeWebTools;
+    opts.nativeSearchEnabled = m_nativeSearchEnabled;
+    opts.nativeSearchActive  = getNativeSearchActive();
+    opts.capReadUrl          = m_capReadUrl;
+    opts.capImageGeneration  = m_capImageGeneration;
+    opts.searchToolAvailable = searchToolAvailable();
+    opts.toolsEnabled        = m_toolsEnabled;
+    opts.capToolCall         = m_capToolCall;
+    opts.shellMode           = m_shellExecutor.mode();
+    mod::chatbot::injectToolDefinitions(requestBody, opts);
 }
 
 void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
@@ -5904,42 +5831,32 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
         emit errorOccurred("工具调用格式无效，本次没有执行");
         return;
     }
-    auto calls = doc.array();
-    // 工具总开关关闭后模型仍可能照旧发起 Shell 调用（历史里带着工具结果）：逐条拒绝并
-    // 写入失败结果，不留悬空 tool_calls；但联网搜索等其它工具按各自开关继续执行。
-    m_toolCallBatch.clear();
-    QSet<QString> ids;
+    m_toolTracker.clearBatch();
     QSet<QString> invalidIds;
+    auto          calls = ToolCallTracker::repairToolCallIds(doc.array(), m_responseMessageId, &invalidIds);
     // Register every entry before any synchronous rejection can resolve the batch.
     for (int i = 0; i < calls.size(); ++i) {
-        auto call = calls[i].toObject();
-        auto id = call["id"].toString();
-        if (id.isEmpty() || ids.contains(id)) {
-            id = m_responseMessageId + "_invalid_" + QString::number(i);
-            call["id"] = id;
-            invalidIds.insert(id);
-            calls[i] = call;
-        }
-        ids.insert(id);
+        const auto call = calls[i].toObject();
+        const auto id   = call["id"].toString();
         prepareTool(i, json::parse(QJsonDocument(call).toJson().toStdString()));
-        m_toolCallBatch.append({id, call["function"].toObject()["name"].toString(), false, ""});
+        m_toolTracker.registerBatchEntry(id, call["function"].toObject()["name"].toString());
     }
     // Store repaired IDs only locally and in the API's own tool_calls field.
     for (auto& message : currentMessages()) {
         if (message.messageId == m_responseMessageId) {
             message.toolCallsJson = QString::fromUtf8(QJsonDocument(calls).toJson(QJsonDocument::Compact));
-            message.toolStates = m_responseToolStates;
+            message.toolStates    = m_toolTracker.states();
         }
     }
     emit toolCallReceived(toolCallsJson);
     for (const auto& value : calls) {
         if (m_cancelled) break;
-        const auto call = value.toObject();
-        const auto id = call["id"].toString();
-        const auto fn = call["function"].toObject();
-        const auto name = fn["name"].toString();
-        const auto args = QJsonDocument::fromJson(fn["arguments"].toString().toUtf8());
-        const bool search = name == "web_search" || name == "tavily_search" || name == "deepseek_search";
+        const auto call     = value.toObject();
+        const auto id       = call["id"].toString();
+        const auto fn       = call["function"].toObject();
+        const auto name     = fn["name"].toString();
+        const auto args     = QJsonDocument::fromJson(fn["arguments"].toString().toUtf8());
+        const bool search   = name == "web_search" || name == "tavily_search" || name == "deepseek_search";
         const bool shell    = name == "shell_exec";
         const auto argument = args.object().value(search ? "query" : "command");
         QString    failure;
@@ -5948,7 +5865,7 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
             failure = "工具调用参数无效或不完整，本次没有执行。";
         else if (shell && !m_toolsEnabled)
             failure = "工具调用（Shell）已被用户关闭，本次没有执行。";
-        else if (!(search && searchToolAvailable()) && !(shell && m_capToolCall && m_shellToolEnabled))
+        else if (!(search && searchToolAvailable()) && !(shell && m_capToolCall && getShellToolEnabled()))
             failure = "工具 " + name + " 当前不可用或未启用，本次没有执行。";
         // Shell 命令一律先经过结构解析 + 策略判定（off 模式在上面已按“工具不可用”拦截）。
         mod::shell::Decision shellDecision;
@@ -5959,7 +5876,7 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
                 warn(
                     "Shell 策略拒绝 [{}], mode={}, code={}, reason={}",
                     id.toStdString(),
-                    mod::shell::toolModeName(m_shellMode),
+                    mod::shell::toolModeName(m_shellExecutor.mode()),
                     mod::shell::decisionCodeName(shellDecision.code),
                     shellDecision.reason
                 );
@@ -5973,8 +5890,7 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
             executeWebSearch(id, argument.toString());
         } else if (shellDecision.needsConfirm) {
             // 只有 confirm 模式逐条询问；其余开启模式直接执行或拒绝。
-            m_pendingShellExecs.append({id, argument.toString()});
-            emit shellCommandPending(id, argument.toString());
+            m_shellExecutor.addPending(id, argument.toString());
         } else {
             // 无需逐条确认：策略放行后入队，仍受并发/超时/输出/取消约束。
             updateTool(
@@ -5996,7 +5912,7 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
                 mod::shell::decisionCodeName(shellDecision.code),
                 shellDecision.summary
             );
-            enqueueShellExec(request);
+            m_shellExecutor.enqueue(request);
         }
     }
     // All unavailable calls still have results and a visible terminal state.
@@ -6228,221 +6144,21 @@ void ChatBot::requestDeepSeekSearch(const QString& toolCallId, const QString& qu
 // Shell Tool
 // -----------------------------------------------------------------------
 
-namespace {
-
-// 边读边截断：最多保留 cap 字节，其余读取后丢弃（QProcess 缓冲区仍会被 drain）。
-void appendShellOutput(QString& buffer, int& storedBytes, bool& truncated, int cap, const QByteArray& chunk) {
-    if (chunk.isEmpty()) return;
-    if (storedBytes >= cap) {
-        truncated = true;
-        return;
-    }
-    const int        remaining  = cap - storedBytes;
-    const QByteArray part       = chunk.size() <= remaining ? chunk : chunk.left(remaining);
-    buffer                     += QString::fromUtf8(part);
-    storedBytes                += part.size();
-    if (part.size() < chunk.size()) truncated = true;
-}
-
-int clampShellTimeoutMs(int value) {
-    if (value <= 0) return 0;
-    return std::min(value, 120 * 1000);
-}
-
-int clampShellMaxOutput(int value) {
-    if (value <= 0) return 4096;
-    return std::clamp(value, 256, 64 * 1024);
-}
-
-int clampShellConcurrent(int value) {
-    if (value <= 0) return 2;
-    return std::clamp(value, 1, 4);
-}
-
-QStringList defaultShellBlocklist() {
-    return QStringList{
-        "rm -rf /",
-        "rm -rf /*",
-        "mkfs",
-        "dd if=",
-        ":(){ :|:&",
-        "> /dev/sd",
-        "chmod -R 777 /",
-        "shutdown",
-        "reboot",
-        "init 0",
-        "init 6",
-        "halt",
-        "fdisk",
-        "mount -o remount"
-    };
-}
-
-// 配置读取 helper：缺失键、类型不匹配一律回退默认值；不使用 nlohmann 的 value()/at()
-// （旧配置缺少某个节时，value() 会抛异常把整个进程 abort）。
-bool shellJsonBool(const json& object, const char* key, bool fallback) {
-    if (!object.is_object()) return fallback;
-    const auto it = object.find(key);
-    if (it == object.end()) return fallback;
-    if (it->is_boolean()) return it->get<bool>();
-    if (it->is_number()) return it->get<double>() != 0.0;
-    if (it->is_string()) {
-        const std::string value = it->get<std::string>();
-        return value == "true" || value == "1";
-    }
-    return fallback;
-}
-
-int shellJsonInt(const json& object, const char* key, int fallback) {
-    if (!object.is_object()) return fallback;
-    const auto it = object.find(key);
-    if (it == object.end()) return fallback;
-    if (it->is_number_integer()) return it->get<int>();
-    if (it->is_number_unsigned()) return static_cast<int>(it->get<unsigned>());
-    if (it->is_number_float()) return static_cast<int>(it->get<double>());
-    if (it->is_string()) {
-        const std::string value = it->get<std::string>();
-        try {
-            return std::stoi(value);
-        } catch (...) {
-            return fallback;
-        }
-    }
-    return fallback;
-}
-
-} // namespace
-
 void ChatBot::initShellTool() {
-    json aiCfg = mod::Config::getInstance().read("ai");
-
-    // 旧配置/损坏配置可能没有 ai 节或 shell_tool 节：按 off 处理（fail closed），
-    // 全程不用 nlohmann value()/at()，避免缺节时抛异常导致进程 abort。
-    const auto failClosed = [this](const std::string& reason) {
-        const mod::shell::ToolMode previous = m_shellMode;
-        m_shellMode                         = mod::shell::ToolMode::Off;
-        m_shellToolEnabled                  = false;
-        m_shellToolTimeoutMs                = 10000;
-        m_shellToolMaxOutput                = 4096;
-        m_shellToolMaxConcurrent            = 2;
-        m_shellToolBlocklist                = defaultShellBlocklist();
-        if (previous != mod::shell::ToolMode::Off) abortAllShellExecs(QString::fromStdString(reason));
-        emit shellToolConfigChanged();
-        warn("{}", reason);
-    };
-    if (!aiCfg.is_object()) {
-        failClosed("Shell tool 配置缺失（ai 节不存在或格式错误），已按 off 处理");
-        return;
-    }
-    const auto sectionIt = aiCfg.find("shell_tool");
-    if (sectionIt == aiCfg.end() || !sectionIt->is_object()) {
-        failClosed("Shell tool 配置缺失（旧配置没有 shell_tool 节），已按 off 处理");
-        return;
-    }
-    const json& st = *sectionIt;
-
-    // mode 优先；缺失/非法时按旧 enabled 推导：true -> confirm（绝不自动开启 automatic）。
-    mod::shell::ToolMode mode     = mod::shell::ToolMode::Off;
-    bool                 haveMode = false;
-    const auto           modeIt   = st.find("mode");
-    if (modeIt != st.end() && modeIt->is_string()) {
-        haveMode = mod::shell::toolModeFromName(modeIt->get<std::string>(), mode);
-        if (!haveMode) warn("Shell tool mode 配置非法，按旧 enabled 兼容逻辑处理");
-    }
-    if (!haveMode) {
-        mode = shellJsonBool(st, "enabled", false) ? mod::shell::ToolMode::Confirm : mod::shell::ToolMode::Off;
-    }
-
-    const mod::shell::ToolMode previousMode = m_shellMode;
-    m_shellMode                             = mode;
-    m_shellToolEnabled                      = (mode != mod::shell::ToolMode::Off);
-    m_shellToolTimeoutMs                    = clampShellTimeoutMs(shellJsonInt(st, "timeout_ms", 10000));
-    m_shellToolMaxOutput                    = clampShellMaxOutput(shellJsonInt(st, "max_output_bytes", 4096));
-    m_shellToolMaxConcurrent                = clampShellConcurrent(shellJsonInt(st, "max_concurrent", 2));
-
-    m_shellToolBlocklist.clear();
-    const auto blocklistIt = st.find("blocklist");
-    if (blocklistIt != st.end() && blocklistIt->is_array()) {
-        for (const auto& item : *blocklistIt) {
-            if (item.is_string()) m_shellToolBlocklist.append(QString::fromStdString(item.get<std::string>()));
-        }
-    } else {
-        m_shellToolBlocklist = defaultShellBlocklist();
-    }
-
-    // 配置重载后模式可能变窄：取消不再允许的请求，避免用户以为已经关闭却继续执行。
-    if (previousMode != m_shellMode) {
-        if (m_shellMode == mod::shell::ToolMode::Off) {
-            abortAllShellExecs("Shell 工具已关闭，本次执行已取消");
-        } else {
-            abortAllShellExecs("Shell 模式已切换，本次执行已取消");
-        }
-    }
-
-    emit shellToolConfigChanged();
-    info(
-        "Shell tool 配置已加载, mode={}, timeout={}ms, max_output={}B, max_concurrent={}, blocklist={} 条",
-        mod::shell::toolModeName(m_shellMode),
-        m_shellToolTimeoutMs,
-        m_shellToolMaxOutput,
-        m_shellToolMaxConcurrent,
-        static_cast<int>(m_shellToolBlocklist.size())
-    );
+    m_shellExecutor.initFromAiConfig(mod::Config::getInstance().read("ai"));
 }
 
 void ChatBot::persistShellToolConfig() {
     json aiCfg = mod::Config::getInstance().read("ai");
-    if (!aiCfg.is_object()) aiCfg = json::object();
-    const auto sectionIt = aiCfg.find("shell_tool");
-    if (sectionIt == aiCfg.end() || !sectionIt->is_object()) aiCfg["shell_tool"] = json::object();
-
-    json& shell               = aiCfg["shell_tool"];
-    shell["mode"]             = mod::shell::toolModeName(m_shellMode);
-    shell["enabled"]          = (m_shellMode != mod::shell::ToolMode::Off);
-    shell["timeout_ms"]       = m_shellToolTimeoutMs;
-    shell["max_output_bytes"] = m_shellToolMaxOutput;
-    shell["max_concurrent"]   = m_shellToolMaxConcurrent;
-    json bl                   = json::array();
-    for (const auto& pattern : m_shellToolBlocklist) bl.push_back(pattern.toStdString());
-    shell["blocklist"] = bl;
+    m_shellExecutor.writeToAiConfig(aiCfg);
     if (!mod::Config::getInstance().write("ai", aiCfg, true)) {
         warn("Shell tool 配置写入失败（ai 配置节不可写），本次修改仅保留在内存中");
     }
 }
 
-mod::shell::PolicyConfig ChatBot::shellPolicyConfig() const {
-    mod::shell::PolicyConfig config;
-    config.mode = m_shellMode;
-    config.blocklist.reserve(static_cast<std::size_t>(m_shellToolBlocklist.size()));
-    for (const auto& pattern : m_shellToolBlocklist) config.blocklist.push_back(pattern.toStdString());
-    return config;
-}
+mod::shell::PolicyConfig ChatBot::shellPolicyConfig() const { return m_shellExecutor.policyConfig(); }
 
-QString ChatBot::auditShellCommand(const QString& command) {
-    const mod::shell::AuditReport report   = mod::shell::auditCommand(command.toStdString());
-    const mod::shell::Decision    decision = mod::shell::evaluateCommand(command.toStdString(), shellPolicyConfig());
-
-    auto toJsonArray = [](const std::vector<std::string>& values) {
-        QJsonArray array;
-        for (const auto& value : values) array.append(QString::fromStdString(value));
-        return array;
-    };
-
-    QJsonObject obj;
-    obj["policyVersion"] = QString::fromLatin1(mod::shell::policyVersion());
-    obj["mode"]          = getShellMode();
-    obj["ok"]            = report.ok;
-    obj["error"]         = QString::fromStdString(report.error);
-    obj["summary"]       = QString::fromStdString(report.summary);
-    obj["allowed"]       = decision.allowed;
-    obj["needsConfirm"]  = decision.needsConfirm;
-    obj["decisionCode"]  = QString::fromLatin1(mod::shell::decisionCodeName(decision.code));
-    obj["reason"]        = QString::fromStdString(decision.reason);
-    obj["commands"]      = toJsonArray(report.commands);
-    obj["warnings"]      = toJsonArray(report.warnings);
-    obj["features"]      = toJsonArray(report.features);
-    return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
-}
+QString ChatBot::auditShellCommand(const QString& command) { return m_shellExecutor.auditCommand(command); }
 
 void ChatBot::setShellToolEnabled(bool v) {
     // 旧接口只映射到 confirm：要 automatic 必须显式 setShellMode("automatic")。
@@ -6450,424 +6166,30 @@ void ChatBot::setShellToolEnabled(bool v) {
 }
 
 void ChatBot::setShellMode(const QString& mode) {
-    mod::shell::ToolMode parsed = mod::shell::ToolMode::Off;
-    if (!mod::shell::toolModeFromName(mode.toStdString(), parsed)) {
-        warn("setShellMode: 非法模式 {}，已忽略", mode.toStdString());
-        return;
-    }
-    const mod::shell::ToolMode previous = m_shellMode;
-    if (previous == parsed) return;
-
-    m_shellMode        = parsed;
-    m_shellToolEnabled = (parsed != mod::shell::ToolMode::Off);
-    persistShellToolConfig();
-
-    if (parsed == mod::shell::ToolMode::Off) {
-        abortAllShellExecs("Shell 工具已关闭，本次执行已取消");
-    } else {
-        abortAllShellExecs("Shell 模式已切换，本次执行已取消");
-    }
-
-    emit shellToolConfigChanged();
-    info("Shell mode 已切换: {} -> {}", mod::shell::toolModeName(previous), mod::shell::toolModeName(parsed));
+    if (m_shellExecutor.setMode(mode)) persistShellToolConfig();
 }
 
-QString ChatBot::getShellToolConfig() {
-    json obj;
-    obj["mode"]             = mod::shell::toolModeName(m_shellMode);
-    obj["enabled"]          = m_shellToolEnabled;
-    obj["timeout_ms"]       = m_shellToolTimeoutMs;
-    obj["max_output_bytes"] = m_shellToolMaxOutput;
-    obj["max_concurrent"]   = m_shellToolMaxConcurrent;
-    obj["policy_version"]   = mod::shell::policyVersion();
-    json bl                 = json::array();
-    for (const auto& pattern : m_shellToolBlocklist) bl.push_back(pattern.toStdString());
-    obj["blocklist"]        = bl;
-    json automaticAllowlist = json::array();
-    for (const auto& name : mod::shell::automaticAllowedCommands()) automaticAllowlist.push_back(name);
-    obj["automatic_allowlist"] = automaticAllowlist;
-    return QString::fromStdString(obj.dump(2));
-}
+QString ChatBot::getShellToolConfig() { return m_shellExecutor.configJson(); }
 
 void ChatBot::setShellToolConfig(const QString& configJson) {
-    QJsonDocument doc = QJsonDocument::fromJson(configJson.toUtf8());
-    if (!doc.isObject()) return;
-
-    const QJsonObject          obj      = doc.object();
-    const mod::shell::ToolMode previous = m_shellMode;
-
-    mod::shell::ToolMode newMode    = m_shellMode;
-    bool                 modeParsed = false;
-    if (obj.contains("mode") && obj["mode"].isString()) {
-        modeParsed = mod::shell::toolModeFromName(obj["mode"].toString().toStdString(), newMode);
-        if (!modeParsed) warn("setShellToolConfig: 非法 mode {}，保持原模式", obj["mode"].toString().toStdString());
-    } else if (obj.contains("enabled") && obj["enabled"].isBool()) {
-        // 旧版 QML 只提交 enabled：true 只映射到 confirm（安全回退）
-        newMode    = obj["enabled"].toBool() ? mod::shell::ToolMode::Confirm : mod::shell::ToolMode::Off;
-        modeParsed = true;
-    }
-    if (modeParsed) {
-        m_shellMode        = newMode;
-        m_shellToolEnabled = (newMode != mod::shell::ToolMode::Off);
-    }
-
-    if (obj.contains("timeout_ms")) m_shellToolTimeoutMs = clampShellTimeoutMs(obj["timeout_ms"].toInt(10000));
-    if (obj.contains("max_output_bytes")) {
-        m_shellToolMaxOutput = clampShellMaxOutput(obj["max_output_bytes"].toInt(4096));
-    }
-    if (obj.contains("max_concurrent")) m_shellToolMaxConcurrent = clampShellConcurrent(obj["max_concurrent"].toInt(2));
-    if (obj.contains("blocklist") && obj["blocklist"].isArray()) {
-        m_shellToolBlocklist.clear();
-        for (const auto& v : obj["blocklist"].toArray()) m_shellToolBlocklist.append(v.toString());
-    }
-
+    m_shellExecutor.applyConfigJson(configJson);
     persistShellToolConfig();
-
-    if (previous != m_shellMode) {
-        if (m_shellMode == mod::shell::ToolMode::Off) {
-            abortAllShellExecs("Shell 工具已关闭，本次执行已取消");
-        } else {
-            abortAllShellExecs("Shell 模式已切换，本次执行已取消");
-        }
-    }
-
-    emit shellToolConfigChanged();
-    info("Shell tool 配置已保存, mode={}", mod::shell::toolModeName(m_shellMode));
 }
 
 void ChatBot::approveShellCommand(const QString& toolCallId) {
-    for (int i = 0; i < m_pendingShellExecs.size(); ++i) {
-        if (m_pendingShellExecs[i].toolCallId != toolCallId) continue;
-        const PendingShellExec pending = m_pendingShellExecs.takeAt(i);
-        QueuedShellExec        request;
-        request.toolCallId = pending.toolCallId;
-        request.command    = pending.command;
-        request.sessionId  = m_currentSessionId;
-        request.batchId    = m_responseMessageId;
-        request.requestSeq = m_requestSeq;
-        request.automatic  = false;
-        enqueueShellExec(request);
-        return;
-    }
-    warn("approveShellCommand: toolCallId 未找到: {}", toolCallId.toStdString());
+    m_shellExecutor.approve(toolCallId, m_currentSessionId, m_responseMessageId, m_requestSeq);
 }
 
-void ChatBot::denyShellCommand(const QString& toolCallId) {
-    for (int i = 0; i < m_pendingShellExecs.size(); ++i) {
-        if (m_pendingShellExecs[i].toolCallId == toolCallId) {
-            auto pending = m_pendingShellExecs.takeAt(i);
-
-            updateTool(toolCallId, "cancelled", "用户拒绝执行", pending.command);
-            submitToolResultBatched(toolCallId, "shell_exec", "用户拒绝了该操作");
-            emit shellCommandFinished(toolCallId, false, "用户拒绝执行", pending.command);
-            return;
-        }
-    }
-    warn("denyShellCommand: toolCallId 未找到: {}", toolCallId.toStdString());
-}
+void ChatBot::denyShellCommand(const QString& toolCallId) { m_shellExecutor.deny(toolCallId); }
 
 bool ChatBot::isShellRequestCurrent(const QueuedShellExec& request) const {
     return request.requestSeq == m_requestSeq && request.sessionId == m_currentSessionId
         && request.batchId == m_responseMessageId;
 }
 
-void ChatBot::enqueueShellExec(const QueuedShellExec& request) {
-    if (!isShellRequestCurrent(request)) {
-        info("Shell 请求已过期，未入队 [{}]", request.toolCallId.toStdString());
-        return;
-    }
-    if (m_activeShellExecs.size() >= m_shellToolMaxConcurrent) {
-        if (m_queuedShellExecs.size() >= m_shellToolQueueLimit) {
-            const QString reason = "Shell 并发/排队已满，命令未执行，请稍后重试";
-            updateTool(request.toolCallId, "error", reason, request.command);
-            submitToolResultBatched(request.toolCallId, "shell_exec", reason);
-            emit shellCommandFinished(request.toolCallId, false, reason, request.command);
-            warn("Shell 队列已满，拒绝 [{}]", request.toolCallId.toStdString());
-            return;
-        }
-        m_queuedShellExecs.append(request);
-        updateTool(request.toolCallId, "pending", "等待执行（并发限制）：" + request.command, request.command);
-        info("Shell 命令排队 [{}], queue={}", request.toolCallId.toStdString(), m_queuedShellExecs.size());
-        return;
-    }
-    startShellProcess(request);
-}
+void ChatBot::abortAllShellExecs(const QString& reason) { m_shellExecutor.abortAll(reason); }
 
-void ChatBot::drainShellQueue() {
-    while (m_activeShellExecs.size() < m_shellToolMaxConcurrent && !m_queuedShellExecs.isEmpty()) {
-        const QueuedShellExec request = m_queuedShellExecs.takeFirst();
-        if (!isShellRequestCurrent(request)) {
-            info("Shell 排队请求已过期，丢弃 [{}]", request.toolCallId.toStdString());
-            continue;
-        }
-        startShellProcess(request);
-    }
-}
-
-namespace {
-class RestrictedShellProcess final : public QProcess {
-public:
-    using QProcess::QProcess;
-
-protected:
-    void setupChildProcess() override {
-        if (!mod::shell::restrictShellPrivileges()) _exit(126);
-    }
-};
-
-// Root-owned parent prevents an unprivileged command from replacing the workspace.
-QString restrictedShellWorkspace() {
-    static QTemporaryDir parent(QDir::tempPath() + "/penmods-ai-XXXXXX");
-    static const QString work = [&]() -> QString {
-        if (!parent.isValid()) return {};
-        const QByteArray base    = QFile::encodeName(parent.path());
-        const QString    path    = parent.path() + "/work";
-        const QByteArray encoded = QFile::encodeName(path);
-        if (chmod(base.constData(), 0711) != 0 || mkdir(encoded.constData(), 0700) != 0
-            || chown(encoded.constData(), 65533, 65533) != 0)
-            return {};
-        return path;
-    }();
-    return work;
-}
-} // namespace
-
-void ChatBot::startShellProcess(const QueuedShellExec& request) {
-    if (!isShellRequestCurrent(request)) {
-        info("Shell 请求已过期，未启动 [{}]", request.toolCallId.toStdString());
-        return;
-    }
-
-    auto* exec       = new ActiveShellExec;
-    exec->toolCallId = request.toolCallId;
-    exec->command    = request.command;
-    exec->sessionId  = request.sessionId;
-    exec->batchId    = request.batchId;
-    exec->requestSeq = request.requestSeq;
-    exec->automatic  = request.automatic;
-    // automatic 不得跳过超时：即使配置 timeout_ms=0，也给一个硬上限。
-    exec->timeoutMs       = m_shellToolTimeoutMs > 0 ? m_shellToolTimeoutMs : (request.automatic ? 10000 : 0);
-    const bool restricted = m_shellMode == mod::shell::ToolMode::Restricted;
-    exec->process         = restricted ? new RestrictedShellProcess(this) : new QProcess(this);
-    if (restricted) {
-        const QString workspace = restrictedShellWorkspace();
-        if (workspace.isEmpty()) {
-            exec->process->deleteLater();
-            delete exec;
-            const QString reason = "受限工作目录创建失败，命令未执行";
-            submitToolResultBatched(request.toolCallId, "shell_exec", reason);
-            emit shellCommandFinished(request.toolCallId, false, reason, request.command);
-            return;
-        }
-        exec->process->setWorkingDirectory(workspace);
-    }
-
-    // 用 setsid 让 /bin/sh 成为新进程组组长：超时/取消时可整组 kill，避免只杀 sh 留下 curl。
-    // Qt 5.15 没有 setChildProcessModifier，设备有 busybox setsid（/usr/bin/setsid）。
-    const bool useSetsid = QFile::exists("/usr/bin/setsid");
-    if (useSetsid) {
-        exec->process->setProgram("/usr/bin/setsid");
-        exec->process->setArguments({"/bin/sh", "-c", request.command});
-    } else {
-        exec->process->setProgram("/bin/sh");
-        exec->process->setArguments({"-c", request.command});
-    }
-    exec->process->setProcessChannelMode(QProcess::SeparateChannels);
-
-    // 所有免确认模式使用最小环境，避免继承代理/LD_*/ENV；confirm 继承环境。
-    if (request.automatic) {
-        QProcessEnvironment env;
-        env.insert("PATH", "/usr/bin:/bin:/sbin:/usr/sbin");
-        env.insert("HOME", restricted ? restrictedShellWorkspace() : "/nonexistent");
-        env.insert("CURL_HOME", "/nonexistent");
-        env.insert("TMPDIR", "/tmp");
-        env.insert("LC_ALL", "C");
-        env.insert("LANG", "C");
-        env.insert("SHELL", "/bin/sh");
-        exec->process->setProcessEnvironment(env);
-    }
-
-    connect(exec->process, &QProcess::readyReadStandardOutput, this, [this, id = request.toolCallId]() {
-        auto* e = m_activeShellExecs.value(id);
-        if (!e) return;
-        appendShellOutput(
-            e->stdoutBuf,
-            e->stdoutBytes,
-            e->stdoutTruncated,
-            m_shellToolMaxOutput,
-            e->process->readAllStandardOutput()
-        );
-    });
-    connect(exec->process, &QProcess::readyReadStandardError, this, [this, id = request.toolCallId]() {
-        auto* e = m_activeShellExecs.value(id);
-        if (!e) return;
-        const int cap = std::max(512, m_shellToolMaxOutput / 2);
-        appendShellOutput(e->stderrBuf, e->stderrBytes, e->stderrTruncated, cap, e->process->readAllStandardError());
-    });
-    connect(
-        exec->process,
-        QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-        this,
-        [this, id = request.toolCallId](int exitCode, QProcess::ExitStatus status) {
-            auto* e = m_activeShellExecs.value(id);
-            if (!e) return;
-            const bool crashed = (status != QProcess::NormalExit);
-            const bool success = (exitCode == 0 && !crashed);
-            QString    resultText;
-            resultText += QString("Exit code: %1\n").arg(exitCode);
-            if (crashed) resultText += "（进程崩溃）\n";
-            resultText            += shellResultText(*e);
-            const QString summary  = success ? "执行成功" : crashed ? "进程崩溃" : QString("退出码: %1").arg(exitCode);
-            finalizeShellExec(id, resultText, success, summary, exitCode);
-        }
-    );
-
-    connect(exec->process, &QProcess::errorOccurred, this, [this, id = request.toolCallId](QProcess::ProcessError err) {
-        if (err != QProcess::FailedToStart) return;
-        auto* e = m_activeShellExecs.value(id);
-        if (!e) return;
-        finalizeShellExec(id, "命令启动失败，请检查命令是否正确。", false, "启动失败", -1);
-    });
-
-    m_activeShellExecs.insert(request.toolCallId, exec);
-    emit shellCommandStarted(request.toolCallId, request.command);
-    info(
-        "Shell 命令启动 [{}], automatic={}, setsid={}",
-        request.toolCallId.toStdString(),
-        request.automatic,
-        useSetsid
-    );
-    exec->process->start();
-
-    if (exec->timeoutMs > 0) {
-        exec->timer = new QTimer(this);
-        exec->timer->setSingleShot(true);
-        connect(exec->timer, &QTimer::timeout, this, [this, id = request.toolCallId]() {
-            auto* e = m_activeShellExecs.value(id);
-            if (!e) return;
-            warn("Shell 命令超时 [{}]: {}", id.toStdString(), e->command.toStdString());
-            QString resultText  = QString("命令超时（%1ms）。\n").arg(e->timeoutMs);
-            resultText         += shellResultText(*e);
-            finalizeShellExec(id, resultText, false, "执行超时", -1);
-        });
-        exec->timer->start(exec->timeoutMs);
-    }
-}
-
-QString ChatBot::shellResultText(const ActiveShellExec& exec) const {
-    QString out;
-    if (!exec.stdoutBuf.isEmpty()) out += "stdout:\n" + exec.stdoutBuf + "\n";
-    if (exec.stdoutTruncated) out += "... [stdout 输出已截断]\n";
-    if (!exec.stderrBuf.isEmpty()) out += "stderr:\n" + exec.stderrBuf + "\n";
-    if (exec.stderrTruncated) out += "... [stderr 输出已截断]\n";
-    return out;
-}
-
-void ChatBot::finalizeShellExec(
-    const QString& toolCallId,
-    const QString& resultText,
-    bool           success,
-    const QString& summary,
-    int            exitCode
-) {
-    auto* e = m_activeShellExecs.value(toolCallId);
-    if (!e) return;
-
-    // cleanup 会 delete e，必须先取出会话/批次/请求序号。
-    const QString session = e->sessionId;
-    const QString batch   = e->batchId;
-    const QString command = e->command;
-    const int     seq     = e->requestSeq;
-
-    cleanupShellExec(toolCallId);
-
-    const bool current = (seq == m_requestSeq && session == m_currentSessionId && batch == m_responseMessageId);
-    if (current) {
-        submitToolResultBatched(toolCallId, "shell_exec", resultText);
-        emit shellCommandFinished(toolCallId, success, summary, resultText);
-        info("Shell 命令完成 [{}], exitCode={}, success={}", command.toStdString(), exitCode, success);
-    } else {
-        // 取消/切会话/请求过期：绝不把结果提交给模型。
-        info("Shell 结果因取消/会话切换/请求过期被丢弃 [{}]", toolCallId.toStdString());
-    }
-
-    drainShellQueue();
-}
-
-void ChatBot::cleanupShellExec(const QString& toolCallId) {
-    auto* e = m_activeShellExecs.take(toolCallId);
-    if (!e) return;
-
-    if (e->timer) {
-        e->timer->stop();
-        e->timer->deleteLater();
-    }
-
-    if (e->process) {
-        const qint64 pid = e->process->processId();
-        e->process->disconnect(this);
-        if (e->process->state() != QProcess::NotRunning) {
-            // setsid 包装后 sh 是进程组组长：整组 kill，避免留下 curl/head 等子进程。
-            if (pid > 0) ::kill(static_cast<pid_t>(-pid), SIGKILL);
-            e->process->kill();
-            e->process->waitForFinished(300);
-        }
-        e->process->deleteLater();
-    }
-
-    delete e;
-}
-
-void ChatBot::abortAllShellExecs(const QString& reason) {
-    const auto activeKeys = m_activeShellExecs.keys();
-    for (const auto& key : activeKeys) {
-        auto* e = m_activeShellExecs.value(key);
-        if (!e) continue;
-        const QString command = e->command;
-        cleanupShellExec(key);
-        updateTool(key, "cancelled", reason, command);
-        submitToolResultBatched(key, "shell_exec", reason);
-        emit shellCommandFinished(key, false, reason, command);
-    }
-
-    while (!m_pendingShellExecs.isEmpty()) {
-        const PendingShellExec pending = m_pendingShellExecs.takeFirst();
-        updateTool(pending.toolCallId, "cancelled", reason, pending.command);
-        submitToolResultBatched(pending.toolCallId, "shell_exec", reason);
-        emit shellCommandFinished(pending.toolCallId, false, reason, pending.command);
-    }
-
-    while (!m_queuedShellExecs.isEmpty()) {
-        const QueuedShellExec request = m_queuedShellExecs.takeFirst();
-        updateTool(request.toolCallId, "cancelled", reason, request.command);
-        submitToolResultBatched(request.toolCallId, "shell_exec", reason);
-        emit shellCommandFinished(request.toolCallId, false, reason, request.command);
-    }
-}
-
-void ChatBot::abortAutomaticShellExecs(const QString& reason) {
-    const auto activeKeys = m_activeShellExecs.keys();
-    for (const auto& key : activeKeys) {
-        auto* e = m_activeShellExecs.value(key);
-        if (!e || !e->automatic) continue;
-        const QString command = e->command;
-        cleanupShellExec(key);
-        updateTool(key, "cancelled", reason, command);
-        submitToolResultBatched(key, "shell_exec", reason);
-        emit shellCommandFinished(key, false, reason, command);
-    }
-
-    for (int i = m_queuedShellExecs.size() - 1; i >= 0; --i) {
-        if (!m_queuedShellExecs[i].automatic) continue;
-        const QueuedShellExec request = m_queuedShellExecs.takeAt(i);
-        updateTool(request.toolCallId, "cancelled", reason, request.command);
-        submitToolResultBatched(request.toolCallId, "shell_exec", reason);
-        emit shellCommandFinished(request.toolCallId, false, reason, request.command);
-    }
-
-    // 取消 automatic 的运行中命令后腾出了并发槽位：继续启动仍有效的 confirm 排队请求。
-    drainShellQueue();
-}
+void ChatBot::abortAutomaticShellExecs(const QString& reason) { m_shellExecutor.abortAutomatic(reason); }
 
 
 // -----------------------------------------------------------------------

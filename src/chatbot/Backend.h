@@ -34,8 +34,11 @@ using json = nlohmann::json;
 #include "chatbot/HttpRequestRunner.h"
 #include "chatbot/PromptPrefix.h"
 #include "chatbot/SessionData.h"
+#include "chatbot/ShellToolExecutor.h"
 #include "chatbot/StreamParser.h"
 #include "chatbot/SessionStore.h"
+#include "chatbot/ToolCallTracker.h"
+#include "chatbot/ToolRegistry.h"
 #include "common/service/Logger.h"
 #include "shell/ShellCommandPolicy.h"
 
@@ -307,8 +310,8 @@ public:
     bool getTavilyConfigured() const { return !m_searchTavilyKey.isEmpty(); }
     void setTavilyEnabled(bool v);
 
-    bool    getShellToolEnabled() const { return m_shellToolEnabled; }
-    QString getShellMode() const { return QString::fromLatin1(mod::shell::toolModeName(m_shellMode)); }
+    bool    getShellToolEnabled() const { return m_shellExecutor.enabled(); }
+    QString getShellMode() const { return m_shellExecutor.modeName(); }
     void    setShellToolEnabled(bool v);
     void    setShellMode(const QString& mode);
 
@@ -409,8 +412,7 @@ private:
     int                    m_requestSeq       = 0;
     QString                m_responseMessageId;
     QString                m_responseSessionId;
-    QVariantList           m_responseToolStates;
-    bool                   m_toolFlushScheduled = false;
+    ToolCallTracker        m_toolTracker;
     void prepareTool(int index, const json& call);
     void updateTool(const QString& callId, const QString& state, const QString& text,
                     const QString& result = QString());
@@ -693,70 +695,13 @@ private:
     void                 requestDeepSeekSearch(const QString& toolCallId, const QString& query, int attempt);
 
     // Shell tool
-    mod::shell::ToolMode m_shellMode              = mod::shell::ToolMode::Off;
-    bool                 m_shellToolEnabled       = false; // 派生：mode != off（兼容旧 QML 属性）
-    int                  m_shellToolTimeoutMs     = 10000;
-    int                  m_shellToolMaxOutput     = 4096;
-    int                  m_shellToolMaxConcurrent = 2;
-    int                  m_shellToolQueueLimit    = 8;
-    QStringList          m_shellToolBlocklist;
-
-    // confirm 模式：等待用户确认（不占用并发槽位）
-    struct PendingShellExec {
-        QString toolCallId;
-        QString command;
-    };
-    QVector<PendingShellExec> m_pendingShellExecs;
-
-    // 已批准（confirm）或策略放行（automatic）：等待并发槽位/正在执行的请求
-    struct QueuedShellExec {
-        QString toolCallId;
-        QString command;
-        QString sessionId;
-        QString batchId;
-        int     requestSeq = 0;
-        bool    automatic  = false;
-    };
-    QVector<QueuedShellExec> m_queuedShellExecs;
-
-    // 异步 Shell 执行追踪（避免主线程阻塞）
-    struct ActiveShellExec {
-        QString   toolCallId;
-        QString   command;
-        QString   sessionId;
-        QString   batchId;
-        int       requestSeq = 0;
-        bool      automatic  = false;
-        int       timeoutMs  = 0;
-        QProcess* process    = nullptr;
-        QTimer*   timer      = nullptr;
-        // 边读边截断，避免子进程输出无上限占用内存
-        QString stdoutBuf;
-        QString stderrBuf;
-        int     stdoutBytes     = 0;
-        int     stderrBytes     = 0;
-        bool    stdoutTruncated = false;
-        bool    stderrTruncated = false;
-    };
-    QMap<QString, ActiveShellExec*> m_activeShellExecs;
+    ShellToolExecutor m_shellExecutor;
 
     void                     initShellTool();
     void                     persistShellToolConfig();
     mod::shell::PolicyConfig shellPolicyConfig() const;
-    void                     enqueueShellExec(const QueuedShellExec& request);
-    void                     startShellProcess(const QueuedShellExec& request);
-    void                     drainShellQueue();
     bool                     isShellRequestCurrent(const QueuedShellExec& request) const;
-    void                     finalizeShellExec(
-        const QString& toolCallId,
-        const QString& resultText,
-        bool           success,
-        const QString& summary,
-        int            exitCode
-    );
-    QString shellResultText(const ActiveShellExec& exec) const;
-    void    cleanupShellExec(const QString& toolCallId);
-    void    abortPendingShellExecs(const QString& reason);
+    void                     abortPendingShellExecs(const QString& reason);
     // 模式切到 off 时，取消所有待确认/排队/执行中的命令，并给模型明确结果
     void abortAllShellExecs(const QString& reason);
     // 模式切走 automatic 时，取消排队/正在执行的 automatic 命令并给模型明确结果
@@ -767,15 +712,6 @@ private:
     QString m_bubbleRenderMode = "full";
 
     void initMathRender();
-
-    // 批量 tool result 收集（多个 tool_calls 时，等全部完成后统一提交）
-    struct ToolCallEntry {
-        QString id;
-        QString name;
-        bool    resolved = false;
-        QString result;
-    };
-    QVector<ToolCallEntry> m_toolCallBatch;
 
     void submitToolResultBatched(const QString& toolCallId, const QString& toolName, const QString& result);
     void tryFlushToolBatch();

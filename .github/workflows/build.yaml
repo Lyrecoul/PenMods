@@ -131,6 +131,8 @@ jobs:
           python3 scripts/check_stream_parser.py
           python3 scripts/check_http_runner.py
           python3 scripts/check_context_and_prefix.py
+          python3 scripts/check_tool_registry.py
+          python3 scripts/check_tool_call_tracker.py
 
       # 内嵌 CA 包没有任何吊销检查（issue #18）：黑名单里的根或 hash 与 PEM 错位时直接失败；
       # certifi 跟 Mozilla 最快，比对只报 warning，提示该跑 scripts/update_ca_bundle.sh 了。
@@ -247,6 +249,7 @@ jobs:
         run: |
           python3 scripts/check_session_store.py
           python3 scripts/check_model_config.py
+          python3 scripts/check_shell_executor.py
 
       - name: 编译 PenMods
         run: |

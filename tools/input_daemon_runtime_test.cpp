@@ -26,7 +26,10 @@ static void* testSymbol(const char* name);
 #include "system/input/ScreenManager.cpp"
 
 static QString model         = "Exam_V0";
+static const QString kRoot   = QStringLiteral(PENMODS_INPUT_TEST_ROOT);
 static bool    daemonRunning = true;
+static int     daemonStops   = 0;
+static std::string startedCommand;
 static void    check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
@@ -56,6 +59,7 @@ bool    BatteryInfo::isOnExternalPower() const { return false; }
 uint32  BatteryInfo::getAutoSuspendDuration() const { return 300; }
 void    BatteryInfo::update() {}
 QString BatteryInfo::getStatus() const { return {}; }
+QString BatteryInfo::powerSupplySnapshot() const { return {}; }
 QString BatteryInfo::getVoltage() const { return {}; }
 QString BatteryInfo::getTemperature() const { return {}; }
 QString BatteryInfo::getHealth() const { return {}; }
@@ -88,8 +92,14 @@ std::string readFile(const char* path) {
 std::string exec(const char* command) {
     if (std::strcmp(command, "get_pcba_version") == 0) return model.toStdString();
     if (std::strcmp(command, "pidof input-event-daemon") == 0) return daemonRunning ? "1234" : "";
-    if (std::strcmp(command, "killall input-event-daemon") == 0) daemonRunning = false;
-    else if (std::strcmp(command, "input-event-daemon") == 0) daemonRunning = true;
+    if (std::strcmp(command, "killall input-event-daemon") == 0) {
+        daemonRunning = false;
+        ++daemonStops;
+    }
+    else if (std::strncmp(command, "input-event-daemon", 18) == 0) {
+        daemonRunning  = true;
+        startedCommand = command;
+    }
     else throw std::runtime_error(std::string("unexpected shell command: ") + command);
     return {};
 }
@@ -113,17 +123,25 @@ int main(int argc, char** argv) {
             ++failures;
         }
     };
+    QDir(QStringLiteral(PENMODS_INPUT_TEST_ROOT)).removeRecursively();
     auto&         daemon = mod::InputDaemon::getInstance();
     auto&         screen = mod::ScreenManager::getInstance();
-    const QString source = model == "Exam_V0" ? "/etc/input-event-daemon_Exam.conf" : "/etc/input-event-daemon_V4.conf";
-    const QString effective  = "/etc/input-event-daemon.conf";
+    const QString source = kRoot + (model == "Exam_V0" ? "/etc/input-event-daemon_Exam.conf"
+                                                        : "/etc/input-event-daemon_V4.conf");
+    const QString effective  = kRoot + "/etc/input-event-daemon.conf";
     const QByteArray factory = "factory configuration\n";
+    QDir().mkpath(kRoot + "/etc");
+    QDir().mkpath(kRoot + "/dev/input/by-path");
+    for (const char* name : {"platform-adc-keys-event", "platform-led_control-event", "platform-ff190000.i2c-event"})
+        put(kRoot + "/dev/input/by-path/" + name, {});
     put(source, factory);
     check(::link(qPrintable(source), qPrintable(effective)) == 0, "shared inode fixture failed");
     run("configuration install preserves the shared-inode baseline exactly once", [&] {
         daemon.reset();
+        settle();
         check(get(source + ".factory-bak") == factory, "baseline was overwritten without backup");
         daemon.setScreenOff(120);
+        settle();
         check(get(source + ".factory-bak") == factory, "later settings replaced baseline backup");
         check(get(source) == get(effective), "effective config diverged");
     });
@@ -201,6 +219,67 @@ int main(int argc, char** argv) {
         put("/tmp/screen_status", "off\n");
         settle();
         check(QFile::exists("/tmp/screen_status") && !QFile::exists("/tmp/releases"), "stale wake re-lit the screen");
+    });
+    run("a killed daemon is relaunched even when the configuration is unchanged", [&] {
+        QFile::remove("/tmp/screen_status");
+        screen.onScreenOff();
+        settle();
+        daemonRunning = false;
+        screen.onScreenOn();
+        settle();
+        check(daemonRunning, "daemon was not relaunched after it disappeared");
+    });
+    run("missing touch device uses a temporary config and is restored when the device appears", [&] {
+        const QString touch = kRoot + "/dev/input/by-path/platform-ff190000.i2c-event";
+        const QString bind  = kRoot + "/sys/bus/i2c/drivers/ft3427_ts/bind";
+        const QString temp  = kRoot + "/tmp/penmods-input-daemon.conf";
+        QFile::remove(source + ".factory-bak");
+        QFile::remove(touch);
+        QDir().mkpath(kRoot + "/sys/bus/i2c/devices/1-0038");
+        QDir().mkpath(kRoot + "/sys/bus/i2c/drivers/ft3427_ts");
+        put(bind, {});
+        put(kRoot + "/sys/bus/i2c/devices/1-0038/name", "ft3427_ts\n");
+        const auto installed = get(effective);
+        daemon.reset();
+        settle();
+        check(get(effective) == installed, "degraded start rewrote the installed configuration");
+        check(get(effective).contains("platform-adc-keys-event"), "degraded config dropped unrelated listeners");
+        check(
+            get(effective).contains("platform-ff190000.i2c-event"),
+            "degraded start modified the persisted vendor configuration"
+        );
+        check(
+            !get(temp).contains("platform-ff190000.i2c-event"),
+            "degraded config still listens to a missing touch device"
+        );
+        check(
+            startedCommand.find(" -c " + temp.toStdString()) != std::string::npos,
+            "daemon was not started with the temporary configuration"
+        );
+        check(get(bind) == "1-0038\n", "missing touch driver was not re-bound");
+        put(touch, {});
+        daemon.setScreenOff(181);
+        settle();
+        check(
+            startedCommand.find(" -c ") == std::string::npos,
+            "daemon still uses the degraded config after touch recovered"
+        );
+        check(get(effective).contains("platform-ff190000.i2c-event"), "full config was not restored");
+    });
+    run("screen-on while degraded restarts the daemon so the idle ladder is armed again", [&] {
+        const QString touch = kRoot + "/dev/input/by-path/platform-ff190000.i2c-event";
+        QFile::remove(touch);
+        daemon.reset();
+        settle();
+        check(
+            !get(kRoot + "/tmp/penmods-input-daemon.conf").contains("platform-ff190000.i2c-event"),
+            "precondition failed: degraded config still listens to touch"
+        );
+        const int before = daemonStops;
+        screen.onScreenOff();
+        screen.onScreenOn();
+        settle();
+        check(daemonStops > before, "degraded screen-on kept the exhausted idle ladder");
     });
     return failures ? 1 : 0;
 }

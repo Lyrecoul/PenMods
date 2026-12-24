@@ -65,4 +65,42 @@ struct SessionData {
     ContextSummary       contextSummary;
 };
 
+// QVector can detach on a non-const read. Compare values before treating a new backing store as a conversation edit.
+inline bool sameConversation(const QVector<MessageData>& left, const QVector<MessageData>& right) {
+    if (left.size() != right.size()) return false;
+    if (left.constData() == right.constData()) return true;
+    for (int i = 0; i < left.size(); ++i) {
+        const auto& a = left[i];
+        const auto& b = right[i];
+        if (a.messageId != b.messageId || a.role != b.role || a.content != b.content || a.reasoning != b.reasoning
+            || a.toolCallId != b.toolCallId || a.toolCallsJson != b.toolCallsJson || a.toolStates != b.toolStates
+            || a.parts.size() != b.parts.size())
+            return false;
+        for (int j = 0; j < a.parts.size(); ++j) {
+            const auto& p = a.parts[j];
+            const auto& q = b.parts[j];
+            if (p.type != q.type || p.text != q.text || p.url != q.url || p.data != q.data || p.format != q.format
+                || p.localPath != q.localPath || p.name != q.name || p.mimeType != q.mimeType
+                || p.language != q.language || p.size != q.size)
+                return false;
+        }
+    }
+    return true;
+}
+
+// 历史列表展示的"实际对话消息数"：只统计用户消息和带正文/附件的 AI 回答。
+// role=tool 的工具结果与只承载 tool_calls 的 assistant 行是协议脚手架，一次工具批次就能
+// 顶出好几条；按它们计数会让长会话的数字虚高，历史列表也就反映不出真实的对话轮次。
+inline int conversationMessageCount(const QVector<MessageData>& messages) {
+    int count = 0;
+    for (const auto& message : messages) {
+        if (message.role == "user") {
+            ++count;
+        } else if (message.role == "assistant") {
+            if (!message.content.trimmed().isEmpty() || !message.parts.isEmpty()) ++count;
+        }
+    }
+    return count;
+}
+
 } // namespace mod::chatbot

@@ -8,17 +8,19 @@
 
 #include "chatbot/AttachmentManager.h"
 #include "chatbot/AttachmentPipeline.h"
+#include "chatbot/AutoTitleService.h"
+#include "chatbot/BalanceClient.h"
+#include "chatbot/ContextCompactor.h"
 #include "chatbot/HttpRequestRunner.h"
 #include "chatbot/MarkdownParser.h"
 #include "chatbot/MathServerRuntime.h"
-#include "chatbot/MessageSanitizer.h"
 #include "chatbot/ModelCatalog.h"
 #include "chatbot/ModelConfig.h"
 #include "chatbot/PdfAttachmentResolver.h"
+#include "chatbot/PromptCatalog.h"
 #include "chatbot/RequestBuilder.h"
-#include "chatbot/SessionCodec.h"
-#include "chatbot/StreamParser.h"
-#include "chatbot/StreamText.h"
+#include "chatbot/SessionManager.h"
+#include "chatbot/StreamSession.h"
 #include "chatbot/UsageTracker.h"
 #include "chatbot/VisionProxyClient.h"
 #include "chatbot/WebSearchService.h"
@@ -27,52 +29,31 @@
 #include "common/service/Logger.h"
 #include "common/util/System.h"
 #include "mod/Config.h"
-#include "mod/Mod.h"
 #include "shell/ShellCommandPolicy.h"
 
 #include <QCoreApplication>
-#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QHttpMultiPart>
-#include <QHttpPart>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QMimeDatabase>
 #include <QMutexLocker>
 #include <QNetworkReply>
 #include <QPointer>
-#include <QProcess>
-#include <signal.h>
-#include <unistd.h>
-#include <QProcessEnvironment>
 #include <QQmlContext>
-#include <QRegularExpression>
 #include <QRunnable>
-#include <QSaveFile>
-#include <QTemporaryDir>
 #include <QTextDocument>
-#include <QTextCodec>
 #include <QTextStream>
 #include <QTimer>
 #include <QUrl>
 #include <QUuid>
 
+#include <algorithm>
+#include <exception>
 #include <type_traits>
 #include <utility>
-
-#include <signal.h>
-#include <sys/types.h>
-
-#include <algorithm>
-#include <cctype>
-#include <climits>
-#include <cmath>
-#include <exception>
-#include <set>
 
 namespace mod::chatbot {
 namespace {
@@ -119,106 +100,22 @@ void ChatBot::resetApiCacheStats() {
 }
 
 QVariantMap ChatBot::getUsageStats() const {
-    return m_usageTracker.usageStats(m_currentSessionId, m_maxContextSize);
+    return m_usageTracker.usageStats(m_sessionManager.currentSessionId(), m_maxContextSize);
 }
 
-QString ChatBot::balanceEndpoint() const { return deriveBalanceEndpoint(m_apiEndpoint); }
+void ChatBot::invalidateBalance() { m_balanceClient.invalidate(this); }
 
-QString ChatBot::formatBalance(const QByteArray& body) const { return formatBalanceResponse(body); }
-
-void ChatBot::invalidateBalance() {
-    bool changed = false;
-    if (m_balanceReply) {
-        QNetworkReply* reply = m_balanceReply;
-        m_balanceReply       = nullptr;
-        m_httpRunner.cancel(reply, this);
-        changed = true;
-    }
-    m_balanceReplyKey.clear();
-    if (m_balanceLoading) {
-        m_balanceLoading = false;
-        changed          = true;
-    }
-    if (m_balanceText != QStringLiteral("未获取到")) {
-        m_balanceText = QStringLiteral("未获取到");
-        changed       = true;
-    }
-    if (changed) emit balanceChanged();
-}
-
-void ChatBot::refreshBalance() {
-    const QString url = balanceEndpoint();
-    if (url.isEmpty() || m_apiKey.isEmpty()) {
-        invalidateBalance();
-        return;
-    }
-
-    const QString account = url + QLatin1Char('\n') + m_apiKey;
-    if (m_balanceReply) {
-        if (m_balanceReplyKey == account) return; // 同一账号已有一次查询在途
-        // 账号切换后旧查询的结果不能发布，也不能挡住新账号的刷新。
-        invalidateBalance();
-    }
-
-    // 余额只是展示信息：响应体必须在解析前限长，避免异常网关把整页内容读进内存。
-    constexpr qint64 kMaxBalanceBytes = 16 * 1024;
-    HttpRequestOptions opts;
-    opts.bearerToken    = m_apiKey.toUtf8();
-    opts.acceptJson     = true;
-    opts.redirectPolicy = QNetworkRequest::NoLessSafeRedirectPolicy;
-    opts.timeoutMs      = 10000;
-    opts.maxBytes       = kMaxBalanceBytes;
-    opts.auxiliary      = true;
-
-    m_balanceLoading = true;
-    emit balanceChanged();
-    m_balanceReplyKey = account;
-    m_balanceReply    = m_httpRunner.get(
-        this,
-        QUrl(url),
-        opts,
-        [this, url, key = m_apiKey](const HttpResponse& resp) {
-            m_balanceReply = nullptr;
-            m_balanceReplyKey.clear();
-            m_balanceLoading = false;
-            const bool sameAccount = url == balanceEndpoint() && key == m_apiKey;
-            const auto validity    = evaluateReplyValidity({
-                true,
-                false,
-                false,
-                0,
-                0,
-                false,
-                QString(),
-                QString(),
-                resp.timedOut,
-                resp.tooLarge,
-                resp.error == QNetworkReply::NoError
-            });
-            const bool    ok   = sameAccount && validity == ReplyValidity::Valid;
-            const QString text = ok ? formatBalance(resp.body) : QString();
-            if (!sameAccount) {
-                // 请求期间账号已切换：丢弃旧结果，展示值保持“未获取到”。
-                m_balanceText = QStringLiteral("未获取到");
-                emit balanceChanged();
-                return;
-            }
-            // 失败静默：界面显示“未获取到”，日志最多留一条 debug（不含密钥/响应体）。
-            if (!ok) debug("余额查询失败: {}", resp.tooLarge ? "响应体超过上限" : resp.errorString.toStdString());
-            m_balanceText = text.isEmpty() ? QStringLiteral("未获取到") : text;
-            emit balanceChanged();
-        }
-    );
-}
+void ChatBot::refreshBalance() { m_balanceClient.refresh(this); }
 
 void ChatBot::noteFirstToken() { m_usageTracker.noteFirstToken(); }
 
 void ChatBot::stageApiUsage(const QJsonObject& usage) { m_usageTracker.stage(usage); }
 
 void ChatBot::commitApiUsage() {
-    const QString usageSessionId = m_responseSessionId.isEmpty() ? m_currentSessionId : m_responseSessionId;
+    const QString currentId      = m_sessionManager.currentSessionId();
+    const QString usageSessionId = m_responseSessionId.isEmpty() ? currentId : m_responseSessionId;
     const auto    committed      = m_usageTracker.commit(usageSessionId);
-    if (committed.sessionUpdated && usageSessionId == m_currentSessionId) emit usageStatsChanged();
+    if (committed.sessionUpdated && usageSessionId == currentId) emit usageStatsChanged();
     if (!committed.cacheUpdated) return;
     info(
         "API 缓存: 本次 {}/{} tokens ({:.1f}%), 累计 {}/{} ({:.1f}%), 样本 {}",
@@ -292,8 +189,10 @@ ChatBot::ChatBot()
   m_defaultPrompt("你是一个有用的助手，使用中文回复用户的问题。"),
   m_isStreaming(true),
   m_extraParams(json::object()),
+  m_autoTitleService(&m_httpRunner),
   m_pdfResolver(&m_httpRunner),
-  m_currentStreamBuffer(""),
+  m_contextCompactor(&m_httpRunner),
+  m_balanceClient(&m_httpRunner),
   m_webSearch(&m_httpRunner),
   m_visionProxy(&m_httpRunner) {
     m_markdownPool.setMaxThreadCount(1);
@@ -447,6 +346,111 @@ void ChatBot::wireToolCallbacks() {
     visionCallbacks.logInfo = [this](const std::string& msg) { info("{}", msg); };
     visionCallbacks.logWarn = [this](const std::string& msg) { warn("{}", msg); };
     m_visionProxy.setCallbacks(std::move(visionCallbacks));
+
+    BalanceClient::Callbacks balanceCallbacks;
+    balanceCallbacks.currentEndpoint = [this]() { return m_apiEndpoint; };
+    balanceCallbacks.currentApiKey   = [this]() { return m_apiKey; };
+    balanceCallbacks.onChanged       = [this]() { emit balanceChanged(); };
+    balanceCallbacks.logDebug        = [this](const std::string& msg) { debug("{}", msg); };
+    m_balanceClient.setCallbacks(std::move(balanceCallbacks));
+
+    ContextCompactor::Callbacks compactorCallbacks;
+    compactorCallbacks.currentState = [this](const QString& sessionId) {
+        const auto* session = m_sessionManager.findSession(sessionId);
+        return ContextCompactor::CurrentState{
+            m_cancelled,
+            m_requestSeq,
+            m_sessionManager.currentSessionId(),
+            session ? &session->messages : nullptr,
+            m_apiEndpoint,
+            m_apiKey,
+            m_model,
+            m_maxContextSize,
+            usesResponsesApi(),
+            m_isStreaming,
+        };
+    };
+    compactorCallbacks.onSummaryCommitted = [this](const QString& sessionId, const ContextSummary& summary) {
+        if (auto* session = m_sessionManager.findSession(sessionId)) {
+            session->contextSummary = summary;
+            saveSessions();
+        }
+    };
+    compactorCallbacks.onReady =
+        [this](const QJsonObject& body, int seq, bool restrictRedirect, bool nativeTitle, bool prefixRewritten) {
+            if (prefixRewritten) m_prefixRewriteExpected = true;
+            sendApiRequest(body, seq, restrictRedirect, nativeTitle);
+        };
+    compactorCallbacks.onToast = [](const QString& text) { showToast(text.toStdString()); };
+    compactorCallbacks.onError = [this](const QString& err) { emit errorOccurred(err); };
+    compactorCallbacks.logInfo = [this](const std::string& msg) { info("{}", msg); };
+    m_contextCompactor.setCallbacks(std::move(compactorCallbacks));
+
+    AutoTitleService::Callbacks titleCallbacks;
+    titleCallbacks.readAutoTitleConfig        = [this]() { return autoTitleConfig(); };
+    titleCallbacks.findModel                  = [this](const std::string& id) { return m_modelCatalog.findModel(id); };
+    titleCallbacks.isCurrent                  = [this](int seq, const QString& sessionId) {
+        return seq == m_requestSeq && sessionId == m_sessionManager.currentSessionId()
+            && m_sessionManager.contains(sessionId);
+    };
+    titleCallbacks.isCancelled                = [this]() { return m_cancelled; };
+    titleCallbacks.deepseekSessionTitleActive = [this]() { return getDeepseekSessionTitleActive(); };
+    titleCallbacks.findSession                = [this](const QString& id) { return m_sessionManager.findSession(id); };
+    titleCallbacks.saveSessions               = [this]() { saveSessions(); };
+    titleCallbacks.onSessionsChanged          = [this]() { emit sessionsChanged(); };
+    titleCallbacks.logInfo                    = [this](const std::string& msg) { info("{}", msg); };
+    titleCallbacks.logWarn                    = [this](const std::string& msg) { warn("{}", msg); };
+    titleCallbacks.logDebug                   = [this](const std::string& msg) { debug("{}", msg); };
+    m_autoTitleService.setCallbacks(std::move(titleCallbacks));
+
+    StreamSession::Callbacks streamCallbacks;
+    streamCallbacks.isCancelled        = [this]() { return m_cancelled; };
+    streamCallbacks.sanitizeAnswerText = [this](const QString& text) { return sanitizeAnswerText(text); };
+    streamCallbacks.onFirstToken       = [this]() { noteFirstToken(); };
+    streamCallbacks.onStreamChunk      = [this](const QString& text) { emit streamChunk(text); };
+    streamCallbacks.onReasoningChunk   = [this](const QString& text) { emit reasoningChunk(text); };
+    streamCallbacks.onStageUsage       = [this](const QJsonObject& usage) { stageApiUsage(usage); };
+    streamCallbacks.onCommitUsage      = [this]() { commitApiUsage(); };
+    streamCallbacks.onNativeTitle      = [this](const QString& title) { applyNativeSessionTitle(title); };
+    streamCallbacks.onPrepareTool      = [this](int idx, const QJsonObject& call) { prepareTool(idx, call); };
+    streamCallbacks.onUpdateServerTool = [this](const QJsonObject& item, const QString& st) {
+        updateServerTool(item, st);
+    };
+    streamCallbacks.onToolCallProgress = [this](const QString& text, bool isComplete) {
+        emit toolCallProgress(text, isComplete);
+    };
+    streamCallbacks.onPersistGeneratedImages = [this](const QJsonArray& output, QStringList* warnings) {
+        return mod::chatbot::persistGeneratedImages(
+            QFileInfo(sessionsFilePath()).absolutePath(),
+            m_sessionManager.currentSessionId(),
+            output,
+            warnings
+        );
+    };
+    streamCallbacks.onGeneratedImages = [this](const QVector<MessagePart>& images) {
+        emit imageAttachmentsReceived(attachmentVariants(images));
+    };
+    streamCallbacks.onCommitAssistantMessage = [this](
+                                                   const QString&              content,
+                                                   const QString&              reasoning,
+                                                   const QString&              toolCallsJson,
+                                                   const QVector<MessagePart>& parts,
+                                                   bool                        emitChanged
+                                               ) {
+        commitAssistantMessage(content, reasoning, toolCallsJson, parts, emitChanged);
+    };
+    streamCallbacks.onPersistPartialResponse = [this]() { persistPartialResponse(); };
+    streamCallbacks.onDispatchToolCalls      = [this](const QString& tc) { dispatchToolCalls(tc); };
+    streamCallbacks.onCompletedRound         = [this]() { completedRound(); };
+    streamCallbacks.onMessageReceived        = [this](const QString& c, bool done) { emit messageReceived(c, done); };
+    streamCallbacks.onMessagesChanged        = [this]() { emit messagesChanged(); };
+    streamCallbacks.onFinishIncompleteTools  = [this]() { finishIncompleteStreamTools(); };
+    streamCallbacks.hasToolStates            = [this]() { return m_toolTracker.hasStates(); };
+    streamCallbacks.onError                  = [this](const QString& err) { emit errorOccurred(err); };
+    streamCallbacks.onStreamEnd              = [this]() { emit streamEnd(); };
+    streamCallbacks.logInfo                  = [this](const std::string& msg) { info("{}", msg); };
+    streamCallbacks.logWarn                  = [this](const std::string& msg) { warn("{}", msg); };
+    m_streamSession.setCallbacks(std::move(streamCallbacks));
 }
 
 void ChatBot::reloadConfig() {
@@ -555,14 +559,6 @@ void ChatBot::setCompactMode(bool compact) {
 
 
 // -----------------------------------------------------------------------
-// 消息序列化（OpenAI 格式）
-// -----------------------------------------------------------------------
-
-QJsonObject ChatBot::messageToJson(const MessageData& msg) const {
-    return serializeMessageToJson(msg, {m_capVision, getCapAudio(), AttachmentManager::requestUrl});
-}
-
-// -----------------------------------------------------------------------
 // 构建 API messages 数组
 // -----------------------------------------------------------------------
 
@@ -592,22 +588,10 @@ QJsonArray ChatBot::buildApiMessagesFromHistory() {
 // 会话辅助
 // -----------------------------------------------------------------------
 
-QVector<MessageData>&       ChatBot::currentMessages() { return m_sessions[m_currentSessionId].messages; }
-const QVector<MessageData>& ChatBot::currentMessages() const {
-    auto it = m_sessions.find(m_currentSessionId);
-    Q_ASSERT(it != m_sessions.end());
-    return it->messages;
-}
+QVector<MessageData>&       ChatBot::currentMessages() { return m_sessionManager.currentMessages(); }
+const QVector<MessageData>& ChatBot::currentMessages() const { return m_sessionManager.currentMessages(); }
 
-void ChatBot::ensureCurrentSession() {
-    if (m_currentSessionId.isEmpty() || !m_sessions.contains(m_currentSessionId)) {
-        if (m_sessions.isEmpty()) {
-            createSession("新对话");
-        } else {
-            m_currentSessionId = m_sessions.firstKey();
-        }
-    }
-}
+void ChatBot::ensureCurrentSession() { m_sessionManager.ensureCurrentSession(); }
 
 QString ChatBot::sessionsFilePath() {
     if (m_sessionsPath.isEmpty()) {
@@ -618,68 +602,11 @@ QString ChatBot::sessionsFilePath() {
 }
 
 // -----------------------------------------------------------------------
-// 序列化 / 反序列化 MessageData ↔ JSON（sessions.json）
-// -----------------------------------------------------------------------
-
-// -----------------------------------------------------------------------
 // 保存 sessions.json
 // -----------------------------------------------------------------------
 
-// QVector can detach on a non-const read. Compare values before treating a new backing store as a conversation edit.
-static bool sameConversation(const QVector<MessageData>& left, const QVector<MessageData>& right) {
-    if (left.size() != right.size()) return false;
-    if (left.constData() == right.constData()) return true;
-    for (int i = 0; i < left.size(); ++i) {
-        const auto& a = left[i];
-        const auto& b = right[i];
-        if (a.messageId != b.messageId || a.role != b.role || a.content != b.content || a.reasoning != b.reasoning
-            || a.toolCallId != b.toolCallId || a.toolCallsJson != b.toolCallsJson || a.toolStates != b.toolStates
-            || a.parts.size() != b.parts.size())
-            return false;
-        for (int j = 0; j < a.parts.size(); ++j) {
-            const auto& p = a.parts[j];
-            const auto& q = b.parts[j];
-            if (p.type != q.type || p.text != q.text || p.url != q.url || p.data != q.data || p.format != q.format
-                || p.localPath != q.localPath || p.name != q.name || p.mimeType != q.mimeType
-                || p.language != q.language || p.size != q.size)
-                return false;
-        }
-    }
-    return true;
-}
-
-namespace {
-
-// 历史列表展示的"实际对话消息数"：只统计用户消息和带正文/附件的 AI 回答。
-// role=tool 的工具结果与只承载 tool_calls 的 assistant 行是协议脚手架，一次工具批次就能
-// 顶出好几条；按它们计数会让长会话的数字虚高，历史列表也就反映不出真实的对话轮次。
-int conversationMessageCount(const QVector<MessageData>& messages) {
-    int count = 0;
-    for (const auto& message : messages) {
-        if (message.role == "user") {
-            ++count;
-        } else if (message.role == "assistant") {
-            if (!message.content.trimmed().isEmpty() || !message.parts.isEmpty()) ++count;
-        }
-    }
-    return count;
-}
-
-} // namespace
-
 void ChatBot::saveSessions() {
-    bool changed = false;
-    for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
-        const auto old = m_observedMessages.constFind(it.key());
-        if (old == m_observedMessages.constEnd() ? !it->messages.isEmpty()
-                                                 : !sameConversation(old.value(), it->messages)) {
-            it->lastConversationAt = QDateTime::currentDateTime().toString(Qt::ISODate);
-            changed                = true;
-        }
-        m_observedMessages[it.key()] = it->messages;
-    }
-    if (changed) emit sessionsChanged();
-    m_sessionsDirty = true;
+    if (m_sessionManager.markDirtyAndTrackTimestamps()) emit sessionsChanged();
     // Before QCoreApplication exists, there is no timer dispatcher.
     if (!QCoreApplication::instance()) return;
     m_saveTimer->start();
@@ -687,21 +614,17 @@ void ChatBot::saveSessions() {
 
 void ChatBot::flushSessions() {
     m_saveTimer->stop();
-    if (!m_sessionsDirty || m_sessionSaveRunning) return;
-    m_sessionsDirty      = false;
-    m_sessionSaveRunning = true;
+    QMap<QString, SessionData> snapshot;
+    QString                    activeId;
+    if (!m_sessionManager.beginAsyncSave(&snapshot, &activeId)) return;
     // Qt containers are implicitly shared: no JSON conversion or history walk on the UI thread.
-    const auto snapshot = m_sessions;
-    const auto activeId = m_currentSessionId;
-    const auto path     = sessionsFilePath();
+    const auto path = sessionsFilePath();
     m_sessionSavePool.start(new MarkdownTask([this, snapshot, activeId, path] {
-        const bool ok = m_sessionStore.write(snapshot, activeId, path);
+        const bool ok = m_sessionManager.writeSnapshot(snapshot, activeId, path);
         QMetaObject::invokeMethod(
             this,
             [this, ok] {
-                m_sessionSaveRunning = false;
-                if (!ok) m_sessionsDirty = true;
-                if (m_sessionsDirty) m_saveTimer->start();
+                if (m_sessionManager.endAsyncSave(ok)) m_saveTimer->start();
             },
             Qt::QueuedConnection
         );
@@ -712,11 +635,7 @@ bool ChatBot::finishSessionSaves() {
     m_saveTimer->stop();
     m_sessionSavePool.waitForDone();
     // Completion callbacks need the event loop; shutdown drains synchronously instead.
-    m_sessionSaveRunning = false;
-    // Retry the latest snapshot even if a worker failed before its queued completion was delivered.
-    const bool ok = m_sessionStore.write(m_sessions, m_currentSessionId, sessionsFilePath());
-    if (ok) m_sessionsDirty = false;
-    return ok;
+    return m_sessionManager.writeCurrentSync(sessionsFilePath());
 }
 
 // -----------------------------------------------------------------------
@@ -724,57 +643,36 @@ bool ChatBot::finishSessionSaves() {
 // -----------------------------------------------------------------------
 
 void ChatBot::initSessions() {
-    const SessionStoreLoadResult loaded = loadSessionStore(sessionsFilePath());
-    for (const QString& w : loaded.warnings) warn("{}", w.toStdString());
-    if (loaded.gcBlocked) m_sessionStore.setGcBlocked();
-    if (loaded.readFailed) m_sessionStore.setReadFailed();
-    for (const QString& retained : loaded.retainedFiles) m_sessionStore.retain(retained);
+    const SessionLoadReport report = m_sessionManager.load(sessionsFilePath());
+    for (const QString& w : report.warnings) warn("{}", w.toStdString());
 
-    if (!loaded.error.isEmpty()) {
+    if (!report.ok) {
         warn(
             "会话加载失败: {}{}",
-            loaded.error.toStdString(),
-            loaded.splitStore ? "，已暂停保存以保护原始记录" : "，使用默认配置"
+            report.error.toStdString(),
+            report.splitStore ? "，已暂停保存以保护原始记录" : "，使用默认配置"
         );
     } else {
-        for (auto it = loaded.sessions.constBegin(); it != loaded.sessions.constEnd(); ++it) {
-            m_observedMessages[it.key()] = it.value().messages;
-            m_sessions.insert(it.key(), it.value());
-        }
-        for (auto it = loaded.sessionFiles.constBegin(); it != loaded.sessionFiles.constEnd(); ++it)
-            m_sessionStore.recordFile(it.key(), it.value());
-        if (!loaded.activeSessionId.isEmpty()) m_currentSessionId = loaded.activeSessionId;
-
-        info("已加载 {} 个会话", m_sessions.size());
-        int totalHistory = 0;
-        for (auto it = m_sessions.constBegin(); it != m_sessions.constEnd(); ++it) {
-            const auto& messages = it.value().messages;
-            totalHistory += static_cast<int>(messages.size());
-            if (messages.size() <= 100) continue;
+        info("已加载 {} 个会话", report.sessionCount);
+        for (const auto& large : report.largeSessions) {
             info(
                 "会话 {}: 历史 {} 条（界面显示 {} 条对话），未受旧版 100 条上限影响",
-                it.value().id.toStdString(),
-                messages.size(),
-                conversationMessageCount(messages)
+                large.id.toStdString(),
+                large.totalMessages,
+                large.conversationMessages
             );
         }
-        info("会话历史共 {} 条（保存/加载均不截断，压缩只改请求体）", totalHistory);
-        if (!m_sessionStore.retainedFiles().isEmpty())
-            warn("有 {} 个会话文件没能完整加载，原文件已保留", m_sessionStore.retainedFiles().size());
+        info("会话历史共 {} 条（保存/加载均不截断，压缩只改请求体）", report.totalHistory);
+        if (report.retainedCount > 0)
+            warn("有 {} 个会话文件没能完整加载，原文件已保留", report.retainedCount);
     }
 
-    ensureCurrentSession();
-    if (!m_sessions.contains(m_currentSessionId)) {
-        m_currentSessionId = createSession("新对话");
-    }
-    // Migrate the legacy file without modifying it; the first successful index commit activates the new store.
-    m_sessionsDirty = true;
     connect(&Event::getInstance(), &Event::beforeUiInitialization, this, [this](QQuickView&, QQmlContext*) {
-        if (m_sessionsDirty) m_saveTimer->start();
+        if (m_sessionManager.isDirty()) m_saveTimer->start();
     });
-    if (loaded.historySanitized) saveSessions();
+    if (report.historySanitized) saveSessions();
     // #21-3：后台预热当前会话历史图片的 data URL 缓存，避免首次请求在 UI 线程读大图。
-    if (m_sessions.contains(m_currentSessionId)) warmAttachmentCache(m_sessions[m_currentSessionId]);
+    if (const auto* current = m_sessionManager.currentSession()) warmAttachmentCache(*current);
 }
 
 bool ChatBot::isAvailable() { return !m_apiKey.isEmpty(); }
@@ -798,7 +696,9 @@ void ChatBot::sendMessage(const QString& message, const QString& fileRefs) {
     userMsg.content = message;
     currentMessages().append(userMsg);
 
-    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    if (auto* session = m_sessionManager.currentSession()) {
+        session->updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    }
     saveSessions();
     emit messagesChanged();
 
@@ -820,11 +720,12 @@ bool ChatBot::attachmentExtensionAllowed(const QString& fileName) const {
 }
 
 void ChatBot::pruneSessionAttachments(const QString& sessionId) {
-    if (!m_sessions.contains(sessionId)) return;
+    const auto* session = m_sessionManager.findSession(sessionId);
+    if (!session) return;
     AttachmentManager::pruneSession(
         QFileInfo(sessionsFilePath()).absolutePath(),
         sessionId,
-        referencedAttachmentPaths(m_sessions[sessionId])
+        referencedAttachmentPaths(*session)
     );
 }
 
@@ -900,7 +801,7 @@ void ChatBot::sendMessageWithMedia(const QString& message, const QString& mediaP
     if (!m_capVision && hasImageParts) {
         if (!m_proxyVisionModelId.isEmpty()) {
             const int     requestSeq = ++m_requestSeq;
-            const QString sessionId  = m_currentSessionId;
+            const QString sessionId  = m_sessionManager.currentSessionId();
 
             abortActiveReplies();
             m_cancelled = false;
@@ -916,7 +817,7 @@ void ChatBot::sendMessageWithMedia(const QString& message, const QString& mediaP
         }
     }
 
-    finishMediaMessage(message, parts, message, m_currentSessionId);
+    finishMediaMessage(message, parts, message, m_sessionManager.currentSessionId());
 }
 
 void ChatBot::finishMediaMessage(
@@ -926,7 +827,8 @@ void ChatBot::finishMediaMessage(
     const QString&              sessionId,
     const QVector<MessagePart>& localOnlyParts
 ) {
-    if (m_cancelled || sessionId != m_currentSessionId || !m_sessions.contains(sessionId)) {
+    auto* session = m_sessionManager.findSession(sessionId);
+    if (m_cancelled || sessionId != m_sessionManager.currentSessionId() || !session) {
         warn("多模态消息已失效，会话已切换或请求已取消");
         return;
     }
@@ -946,7 +848,7 @@ void ChatBot::finishMediaMessage(
     const QString requestText = (includesPdf && effectiveMessage.trimmed().isEmpty())
         ? QStringLiteral("请阅读附件内容") : effectiveMessage;
 
-    QJsonArray apiMessages = buildApiMessages(m_sessions[sessionId].messages, requestText, parts);
+    QJsonArray apiMessages = buildApiMessages(session->messages, requestText, parts);
 
     // 内嵌图片先落盘为附件，不写入历史
     QVector<MessagePart> historyParts   = parts;
@@ -987,10 +889,8 @@ void ChatBot::finishMediaMessage(
             userMsg.parts.prepend(textPart);
         }
     }
-    auto& messages = m_sessions[sessionId].messages;
-    messages.append(userMsg);
-
-    m_sessions[sessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    session->messages.append(userMsg);
+    session->updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     saveSessions();
     emit messagesChanged();
 
@@ -1046,20 +946,22 @@ void ChatBot::commitAssistantMessage(
     assistantMsg.parts         = parts;
     attachResponseMetadata(assistantMsg);
     currentMessages().append(assistantMsg);
-    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    if (auto* session = m_sessionManager.currentSession()) {
+        session->updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    }
     saveSessions();
     if (emitChanged) emit messagesChanged();
 }
 
 void ChatBot::persistPartialResponse() {
-    if (m_responseMessageId.isEmpty() || m_responseSessionId != m_currentSessionId) return;
-    for (const auto& message : currentMessages())
-        if (message.messageId == m_responseMessageId) return;
-    if (m_currentStreamBuffer.isEmpty() && m_currentReasoningBuffer.isEmpty() && !m_toolTracker.hasStates()) return;
+    const QString currentId = m_sessionManager.currentSessionId();
+    if (m_responseMessageId.isEmpty() || m_responseSessionId != currentId) return;
+    if (m_sessionManager.hasMessageId(currentId, m_responseMessageId)) return;
+    if (!m_streamSession.hasBufferedContent() && !m_toolTracker.hasStates()) return;
     MessageData message;
     message.role      = "assistant";
-    message.content   = sanitizeAnswerText(m_currentStreamBuffer);
-    message.reasoning = m_currentReasoningBuffer;
+    message.content   = sanitizeAnswerText(m_streamSession.streamBuffer());
+    message.reasoning = m_streamSession.reasoningBuffer();
     attachResponseMetadata(message);
     currentMessages().append(message);
     saveSessions();
@@ -1069,7 +971,8 @@ void ChatBot::persistPartialResponse() {
 QVariantList ChatBot::getToolStates() const {
     QVariantList states;
     for (const auto& message : currentMessages()) states += message.toolStates;
-    if (m_responseSessionId == m_currentSessionId && (hasForegroundReplies() || m_toolTracker.hasBatch())) {
+    if (m_responseSessionId == m_sessionManager.currentSessionId()
+        && (hasForegroundReplies() || m_toolTracker.hasBatch())) {
         for (const auto& value : m_toolTracker.states()) {
             bool found = false;
             for (const auto& stored : states) found |= stored.toMap().value("key") == value.toMap().value("key");
@@ -1079,98 +982,105 @@ QVariantList ChatBot::getToolStates() const {
     return states;
 }
 
+bool ChatBot::syncToolStatesToMessage() {
+    return m_sessionManager.updateMessageToolStates(
+        m_sessionManager.currentSessionId(),
+        m_responseMessageId,
+        m_toolTracker.states()
+    );
+}
+
 void ChatBot::publishTool(QVariantMap state) {
-    if (m_responseSessionId != m_currentSessionId) return;
-    int answerOffset    = m_currentStreamBuffer.size();
-    int reasoningOffset = m_currentReasoningBuffer.size();
+    const QString currentId = m_sessionManager.currentSessionId();
+    if (m_responseSessionId != currentId) return;
+    int answerOffset    = m_streamSession.streamBuffer().size();
+    int reasoningOffset = m_streamSession.reasoningBuffer().size();
     if (!m_toolTracker.hasStates()) {
         // Non-streaming local calls are published after their assistant message
         // is saved, without going through the streaming text buffers.
-        for (const auto& message : currentMessages()) {
-            if (message.messageId != m_responseMessageId) continue;
-            answerOffset    = message.content.size();
-            reasoningOffset = message.reasoning.size();
-            break;
-        }
+        m_sessionManager.findMessageOffsets(currentId, m_responseMessageId, &answerOffset, &reasoningOffset);
     }
     QVariantMap published;
     bool        terminal = false;
     if (!m_toolTracker.publishState(std::move(state), answerOffset, reasoningOffset, &published, &terminal)) {
         return;
     }
-    bool persisted = false;
-    for (auto& message : currentMessages()) {
-        if (message.messageId != m_responseMessageId) continue;
-        message.toolStates = m_toolTracker.states();
-        persisted          = true;
-        break;
-    }
     // Save terminal states before a continuation can fail or the page is reopened.
-    if (persisted && terminal) saveSessions();
+    if (syncToolStatesToMessage() && terminal) saveSessions();
     emit toolStateChanged(published);
     emit toolStatesChanged();
 }
 
-void ChatBot::prepareTool(int index, const json& call) {
-    const auto fn = call.contains("function") && call["function"].is_object() ? call["function"] : json::object();
-    const auto name = fn.contains("name") && fn["name"].is_string()
-        ? QString::fromStdString(fn["name"].get<std::string>()) : QString();
-    const auto arguments = fn.contains("arguments") && fn["arguments"].is_string()
-        ? QString::fromStdString(fn["arguments"].get<std::string>()) : QString();
-    const auto callId = QString::fromStdString(call.value("id", ""));
-    publishTool(m_toolTracker.buildPreparedState(index, callId, name, arguments, m_responseMessageId, m_currentSessionId));
+void ChatBot::prepareTool(int index, const QJsonObject& call) {
+    const QJsonObject fn        = call.value(QStringLiteral("function")).toObject();
+    const QString     name      = fn.value(QStringLiteral("name")).toString();
+    const QString     arguments = fn.value(QStringLiteral("arguments")).toString();
+    const QString     callId    = call.value(QStringLiteral("id")).toString();
+    publishTool(m_toolTracker.buildPreparedState(
+        index,
+        callId,
+        name,
+        arguments,
+        m_responseMessageId,
+        m_sessionManager.currentSessionId()
+    ));
 }
 
 void ChatBot::updateTool(const QString& callId, const QString& status, const QString& text, const QString& result) {
-    if (m_responseSessionId != m_currentSessionId) return;
-    int answerOffset    = m_currentStreamBuffer.size();
-    int reasoningOffset = m_currentReasoningBuffer.size();
+    const QString currentId = m_sessionManager.currentSessionId();
+    if (m_responseSessionId != currentId) return;
+    int answerOffset    = m_streamSession.streamBuffer().size();
+    int reasoningOffset = m_streamSession.reasoningBuffer().size();
     if (!m_toolTracker.hasStates()) {
-        for (const auto& message : currentMessages()) {
-            if (message.messageId != m_responseMessageId) continue;
-            answerOffset    = message.content.size();
-            reasoningOffset = message.reasoning.size();
-            break;
-        }
+        m_sessionManager.findMessageOffsets(currentId, m_responseMessageId, &answerOffset, &reasoningOffset);
     }
     QVariantMap published;
     bool        terminal = false;
     if (!m_toolTracker.updateState(callId, status, text, result, answerOffset, reasoningOffset, &published, &terminal)) {
         return;
     }
-    bool persisted = false;
-    for (auto& message : currentMessages()) {
-        if (message.messageId != m_responseMessageId) continue;
-        message.toolStates = m_toolTracker.states();
-        persisted          = true;
-        break;
-    }
-    if (persisted && terminal) saveSessions();
+    if (syncToolStatesToMessage() && terminal) saveSessions();
     emit toolStateChanged(published);
     emit toolStatesChanged();
 }
 
 void ChatBot::finishOutstandingTools(const QString& status, const QString& reason) {
-    if (m_responseSessionId != m_currentSessionId) return;
+    if (m_responseSessionId != m_sessionManager.currentSessionId()) return;
     bool       anyTerminal = false;
     const auto updated     = m_toolTracker.finishOutstanding(
         status,
         reason,
-        m_currentStreamBuffer.size(),
-        m_currentReasoningBuffer.size(),
+        m_streamSession.streamBuffer().size(),
+        m_streamSession.reasoningBuffer().size(),
         &anyTerminal
     );
     if (updated.isEmpty()) return;
-    bool persisted = false;
-    for (auto& message : currentMessages()) {
-        if (message.messageId != m_responseMessageId) continue;
-        message.toolStates = m_toolTracker.states();
-        persisted          = true;
-        break;
-    }
-    if (persisted && anyTerminal) saveSessions();
+    if (syncToolStatesToMessage() && anyTerminal) saveSessions();
     for (const auto& state : updated) emit toolStateChanged(state);
     emit toolStatesChanged();
+}
+
+void ChatBot::finishIncompleteStreamTools() {
+    // Client tools continue after this response; only unfinished server tools end here.
+    const auto states = m_toolTracker.states();
+    for (const auto& value : states) {
+        auto state = value.toMap();
+        if (state.value("server").toBool() && state.value("state").toString() == "running") {
+            state["state"] = "error";
+            state["text"]  = "服务器工具执行未完成";
+            publishTool(state);
+        }
+    }
+    // A stream ending with incomplete client arguments must not leave a card
+    // indefinitely preparing. Dispatched tools are pending/running by this point.
+    const auto remaining = m_toolTracker.states();
+    for (const auto& value : remaining) {
+        auto state = value.toMap();
+        if (state.value("state").toString() != "preparing") continue;
+        state["state"] = "error";
+        state["text"]  = "工具调用未完成，本次没有执行";
+        publishTool(state);
+    }
 }
 
 void ChatBot::updateServerTool(const QJsonObject& item, const QString& status) {
@@ -1182,7 +1092,7 @@ void ChatBot::updateServerTool(const QJsonObject& item, const QString& status) {
     // or the tool card's JSON display metadata.
     if (name == "image_generation_call") details.remove("result");
     publishTool({{"key", m_responseMessageId + ":server:" + id}, {"callId", id},
-                 {"batchId", m_responseMessageId}, {"sessionId", m_currentSessionId},
+                 {"batchId", m_responseMessageId}, {"sessionId", m_sessionManager.currentSessionId()},
                  {"name", name}, {"server", true}, {"state", status},
                  {"text", (status == "done" ? "已完成：" : status == "error" ? "执行失败：" : "正在执行：") + name},
                  {"result", QString::fromUtf8(QJsonDocument(details).toJson(QJsonDocument::Compact))}});
@@ -1198,7 +1108,9 @@ void ChatBot::submitToolResult(const QString& toolCallId, const QString& toolNam
     // 以当前历史重新发起请求
     QJsonArray apiMessages = buildApiMessagesFromHistory();
 
-    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    if (auto* session = m_sessionManager.currentSession()) {
+        session->updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    }
     saveSessions();
     emit messagesChanged();
 
@@ -1210,11 +1122,12 @@ void ChatBot::submitToolResultBatched(const QString& toolCallId, const QString& 
     if (!m_toolTracker.submitResult(toolCallId, result)) return;
     if (!m_toolTracker.flushScheduled()) {
         m_toolTracker.setFlushScheduled(true);
-        const auto batch = m_responseMessageId;
-        const auto session = m_currentSessionId;
-        const auto seq = m_requestSeq;
+        const auto batch   = m_responseMessageId;
+        const auto session = m_sessionManager.currentSessionId();
+        const auto seq     = m_requestSeq;
         QTimer::singleShot(0, this, [this, batch, session, seq]() {
-            if (seq != m_requestSeq || batch != m_responseMessageId || session != m_currentSessionId) return;
+            if (seq != m_requestSeq || batch != m_responseMessageId || session != m_sessionManager.currentSessionId())
+                return;
             m_toolTracker.setFlushScheduled(false);
             tryFlushToolBatch();
         });
@@ -1237,7 +1150,9 @@ void ChatBot::tryFlushToolBatch() {
 
     QJsonArray apiMessages = buildApiMessagesFromHistory();
 
-    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    if (auto* session = m_sessionManager.currentSession()) {
+        session->updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    }
     saveSessions();
     emit messagesChanged();
     emit toolBatchFlushed();
@@ -1258,7 +1173,9 @@ void ChatBot::resolvePendingToolCalls(const QString& reason) {
         currentMessages().append(toolMsg);
     }
 
-    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    if (auto* session = m_sessionManager.currentSession()) {
+        session->updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    }
     saveSessions();
     emit messagesChanged();
 }
@@ -1269,10 +1186,6 @@ void ChatBot::resolvePendingToolCalls(const QString& reason) {
 
 bool ChatBot::usesResponsesApi() const { return m_apiProtocol == "responses"; }
 
-QJsonArray ChatBot::messagesToResponsesInput(const QJsonArray& messages) const {
-    return mod::chatbot::messagesToResponsesInput(messages);
-}
-
 // -----------------------------------------------------------------------
 // makeApiRequest：构建请求体并发送
 // -----------------------------------------------------------------------
@@ -1280,150 +1193,16 @@ QJsonArray ChatBot::messagesToResponsesInput(const QJsonArray& messages) const {
 void ChatBot::abortActiveReplies() {
     cancelTitleRequest();
     const QList<QNetworkReply*> replies = m_httpRunner.abortAll(this);
-    const bool balanceCancelled = m_balanceReply && replies.contains(m_balanceReply);
-    if (balanceCancelled) {
-        m_balanceReply    = nullptr;
-        m_balanceReplyKey.clear();
-        m_balanceLoading = false;
-        emit balanceChanged();
-    }
+    m_balanceClient.onRepliesAborted(replies);
 }
 
 bool ChatBot::hasForegroundReplies() const {
     return m_httpRunner.hasForegroundReplies();
 }
 
-void ChatBot::finishStream(bool success) {
-    if (m_streamEndEmitted) return;
-    flushEmbeddedContent();
-    // An unsuccessful terminal event/EOF still owns the text already shown to the user.
-    if (!success) persistPartialResponse();
-    if (success && !m_cancelled) completedRound();
-    // Client tools continue after this response; only unfinished server tools end here.
-    const auto states = m_toolTracker.states();
-    for (const auto& value : states) {
-        auto state = value.toMap();
-        if (state.value("server").toBool() && state.value("state").toString() == "running") {
-            state["state"] = "error";
-            state["text"] = "服务器工具执行未完成";
-            publishTool(state);
-        }
-    }
-    // A stream ending with incomplete client arguments must not leave a card
-    // indefinitely preparing. Dispatched tools are pending/running by this point.
-    const auto remaining = m_toolTracker.states();
-    for (const auto& value : remaining) {
-        auto state = value.toMap();
-        if (state.value("state").toString() != "preparing") continue;
-        state["state"] = "error";
-        state["text"] = "工具调用未完成，本次没有执行";
-        publishTool(state);
-    }
-    m_streamEndEmitted = true;
-    emit streamEnd();
-}
-
-void ChatBot::emitContentChunk(const QString& content) {
-    if (content.isEmpty()) return;
-
-    // Some providers embed reasoning inside content.
-    m_embeddedContentBuffer += content;
-    while (!m_embeddedContentBuffer.isEmpty()) {
-        m_embeddedContentBuffer = normalizeThinkTags(m_embeddedContentBuffer);
-
-        if (m_embeddedReasoningActive) {
-            const TagMatch close = findEarliestThinkTag(m_embeddedContentBuffer, true);
-            if (close.pos < 0) {
-                // 尾部可能是半个标签，留给下一个分片
-                const int keep     = retainForPossibleTag(m_embeddedContentBuffer);
-                const int emitSize = m_embeddedContentBuffer.size() - keep;
-                if (emitSize <= 0) return;
-                const QString reasoning = m_embeddedContentBuffer.left(emitSize);
-                m_embeddedContentBuffer.remove(0, emitSize);
-                appendReasoningChunk(reasoning);
-                return;
-            }
-            if (close.pos > 0) appendReasoningChunk(m_embeddedContentBuffer.left(close.pos));
-            m_embeddedContentBuffer.remove(0, close.pos + close.length);
-            m_embeddedReasoningActive = false;
-            continue;
-        }
-
-        const TagMatch open = findEarliestThinkTag(m_embeddedContentBuffer, false);
-        if (open.pos < 0) {
-            // Retain a possible partial tag for the next chunk.
-            const int keep     = retainForPossibleTag(m_embeddedContentBuffer);
-            const int emitSize = m_embeddedContentBuffer.size() - keep;
-            if (emitSize <= 0) return;
-            const QString answer = m_embeddedContentBuffer.left(emitSize);
-            m_embeddedContentBuffer.remove(0, emitSize);
-            appendAnswerChunk(answer);
-            return;
-        }
-
-        if (open.pos > 0) {
-            appendAnswerChunk(m_embeddedContentBuffer.left(open.pos));
-            m_embeddedContentBuffer.remove(0, open.pos);
-        }
-
-        // 可能是更长标签的前缀，先等下一个分片
-        const QString candidate = m_embeddedContentBuffer.left(open.length);
-        if (candidate.size() == m_embeddedContentBuffer.size() && couldExtendThinkTag(candidate)) return;
-
-        m_embeddedContentBuffer.remove(0, open.length);
-        m_embeddedReasoningActive = true;
-    }
-}
-
-void ChatBot::appendReasoningChunk(const QString& text) {
-    if (text.isEmpty()) return;
-    noteFirstToken();
-    m_currentReasoningBuffer += text;
-    emit reasoningChunk(text);
-}
-
-void ChatBot::appendAnswerChunk(const QString& text) {
-    if (text.isEmpty()) return;
-    noteFirstToken();
-    m_currentStreamBuffer += text;
-    emit streamChunk(text);
-}
-
-// 用完整正文重新拆分思维链与正文
-void ChatBot::reclassifyFinalAnswer() {
-    if (m_currentStreamBuffer.isEmpty()) return;
-    // 已有独立思维链字段时不再归并
-    if (!m_currentReasoningBuffer.isEmpty()) return;
-
-    const EmbeddedContent finalSplit = splitEmbeddedContent(m_currentStreamBuffer);
-    if (finalSplit.reasoning.isEmpty()) return;
-
-    info("收尾时从正文中拆出 {} 字的思维链", finalSplit.reasoning.size());
-    m_currentReasoningBuffer = finalSplit.reasoning;
-    m_currentStreamBuffer    = finalSplit.answer;
-}
-
-void ChatBot::flushEmbeddedContent() {
-    if (m_embeddedContentBuffer.isEmpty()) return;
-    QString remaining = normalizeThinkTags(m_embeddedContentBuffer);
-    m_embeddedContentBuffer.clear();
-
-    // 流停在完整开标签后时按思维链收尾
-    if (!m_embeddedReasoningActive) {
-        const TagMatch open = findEarliestThinkTag(remaining, false);
-        if (open.pos >= 0 && remaining.size() == open.pos + open.length) {
-            if (open.pos > 0) appendAnswerChunk(remaining.left(open.pos));
-            remaining.clear();
-            m_embeddedReasoningActive = true;
-        }
-    }
-
-    if (m_embeddedReasoningActive) {
-        appendReasoningChunk(remaining);
-        return;
-    }
-    if (isTruncatedThinkTag(remaining)) return;
-    appendAnswerChunk(remaining);
+bool ChatBot::hasActiveWork() const {
+    return hasForegroundReplies() || m_toolTracker.hasBatch() || m_shellExecutor.hasPending()
+        || m_shellExecutor.hasActive() || m_shellExecutor.hasQueued();
 }
 
 PdfTransport ChatBot::pdfTransport() const {
@@ -1446,15 +1225,12 @@ void ChatBot::makeApiRequest(const QJsonArray& messages) {
 
     abortActiveReplies();
 
-    m_cancelled        = false;
-    m_streamEndEmitted = false;
-    m_streamProtocolCompleted = false;
+    m_cancelled         = false;
     m_responseMessageId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    m_responseSessionId = m_currentSessionId;
+    m_responseSessionId = m_sessionManager.currentSessionId();
     m_toolTracker.clearStates();
     m_toolTracker.setFlushScheduled(false);
-    resetStreamState();
-    m_lastSanitizeRepairs = 0; // 本轮请求的本地清洗计数，postApiRequest 会重新写入
+    m_streamSession.beginRequest(usesResponsesApi());
 
     // 用量统计：清空本轮暂存快照和计时；对外数值保持上一轮完成值
     // （生成过程中查看用量显示的是上一轮缓存/速率，不会跳 0），本轮成功完成后再提交。
@@ -1475,24 +1251,6 @@ void ChatBot::makeApiRequest(const QJsonArray& messages) {
     spec.seq       = seq;
     m_pdfResolver.resolve(this, std::move(spec));
 }
-
-struct ChatBot::ContextRequest {
-    QJsonObject          body;
-    ContextCompaction    plan;
-    QVector<MessageData> conversation;
-    QString              sessionId;
-    QString              endpoint;
-    QString              key;
-    QString              model;
-    int                  seq;
-    int                  maxTokens;
-    bool                 responses;
-    bool                 streaming;
-    bool                 restrictRedirect;
-    bool                 nativeTitle;
-    bool                 summaryStarted = false;
-    bool                 replayFits     = false;
-};
 
 void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
     const bool deepseekAdapter    = deepseekAdapterActive();
@@ -1532,7 +1290,7 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
     opts.toolOptions.shellMode           = m_shellExecutor.mode();
 
     ChatRequestBuildResult built = buildChatRequest(opts, messages);
-    m_lastSanitizeRepairs        = built.sanitizeRepairs;
+    m_streamSession.setLastSanitizeRepairs(built.sanitizeRepairs);
     if (built.sanitizeRepairs > 0) {
         QString detail = built.sanitizeIssues.mid(0, 8).join(QStringLiteral("；"));
         if (built.sanitizeIssues.size() > 8) detail += QStringLiteral("；…");
@@ -1571,60 +1329,47 @@ void ChatBot::postApiRequest(const QJsonArray& messages, int seq, bool hasPdf) {
         );
     }
 
-    QJsonObject requestBody = std::move(built.body);
+    const QString compactionSessionId = m_sessionManager.currentSessionId();
+    const auto*   session             = m_sessionManager.findSession(compactionSessionId);
+    // 历史不设上限、也不会因为压缩而丢：压缩只重写 requestBody 副本，
+    // session.messages 必须逐字节保持原样（列表/详情/重新生成都读它）。
+    const int historyCountBeforeCompaction = session ? static_cast<int>(session->messages.size()) : 0;
 
-    const auto session = m_sessions.constFind(m_currentSessionId);
-    // 历史不设上限、也不会因为压缩而丢：压缩只重写上面这份 requestBody 副本，
-    // session.messages 必须逐字节保持原样（列表/详情/重新生成都读它）。这里记下条数，
-    // 下面任何分支都不允许改动它——将来若有人把压缩做成"删历史"，日志会立刻指出来。
-    const int historyCountBeforeCompaction =
-        session == m_sessions.constEnd() ? 0 : static_cast<int>(session->messages.size());
-    auto plan = prepareContext(requestBody, usesResponsesApi(), m_maxContextSize,
-                               session == m_sessions.constEnd() ? ContextSummary{} : session->contextSummary);
-    if (session != m_sessions.constEnd()
-        && static_cast<int>(session->messages.size()) != historyCountBeforeCompaction) {
+    ContextCompactor::CompactionInput input;
+    input.requestBody = std::move(built.body);
+    input.hasSession  = (session != nullptr);
+    if (session) {
+        input.conversation    = session->messages;
+        input.existingSummary = session->contextSummary;
+    }
+    input.sessionId        = compactionSessionId;
+    input.endpoint         = m_apiEndpoint;
+    input.apiKey           = m_apiKey;
+    input.model            = m_model;
+    input.seq              = seq;
+    input.maxContextSize   = m_maxContextSize;
+    input.usesResponsesApi = usesResponsesApi();
+    input.isStreaming      = m_isStreaming;
+    input.restrictRedirect = hasPdf || deepseekAdapter;
+    input.nativeTitle      = requestNativeTitle;
+    m_contextCompactor.prepareAndDispatch(this, std::move(input));
+    if (const auto* after = m_sessionManager.findSession(compactionSessionId);
+        after && static_cast<int>(after->messages.size()) != historyCountBeforeCompaction) {
         error(
-            "上下文压缩过程中会话历史条数发生变化: {} -> {}，已取消本次请求（历史应完整保留）",
+            "上下文压缩过程中会话历史条数发生变化: {} -> {}（历史应完整保留）",
             historyCountBeforeCompaction,
-            session->messages.size()
+            after->messages.size()
         );
-        emit errorOccurred("上下文压缩异常，本次请求已取消；对话历史未被改动。");
-        return;
     }
-    if (plan.status == ContextCompaction::TooLarge
-        || (plan.status == ContextCompaction::Compact && session == m_sessions.constEnd() && !plan.fallbackFits)) {
-        emit errorOccurred("估算上下文超出模型设置的 Token 上限。请缩短当前输入或调高上限。");
-        return;
-    }
-    if (plan.status == ContextCompaction::Compact && session != m_sessions.constEnd()) {
-        // 压缩规模写进日志：回答变慢或命中率下降时，先确认是不是压缩变频繁了
-        // （每压缩一次，压缩后的主请求从 system 之后都要重新计费一次）。
-        info(
-            "[Cache] 上下文压缩触发：把较早的 {} 条消息换成摘要，保留 {} 条（含 system）",
-            plan.summary.coveredItems,
-            plan.retainedInput.size()
-        );
-        auto request = std::make_shared<ContextRequest>(ContextRequest{
-            std::move(requestBody), std::move(plan), session->messages, m_currentSessionId, m_apiEndpoint, m_apiKey,
-            m_model, seq, m_maxContextSize, usesResponsesApi(), m_isStreaming, hasPdf || deepseekAdapter,
-            requestNativeTitle
-        });
-        showToast("正在压缩较早的对话");
-        requestContextSummary(request);
-        return;
-    }
-    sendApiRequest(requestBody, seq, hasPdf || deepseekAdapter, requestNativeTitle);
 }
 
 // 前缀指纹日志：缓存只认"与上次请求字节一致的前缀"。命中率异常时要能一眼看出是从第几条
 // 消息开始失效、原因是 system prompt / 工具定义变了，还是历史被改写（压缩、编辑、重发）。
 // 只打条数、估算 token 和 8 位短哈希，不含任何消息正文，也不影响请求内容。
-// 写成成员函数是因为 info/warn/debug 来自 ChatBot 继承的 Logger（spdlog::logger），
-// 匿名命名空间的自由函数里没有这些名字。
 void ChatBot::logCachePrefix(const QJsonObject& requestBody) {
     const QJsonArray wireMessages = requestBody.value(usesResponsesApi() ? "input" : "messages").toArray();
     const PrefixDiff diff         = m_prefixTracker.observe(
-        m_currentSessionId,
+        m_sessionManager.currentSessionId(),
         m_apiProtocol + QLatin1Char('|') + m_model,
         wireMessages,
         requestBody.value(QLatin1String("tools"))
@@ -1688,134 +1433,6 @@ void ChatBot::logCachePrefix(const QJsonObject& requestBody) {
     );
 }
 
-// 压缩前先让模型把"较早的对话"总结成摘要。这里的关键是**摘要请求本身要复用主请求的前缀**：
-// replayInput 是上一次主请求的真实开头（system + 旧摘要 + 本次要压缩的区间），我们只在它末尾
-// 追加一条 user 指令。服务端上下文缓存按前缀命中，于是这次调用几乎全部是缓存读，只有指令和
-// 输出是新 token；旧实现另起 system prompt 重新发整段历史，压缩越频繁浪费越大（首轮压缩可能
-// 要把整个窗口重新计费一次），而且分块合并会发多次请求。参考 dsh-compaction-basic 的
-// "Summarization reuses the provider's warm prefix" 设计。
-void ChatBot::requestContextSummary(const std::shared_ptr<ContextRequest>& context) {
-    QJsonObject body;
-
-    if (!context->summaryStarted) {
-        context->summaryStarted = true;
-        const auto replay = buildContextSummaryReplayRequest(
-            context->body,
-            context->plan,
-            context->responses,
-            context->maxTokens
-        );
-        if (replay.skippedServerTools) {
-            info(
-                "[Cache] 摘要请求未复用工具定义：含服务端工具 {} 个，避免压缩期间触发联网/生图",
-                replay.skippedToolsCount
-            );
-        }
-        if (replay.ok) {
-            context->replayFits = true;
-            body                = std::move(replay.body);
-            info(
-                "[Cache] 上下文压缩：摘要请求复用主请求前缀 {} 条（估算 {} tok），输出上限 {} tok",
-                context->plan.replayInput.size(),
-                replay.prefixTokens,
-                context->plan.outputTokens
-            );
-        } else if (!context->plan.replayInput.isEmpty()) {
-            info(
-                "[Cache] 上下文压缩：复用前缀超出上下文预算（{} 条，估算 {} tok），改用分块摘要",
-                context->plan.replayInput.size(),
-                replay.prefixTokens
-            );
-        }
-    }
-
-    if (!context->replayFits) {
-        if (context->plan.chunks.isEmpty()) {
-            handleContextSummaryFailure(*context);
-            return;
-        }
-        const QString chunk = context->plan.chunks.takeFirst();
-        if (!buildContextSummaryChunkRequest(
-                context->body,
-                context->plan.summary.text,
-                chunk,
-                context->plan.outputTokens,
-                context->responses,
-                context->maxTokens,
-                &body
-            )) {
-            info("[Cache] 上下文压缩：摘要请求仍超出上下文预算，放弃本次压缩");
-            handleContextSummaryFailure(*context);
-            return;
-        }
-        info(
-            "[Cache] 上下文压缩：分块摘要，剩余 {} 块（本块估算 {} tok）",
-            context->plan.chunks.size(),
-            estimateContextTokens(QJsonValue(chunk))
-        );
-    }
-
-    constexpr qint64 maxReplyBytes = 128 * 1024;
-    HttpRequestOptions opts;
-    opts.contentType    = QStringLiteral("application/json");
-    opts.bearerToken    = context->key.toUtf8();
-    opts.redirectPolicy = QNetworkRequest::SameOriginRedirectPolicy;
-    opts.timeoutMs      = 45000;
-    opts.maxBytes       = maxReplyBytes;
-    m_httpRunner.post(
-        this,
-        QUrl(context->endpoint),
-        QJsonDocument(body).toJson(QJsonDocument::Compact),
-        opts,
-        [this, context](const HttpResponse& resp) {
-            const bool ok       = !resp.timedOut && !resp.tooLarge && resp.error == QNetworkReply::NoError;
-            const auto response = ok ? QJsonDocument::fromJson(resp.body).object() : QJsonObject{};
-            if (m_cancelled || context->seq != m_requestSeq || context->sessionId != m_currentSessionId) return;
-        const auto session = m_sessions.constFind(context->sessionId);
-        if (session == m_sessions.constEnd() || !sameConversation(session->messages, context->conversation)
-            || context->endpoint != m_apiEndpoint || context->key != m_apiKey || context->model != m_model
-            || context->maxTokens != m_maxContextSize || context->responses != usesResponsesApi()
-            || context->streaming != m_isStreaming) {
-            emit errorOccurred("压缩期间对话或模型设置已更改，请重试。");
-            return;
-        }
-
-        if (response.value("usage").isObject()) {
-            const auto parsed = parseUsageTokens(response.value("usage").toObject());
-            const double rate =
-                parsed.input > 0 ? 100.0 * static_cast<double>(parsed.cached) / static_cast<double>(parsed.input) : 0.0;
-            info("[Cache] 压缩摘要请求: 缓存 {}/{} tokens ({:.1f}%)", parsed.cached, parsed.input, rate);
-        }
-
-        context->plan.summary.text = extractContextSummaryText(response, context->responses);
-        if (!context->plan.summary.text.isEmpty()) {
-            // 分块摘要逐块推进，全部完成后才把合并摘要写回主请求。
-            if (!context->replayFits && !context->plan.chunks.isEmpty()) {
-                requestContextSummary(context);
-                return;
-            }
-            if (applyContextSummary(context->body, context->responses, context->maxTokens, context->plan)) {
-                m_sessions[context->sessionId].contextSummary = context->plan.summary;
-                saveSessions();
-                // 压缩后主请求的前缀必然重建（摘要换了），前缀日志里标成"预期"，不当成异常。
-                m_prefixRewriteExpected = true;
-                sendApiRequest(context->body, context->seq, context->restrictRedirect, context->nativeTitle);
-                return;
-            }
-        }
-        handleContextSummaryFailure(*context);
-    });
-}
-
-void ChatBot::handleContextSummaryFailure(const ContextRequest& context) {
-    if (!context.plan.fallbackFits) {
-        emit errorOccurred("上下文压缩失败。请重试，或缩短当前输入。");
-        return;
-    }
-    showToast("上下文压缩未完成，本次使用现有上下文");
-    sendApiRequest(context.body, context.seq, context.restrictRedirect, context.nativeTitle);
-}
-
 void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restrictRedirect, bool requestNativeTitle) {
     QJsonDocument requestDoc(requestBody);
     QByteArray    requestData = requestDoc.toJson(QJsonDocument::Compact);
@@ -1828,13 +1445,13 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
 
     // 历史结构摘要，只含计数/协议/模型 id（不含密钥与正文）：接口回 400 时和错误详情
     // 一起写日志，用来区分"本地历史损坏"还是"参数/能力不被该模型接受"。
-    m_lastRequestFacts = buildRequestFacts(
+    m_streamSession.setLastRequestFacts(buildRequestFacts(
         requestBody,
         m_model,
         usesResponsesApi(),
         requestData.size(),
-        m_lastSanitizeRepairs
-    );
+        m_streamSession.lastSanitizeRepairs()
+    ));
 
     // 前缀指纹（只读诊断）：逐条比较与上次请求的短哈希，日志说明本轮前缀能复用多少、
     // 从第几条开始失效。开销是每条消息一次短哈希（超长 base64 会折叠），不影响请求内容。
@@ -1845,8 +1462,9 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
     reqOpts.bearerToken    = m_apiKey.toUtf8();
     reqOpts.redirectPolicy = restrictRedirect ? QNetworkRequest::SameOriginRedirectPolicy
                                               : QNetworkRequest::NoLessSafeRedirectPolicy;
-    QNetworkReply* reply = m_networkManager->post(HttpRequestRunner::buildRequest(QUrl(m_apiEndpoint), reqOpts), requestData);
-    if (requestNativeTitle) m_nativeTitleRequested.insert(m_currentSessionId);
+    QNetworkReply* reply =
+        m_networkManager->post(HttpRequestRunner::buildRequest(QUrl(m_apiEndpoint), reqOpts), requestData);
+    if (requestNativeTitle) m_autoTitleService.markNativeTitleRequested(m_sessionManager.currentSessionId());
     reply->setProperty("penmodsNativeTitleRequested", requestNativeTitle);
     m_httpRunner.track(reply, false);
 
@@ -1866,175 +1484,10 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
     });
 
     if (m_isStreaming) {
-        m_streamParser.reset(
-            usesResponsesApi() ? StreamProtocol::Responses : StreamProtocol::ChatCompletions,
-            requestNativeTitle
-        );
+        m_streamSession.beginStream(usesResponsesApi(), requestNativeTitle);
         connect(reply, &QNetworkReply::readyRead, this, [this, reply, seq]() {
             if (seq != m_requestSeq) return;
-            const QByteArray data = reply->readAll();
-            if (data.isEmpty()) return;
-
-            const QVector<StreamEvent> events = m_streamParser.feed(data);
-            for (const StreamEvent& ev : events) {
-                if (m_streamEndEmitted) break;
-                switch (ev.type) {
-                    case StreamEventType::Usage:
-                        stageApiUsage(ev.payload);
-                        break;
-                    case StreamEventType::NativeTitle:
-                        applyNativeSessionTitle(ev.text);
-                        break;
-                    case StreamEventType::ContentDelta:
-                        emitContentChunk(ev.text);
-                        break;
-                    case StreamEventType::ReasoningDelta:
-                        appendReasoningChunk(ev.text);
-                        break;
-                    case StreamEventType::ReasoningFallback:
-                        if (m_currentReasoningBuffer.isEmpty()) appendReasoningChunk(ev.text);
-                        break;
-                    case StreamEventType::ToolCallUpdate: {
-                        const json buf = json::parse(
-                            QJsonDocument(ev.payload).toJson(QJsonDocument::Compact).toStdString()
-                        );
-                        m_toolCallsBuffer[ev.toolIndex] = buf;
-                        prepareTool(ev.toolIndex, m_toolCallsBuffer[ev.toolIndex]);
-                        break;
-                    }
-                    case StreamEventType::ServerToolState:
-                        updateServerTool(ev.payload, ev.text);
-                        if (ev.hasProgress) {
-                            if (ev.flag) {
-                                m_serverToolCallActive = false;
-                                m_serverToolCallName.clear();
-                            } else {
-                                m_serverToolCallActive = true;
-                                m_serverToolCallName   = ev.payload["type"].toString();
-                            }
-                            emit toolCallProgress(ev.progressText, ev.flag);
-                        }
-                        break;
-                    case StreamEventType::FinishReason:
-                        m_streamProtocolCompleted = ev.flag;
-                        break;
-                    case StreamEventType::Error:
-                        if (m_serverToolCallActive) {
-                            emit toolCallProgress(
-                                ev.flag ? QStringLiteral("服务器工具执行未完成")
-                                        : QString("已完成：%1").arg(m_serverToolCallName),
-                                true
-                            );
-                            m_serverToolCallActive = false;
-                            m_serverToolCallName.clear();
-                        }
-                        flushEmbeddedContent();
-                        m_toolCallsBuffer.clear();
-                        emit errorOccurred("API 请求失败\n" + ev.text);
-                        finishStream(false);
-                        break;
-                    case StreamEventType::Done: {
-                        flushEmbeddedContent();
-                        if (!m_cancelled) reclassifyFinalAnswer();
-                        if (m_serverToolCallActive) {
-                            emit toolCallProgress(
-                                QString("已完成：%1")
-                                    .arg(m_serverToolCallName.isEmpty() ? "服务器工具" : m_serverToolCallName),
-                                true
-                            );
-                            m_serverToolCallActive = false;
-                            m_serverToolCallName.clear();
-                        }
-                        if (!m_cancelled) {
-                            if (!m_toolCallsBuffer.isEmpty()) {
-                                json tcArr = json::array();
-                                for (auto it = m_toolCallsBuffer.constBegin(); it != m_toolCallsBuffer.constEnd(); ++it)
-                                    tcArr.push_back(it.value());
-                                const QString toolCallsJson = QString::fromStdString(tcArr.dump());
-                                commitAssistantMessage(m_currentStreamBuffer, m_currentReasoningBuffer, toolCallsJson);
-                                dispatchToolCalls(toolCallsJson);
-                            } else if (
-                                !m_currentStreamBuffer.isEmpty() || !m_currentReasoningBuffer.isEmpty()
-                                || m_toolTracker.hasStates()
-                            ) {
-                                commitAssistantMessage(m_currentStreamBuffer, m_currentReasoningBuffer);
-                            }
-                        }
-                        m_currentStreamBuffer.clear();
-                        m_currentReasoningBuffer.clear();
-                        m_toolCallsBuffer.clear();
-                        if (!m_cancelled) commitApiUsage();
-                        finishStream(m_streamProtocolCompleted);
-                        break;
-                    }
-                    case StreamEventType::ResponseCompleted: {
-                        m_streamProtocolCompleted = true;
-                        if (!m_cancelled) commitApiUsage();
-                        if (m_serverToolCallActive) {
-                            emit toolCallProgress(
-                                QString("已完成：%1")
-                                    .arg(m_serverToolCallName.isEmpty() ? "服务器工具" : m_serverToolCallName),
-                                true
-                            );
-                            m_serverToolCallActive = false;
-                            m_serverToolCallName.clear();
-                        }
-                        const QJsonArray& output = ev.output;
-                        for (const auto& value : output) {
-                            const auto item = value.toObject();
-                            if (item["type"].toString().endsWith("_call") && item["type"].toString() != "function_call")
-                                updateServerTool(item, item["status"].toString() == "failed" ? "error" : "done");
-                        }
-                        QStringList imgWarnings;
-                        const QVector<MessagePart> generatedImages = mod::chatbot::persistGeneratedImages(
-                            QFileInfo(sessionsFilePath()).absolutePath(), m_currentSessionId, output, &imgWarnings
-                        );
-                        for (const auto& w : imgWarnings) warn("{}", w.toStdString());
-                        if (m_currentReasoningBuffer.isEmpty()) {
-                            const QString reasoning = responseOutputReasoning(output);
-                            if (!reasoning.isEmpty()) appendReasoningChunk(reasoning);
-                        }
-                        flushEmbeddedContent();
-                        if (m_currentStreamBuffer.isEmpty()) {
-                            const QString content = responseOutputText(output);
-                            if (!content.isEmpty()) emitContentChunk(content);
-                            flushEmbeddedContent();
-                        }
-                        if (m_currentStreamBuffer.isEmpty() && !generatedImages.isEmpty()) {
-                            emitContentChunk("已生成图片");
-                            flushEmbeddedContent();
-                        }
-                        QString toolCallsJson = responseOutputToolCalls(output);
-                        if ((toolCallsJson.isEmpty() || toolCallsJson == "[]") && !m_toolCallsBuffer.isEmpty()) {
-                            json calls = json::array();
-                            for (auto it = m_toolCallsBuffer.constBegin(); it != m_toolCallsBuffer.constEnd(); ++it)
-                                calls.push_back(it.value());
-                            toolCallsJson = QString::fromStdString(calls.dump());
-                        }
-                        if (!m_cancelled && !toolCallsJson.isEmpty() && toolCallsJson != "[]") {
-                            commitAssistantMessage(
-                                m_currentStreamBuffer, m_currentReasoningBuffer, toolCallsJson, generatedImages
-                            );
-                            dispatchToolCalls(toolCallsJson);
-                        } else if (
-                            !m_cancelled
-                            && (!m_currentStreamBuffer.isEmpty() || !m_currentReasoningBuffer.isEmpty()
-                                || m_toolTracker.hasStates())
-                        ) {
-                            commitAssistantMessage(
-                                m_currentStreamBuffer, m_currentReasoningBuffer, QString(), generatedImages
-                            );
-                        }
-                        if (!generatedImages.isEmpty())
-                            emit imageAttachmentsReceived(attachmentVariants(generatedImages));
-                        m_currentStreamBuffer.clear();
-                        m_currentReasoningBuffer.clear();
-                        m_toolCallsBuffer.clear();
-                        finishStream(m_streamProtocolCompleted);
-                        break;
-                    }
-                }
-            }
+            m_streamSession.feedChunk(reply->readAll());
         });
     }
 }
@@ -2044,174 +1497,20 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
 // -----------------------------------------------------------------------
 
 void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
-    if (isStream && m_streamEndEmitted) {
+    if (isStream && m_streamSession.streamEndEmitted()) {
+        m_httpRunner.untrack(reply);
         reply->deleteLater();
         return;
     }
-    if (reply->error() == QNetworkReply::NoError) {
-        if (isStream) {
-            flushEmbeddedContent();
-            if (!m_cancelled) reclassifyFinalAnswer();
-            if (!m_toolCallsBuffer.isEmpty()) {
-                json tcArr = json::array();
-                for (auto it = m_toolCallsBuffer.constBegin(); it != m_toolCallsBuffer.constEnd(); ++it)
-                    tcArr.push_back(it.value());
-                const QString toolCallsJson = QString::fromStdString(tcArr.dump());
-                if (!m_cancelled)
-                    commitAssistantMessage(m_currentStreamBuffer, m_currentReasoningBuffer, toolCallsJson);
-                dispatchToolCalls(toolCallsJson);
-            } else if (!m_currentStreamBuffer.isEmpty() || !m_currentReasoningBuffer.isEmpty() || m_toolTracker.hasStates()) {
-                if (!m_cancelled) commitAssistantMessage(m_currentStreamBuffer, m_currentReasoningBuffer);
-            }
-            if (m_serverToolCallActive) {
-                emit toolCallProgress("服务器工具执行未完成", true);
-                m_serverToolCallActive = false;
-                m_serverToolCallName.clear();
-            }
-            if (m_streamProtocolCompleted && !m_cancelled) commitApiUsage();
-            finishStream(m_streamProtocolCompleted);
-        } else {
-            QByteArray    response = reply->readAll();
-            QJsonDocument doc      = QJsonDocument::fromJson(response);
-            if (!doc.isObject()) {
-                emit errorOccurred("API 响应格式错误：不是有效的 JSON 对象");
-                reply->deleteLater();
-                return;
-            }
-
-            QJsonObject obj = doc.object();
-            if (obj["usage"].isObject()) stageApiUsage(obj["usage"].toObject());
-            // 原生会话标题：非流式在顶层 title / choices[0].message.title / response.title
-            if (reply->property("penmodsNativeTitleRequested").toBool()) {
-                const QString nativeTitle = extractSessionTitle(obj);
-                if (!nativeTitle.isEmpty()) applyNativeSessionTitle(nativeTitle);
-            }
-            if (usesResponsesApi()) {
-                if (obj["status"].toString() != "completed") {
-                    const QString detail = obj["error"].toObject()["message"].toString(
-                        obj["incomplete_details"].toObject()["reason"].toString("响应未完成")
-                    );
-                    emit errorOccurred("API 请求失败\n" + detail);
-                    m_httpRunner.untrack(reply);
-                    reply->deleteLater();
-                    return;
-                }
-                if (!m_cancelled) commitApiUsage();
-                const QJsonArray           output          = obj["output"].toArray();
-                for (const auto& value : output) {
-                    const auto item = value.toObject();
-                    if (item["type"].toString().endsWith("_call") && item["type"].toString() != "function_call")
-                        updateServerTool(item, item["status"].toString() == "failed" ? "error" : "done");
-                }
-                QStringList imgWarnings;
-                const QVector<MessagePart> generatedImages = mod::chatbot::persistGeneratedImages(
-                    QFileInfo(sessionsFilePath()).absolutePath(), m_currentSessionId, output, &imgWarnings
-                );
-                for (const auto& w : imgWarnings) warn("{}", w.toStdString());
-                const QString              toolCallsJson   = responseOutputToolCalls(output);
-                QString                    content         = responseOutputText(output);
-                QString                    reasoning       = responseOutputReasoning(output);
-                const EmbeddedContent      embedded        = splitEmbeddedContent(content);
-                content                                    = sanitizeAnswerText(embedded.answer);
-                if (!embedded.reasoning.isEmpty()) {
-                    if (!reasoning.isEmpty()) reasoning += "\n";
-                    reasoning += embedded.reasoning;
-                }
-                if (content.isEmpty() && !generatedImages.isEmpty()) content = "已生成图片";
-                if (!m_cancelled && !reasoning.isEmpty()) emit reasoningChunk(reasoning);
-                if (!m_cancelled && !toolCallsJson.isEmpty() && toolCallsJson != "[]") {
-                    commitAssistantMessage(content, reasoning, toolCallsJson, generatedImages);
-                    dispatchToolCalls(toolCallsJson);
-                } else if (!m_cancelled && (!content.isEmpty() || !reasoning.isEmpty() || m_toolTracker.hasStates())) {
-                    commitAssistantMessage(content, reasoning, QString(), generatedImages, false);
-                    completedRound();
-                    emit messageReceived(content, true);
-                    if (!generatedImages.isEmpty()) emit imageAttachmentsReceived(attachmentVariants(generatedImages));
-                    emit messagesChanged();
-                } else if (!m_cancelled) {
-                    emit errorOccurred("API 响应格式错误：Responses API 未返回文本、图片或工具调用");
-                }
-                m_httpRunner.untrack(reply);
-                reply->deleteLater();
-                return;
-            }
-            if (!obj.contains("choices") || !obj["choices"].isArray()) {
-                // 官方文档：生成中途失败时状态码仍是 200，响应体是 {"error":{...}}，没有 choices。
-                // 只有确实是错误体时才展示 API 的 message；否则仍给格式错误提示（不弹原始响应体）。
-                const bool hasErrorBody = obj.contains("error") || obj.contains("message") || obj.contains("detail");
-                const QString reason    = hasErrorBody ? extractHttpErrorMessage(response) : QString();
-                emit errorOccurred(
-                    reason.isEmpty() ? QStringLiteral("API 响应格式错误：缺少 choices")
-                                     : QStringLiteral("API 请求失败\n") + reason
-                );
-                reply->deleteLater();
-                return;
-            }
-
-            QJsonArray choices = obj["choices"].toArray();
-            if (choices.isEmpty()) {
-                emit errorOccurred("API 响应格式错误：choices 为空");
-                reply->deleteLater();
-                return;
-            }
-
-            if (!m_cancelled) commitApiUsage();
-            QJsonObject           choice    = choices.first().toObject();
-            QJsonObject           message   = choice["message"].toObject();
-            QString               reasoning = extractReasoningField(message);
-            const EmbeddedContent embedded  = splitEmbeddedContent(message["content"].toString());
-            if (!embedded.reasoning.isEmpty()) {
-                if (!reasoning.isEmpty()) reasoning += "\n";
-                reasoning += embedded.reasoning;
-            }
-            if (!m_cancelled && !reasoning.isEmpty()) emit reasoningChunk(reasoning);
-
-            if (message.contains("tool_calls") && message["tool_calls"].isArray()) {
-                QJsonDocument tcDoc(message["tool_calls"].toArray());
-                const QString toolCallsJson = QString(tcDoc.toJson(QJsonDocument::Compact));
-                if (!m_cancelled) commitAssistantMessage(embedded.answer, reasoning, toolCallsJson);
-                dispatchToolCalls(toolCallsJson);
-            } else if (message.contains("content") && message["content"].isString()) {
-                const QString content = sanitizeAnswerText(embedded.answer);
-                if (!m_cancelled) {
-                    commitAssistantMessage(content, reasoning, QString(), {}, false);
-                    if (choice["finish_reason"].toString() == "stop") completedRound();
-                    emit messageReceived(content, true);
-                    emit messagesChanged();
-                }
-            }
-        }
-    } else {
-        if (reply->error() == QNetworkReply::OperationCanceledError && m_cancelled) {
-            m_httpRunner.untrack(reply);
-            reply->deleteLater();
-            return;
-        }
-
-        if (isStream) finishStream(false);
-
-        const int        httpStatus   = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const QByteArray responseBody = reply->readAll();
-        QString          detailMsg;
-        const QString    formattedError = formatApiHttpError(
-            httpStatus,
-            reply->error(),
-            reply->errorString(),
-            responseBody,
-            m_lastSanitizeRepairs,
-            &detailMsg
-        );
-        if (httpStatus == 400 || httpStatus == 422) {
-            warn(
-                "API {} 拒绝请求: {} | 历史结构: {}",
-                httpStatus,
-                detailMsg.toStdString(),
-                m_lastRequestFacts.toStdString()
-            );
-        }
-        emit errorOccurred(formattedError);
-    }
-
+    StreamSession::ReplyOutcome outcome;
+    outcome.error                = reply->error();
+    outcome.httpStatus           = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    outcome.errorString          = reply->errorString();
+    outcome.isStream             = isStream;
+    outcome.usesResponsesApi     = usesResponsesApi();
+    outcome.nativeTitleRequested = reply->property("penmodsNativeTitleRequested").toBool();
+    if (!isStream || outcome.error != QNetworkReply::NoError) outcome.body = reply->readAll();
+    m_streamSession.handleFinished(outcome);
     m_httpRunner.untrack(reply);
     reply->deleteLater();
 }
@@ -2311,8 +1610,9 @@ void ChatBot::applyEditedMessage(
 
     // 图片落盘：data URL → 本会话附件目录；只带 localPath 的原样保留。
     const QString attachmentRoot = QFileInfo(sessionsFilePath()).absolutePath();
+    const QString currentId      = m_sessionManager.currentSessionId();
     QStringList   imageWarnings;
-    persistInlineImages(attachmentRoot, m_currentSessionId, parts, &imageWarnings);
+    persistInlineImages(attachmentRoot, currentId, parts, &imageWarnings);
     for (const auto& w : imageWarnings) warn("{}", w.toStdString());
 
     const bool hadImage =
@@ -2343,12 +1643,14 @@ void ChatBot::applyEditedMessage(
     }
     msgs.resize(index + 1);
 
-    m_sessions[m_currentSessionId].contextSummary = {};
-    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    if (auto* session = m_sessionManager.currentSession()) {
+        session->contextSummary = {};
+        session->updatedAt      = QDateTime::currentDateTime().toString(Qt::ISODate);
+    }
     saveSessions();
     emit messagesChanged();
     // 图片被删/替换后，旧附件文件（sha256 命名）不再被任何消息引用 → 清理孤儿文件。
-    pruneSessionAttachments(m_currentSessionId);
+    pruneSessionAttachments(currentId);
 
     // 编辑用户消息后重新请求。
     if (msgs[index].role != "user") return;
@@ -2357,27 +1659,19 @@ void ChatBot::applyEditedMessage(
 }
 
 void ChatBot::truncateHistory(int index) {
-    auto& msgs = currentMessages();
-    if (index < 0 || index >= msgs.size()) return;
-    msgs.resize(index);
-    m_sessions[m_currentSessionId].contextSummary = {};
-    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    if (!m_sessionManager.truncateHistory(index)) return;
     saveSessions();
     emit messagesChanged();
     // 被截断消息的附件不再被引用 → 清理本会话孤儿附件（#21-3）。
-    pruneSessionAttachments(m_currentSessionId);
+    pruneSessionAttachments(m_sessionManager.currentSessionId());
 }
 
 void ChatBot::deleteMessage(int index) {
-    auto& msgs = currentMessages();
-    if (index < 0 || index >= msgs.size()) return;
-    msgs.remove(index);
-    m_sessions[m_currentSessionId].contextSummary = {};
-    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    if (!m_sessionManager.deleteMessage(index)) return;
     saveSessions();
     emit messagesChanged();
     // 删除消息后清理不再被引用的附件文件（#21-3）。
-    pruneSessionAttachments(m_currentSessionId);
+    pruneSessionAttachments(m_sessionManager.currentSessionId());
 }
 
 void ChatBot::regenerateMessage(int index) {
@@ -2388,13 +1682,7 @@ void ChatBot::regenerateMessage(int index) {
         return;
     }
 
-    int userMessageIndex = -1;
-    for (int i = index - 1; i >= 0; i--) {
-        if (msgs[i].role == "user") {
-            userMessageIndex = i;
-            break;
-        }
-    }
+    const int userMessageIndex = m_sessionManager.findRegenerateUserIndex(index);
     if (userMessageIndex == -1) {
         error("找不到对应于 AI 消息的用户消息，索引: {}", index);
         return;
@@ -2405,13 +1693,11 @@ void ChatBot::regenerateMessage(int index) {
         return;
     }
 
-    msgs.resize(userMessageIndex + 1);
-    m_sessions[m_currentSessionId].contextSummary = {};
-    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    m_sessionManager.truncateHistory(userMessageIndex + 1);
     saveSessions();
     emit messagesChanged();
     // 重新生成会截断后续回答（含生成的图片）→ 清理不再被引用的附件（#21-3）。
-    pruneSessionAttachments(m_currentSessionId);
+    pruneSessionAttachments(m_sessionManager.currentSessionId());
 
     makeApiRequest(buildApiMessagesFromHistory());
 }
@@ -2423,34 +1709,18 @@ void ChatBot::regenerateMessage(int index) {
 void ChatBot::clearHistory() {
     cancelRequest();
 
-    currentMessages().clear();
-    m_sessions[m_currentSessionId].contextSummary = {};
+    m_sessionManager.clearCurrentMessages();
     m_toolTracker.clearStates();
     m_responseMessageId.clear();
-    m_sessions[m_currentSessionId].updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     saveSessions();
     emit messagesChanged();
     // 清空历史后本会话附件目录里已无引用 → 全部清理（#21-3）。
-    pruneSessionAttachments(m_currentSessionId);
+    pruneSessionAttachments(m_sessionManager.currentSessionId());
 }
 
 // 中止 shell 调用，只发信号不写历史
 void ChatBot::abortPendingShellExecs(const QString& reason) {
     m_shellExecutor.abortPending(reason);
-}
-
-void ChatBot::resetStreamState() {
-    m_currentStreamBuffer.clear();
-    m_currentReasoningBuffer.clear();
-    m_embeddedContentBuffer.clear();
-    m_embeddedReasoningActive = false;
-    m_streamParser.reset(
-        usesResponsesApi() ? StreamProtocol::Responses : StreamProtocol::ChatCompletions,
-        false
-    );
-    m_toolCallsBuffer.clear();
-    m_serverToolCallActive = false;
-    m_serverToolCallName.clear();
 }
 
 void ChatBot::cancelRequest() {
@@ -2462,7 +1732,7 @@ void ChatBot::cancelRequest() {
     m_toolTracker.setFlushScheduled(false);
 
     persistPartialResponse();
-    resetStreamState();
+    m_streamSession.reset(usesResponsesApi(), false);
     saveSessions();
 
     // 补齐本轮未完成的工具调用结果
@@ -2499,11 +1769,11 @@ bool ChatBot::resetService() {
 
     // 6) 清空流式/工具调用的临时状态；不 touch m_sessions/currentMessages（保留历史与已保存消息）。
     m_toolTracker.clearAll();
-    resetStreamState();
+    m_streamSession.reset(usesResponsesApi(), false);
+    m_streamSession.clearStreamEndEmitted();
     m_responseMessageId.clear();
     m_responseSessionId.clear();
-    m_streamEndEmitted = false;
-    m_cancelled        = false;
+    m_cancelled = false;
     m_modelCatalog.clearLastError();
 
     // 7) 重读 AI 配置：复用 reloadConfig 的路径（applyAiConfigReload），不新增信号连接、不新建单例。
@@ -2547,15 +1817,10 @@ void ChatBot::saveMessages() {
 
     QTextStream out(&file);
     out.setCodec("UTF-8");
-    out << tr("# AI 聊天记录\n");
-    out << QDateTime::currentDateTime().toString("保存时间: yyyy-MM-dd hh:mm:ss") << tr("\n\n");
-
-    for (const auto& msg : currentMessages()) {
-        if (msg.role == "user")
-            out << tr("我：\n") << (msg.isMultimodal() ? "[多模态消息]" : msg.content) << tr("\n\n");
-        else if (msg.role == "assistant") out << tr("AI：\n") << msg.content << tr("\n\n");
-    }
-
+    out << formatSessionMessagesMarkdown(
+        currentMessages(),
+        QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss")
+    );
     file.close();
     showToast("保存成功");
 }
@@ -2564,41 +1829,7 @@ void ChatBot::saveMessages() {
 // getMessages（QML property getter）
 // -----------------------------------------------------------------------
 
-QVariantList ChatBot::getMessages() const {
-    QVariantList messageList;
-    if (!m_sessions.contains(m_currentSessionId)) return messageList;
-
-    for (const auto& msg : m_sessions[m_currentSessionId].messages) {
-        QVariantMap m;
-        m["messageId"]     = msg.messageId;
-        m["toolStates"]    = msg.toolStates;
-        m["role"]          = msg.role;
-        m["content"]       = msg.content;
-        m["toolCallsJson"] = msg.toolCallsJson;
-        m["toolCallId"]    = msg.toolCallId;
-        m["reasoning"]     = msg.reasoning;
-        if (msg.isMultimodal()) {
-            QVariantList partsList;
-            for (const auto& part : msg.parts) {
-                QVariantMap pm;
-                pm["type"]      = part.type;
-                pm["text"]      = part.text;
-                pm["url"]       = part.url;
-                pm["format"]    = part.format;
-                pm["localPath"] = part.localPath;
-                pm["source"]    = part.localPath.isEmpty() ? part.url : QUrl::fromLocalFile(part.localPath).toString();
-                pm["name"]      = part.name;
-                pm["mimeType"]  = part.mimeType;
-                pm["language"]  = part.language;
-                pm["size"]      = part.size;
-                partsList.append(pm);
-            }
-            m["parts"] = partsList;
-        }
-        messageList.append(m);
-    }
-    return messageList;
-}
+QVariantList ChatBot::getMessages() const { return m_sessionManager.currentMessagesVariant(); }
 
 // -----------------------------------------------------------------------
 // Getters / Setters
@@ -2866,131 +2097,75 @@ bool ChatBot::loadModelsFile() {
 // -----------------------------------------------------------------------
 
 void ChatBot::initPrompts() {
-    json aiCfg = mod::Config::getInstance().read("ai");
-
-    if (aiCfg.contains("prompts") && aiCfg["prompts"].is_array() && !aiCfg["prompts"].empty()) {
-        m_promptsData["prompts"]        = aiCfg["prompts"];
-        m_promptsData["activePromptId"] = aiCfg.value("activePromptId", "");
-    } else {
+    const json aiCfg = mod::Config::getInstance().read("ai");
+    if (m_promptCatalog.initFromAiConfig(aiCfg, m_defaultPrompt.toStdString())) {
         info("创建默认提示词配置");
-        json defaultPrompt;
-        defaultPrompt["id"]             = "default";
-        defaultPrompt["name"]           = "通用助手";
-        defaultPrompt["content"]        = m_defaultPrompt.toStdString();
-        m_promptsData["prompts"]        = json::array({defaultPrompt});
-        m_promptsData["activePromptId"] = "default";
         savePrompts();
     }
 
-    if (m_promptsData.contains("activePromptId")) {
-        std::string activeId = m_promptsData["activePromptId"];
-        for (const auto& prompt : m_promptsData["prompts"]) {
-            if (prompt.contains("id") && prompt["id"] == activeId) {
-                QString old     = m_defaultPrompt;
-                m_defaultPrompt = QString::fromStdString(prompt.value("content", ""));
-                if (old != m_defaultPrompt) emit defaultPromptChanged();
-                break;
-            }
-        }
+    std::string activeContent;
+    if (m_promptCatalog.findActiveContent(&activeContent)) {
+        const QString old = m_defaultPrompt;
+        m_defaultPrompt   = QString::fromStdString(activeContent);
+        if (old != m_defaultPrompt) emit defaultPromptChanged();
     }
 }
 
 void ChatBot::savePrompts() {
     json aiCfg = mod::Config::getInstance().read("ai");
-    if (aiCfg.is_null()) aiCfg = json::object();
-    aiCfg["prompts"]        = m_promptsData["prompts"];
-    aiCfg["activePromptId"] = m_promptsData.value("activePromptId", "");
+    m_promptCatalog.writeToAiConfig(aiCfg);
     mod::Config::getInstance().write("ai", aiCfg);
 }
 
-QString ChatBot::getPrompts() { return QString::fromStdString(m_promptsData.dump(2)); }
+QString ChatBot::getPrompts() { return QString::fromStdString(m_promptCatalog.promptsJson()); }
 
 bool ChatBot::addPrompt(const QString& promptJson) {
-    QJsonDocument doc = QJsonDocument::fromJson(promptJson.toUtf8());
-    if (!doc.isObject()) return false;
-
-    QJsonObject input   = doc.object();
-    std::string id      = input["id"].toString().toStdString();
-    std::string name    = input["name"].toString().toStdString();
-    std::string content = input["content"].toString().toStdString();
-
-    if (id.empty() || name.empty()) {
-        warn("添加提示词失败：缺少必填字段 (id, name)");
+    const auto result = m_promptCatalog.upsertPromptJson(promptJson.toStdString());
+    if (!result.ok) {
+        warn("添加提示词失败：缺少必填字段 (id, name) 或 JSON 无效");
         return false;
     }
-
-    json newPrompt;
-    newPrompt["id"]      = id;
-    newPrompt["name"]    = name;
-    newPrompt["content"] = content;
-
-    bool updated = false;
-    for (auto& p : m_promptsData["prompts"]) {
-        if (p["id"] == id) {
-            p       = newPrompt;
-            updated = true;
-            break;
-        }
-    }
-    if (!updated) m_promptsData["prompts"].push_back(newPrompt);
-
     savePrompts();
     emit promptsChanged();
-    info("提示词已{}: {}", updated ? "更新" : "添加", id);
+    info("提示词已{}: {}", result.updated ? "更新" : "添加", result.promptId);
     return true;
 }
 
 bool ChatBot::removePrompt(const QString& promptId) {
-    std::string id      = promptId.toStdString();
-    auto&       prompts = m_promptsData["prompts"];
-    for (auto it = prompts.begin(); it != prompts.end(); ++it) {
-        if ((*it)["id"] == id) {
-            prompts.erase(it);
-            if (m_promptsData["activePromptId"] == id && !prompts.empty()) {
-                m_promptsData["activePromptId"] = prompts[0]["id"];
-                QString old                     = m_defaultPrompt;
-                m_defaultPrompt                 = QString::fromStdString(prompts[0].value("content", ""));
-                if (old != m_defaultPrompt) emit defaultPromptChanged();
-            }
-            savePrompts();
-            emit promptsChanged();
-            info("提示词已删除: {}", id);
-            return true;
-        }
+    const std::string id     = promptId.toStdString();
+    const auto        result = m_promptCatalog.removePrompt(id);
+    if (!result.ok) {
+        warn("删除提示词失败：未找到 id={}", id);
+        return false;
     }
-    warn("删除提示词失败：未找到 id={}", id);
-    return false;
+    if (result.activeChanged) {
+        const QString old = m_defaultPrompt;
+        m_defaultPrompt   = QString::fromStdString(result.newActiveContent);
+        if (old != m_defaultPrompt) emit defaultPromptChanged();
+    }
+    savePrompts();
+    emit promptsChanged();
+    info("提示词已删除: {}", id);
+    return true;
 }
 
 bool ChatBot::setActivePrompt(const QString& promptId) {
-    std::string id = promptId.toStdString();
-    for (const auto& p : m_promptsData["prompts"]) {
-        if (p["id"] == id) {
-            m_promptsData["activePromptId"] = id;
-            QString old                     = m_defaultPrompt;
-            m_defaultPrompt                 = QString::fromStdString(p.value("content", ""));
-            if (old != m_defaultPrompt) emit defaultPromptChanged();
-            savePrompts();
-            emit promptsChanged();
-            info("活动提示词已切换为: {}", id);
-            return true;
-        }
+    const std::string id     = promptId.toStdString();
+    const auto        result = m_promptCatalog.setActivePrompt(id);
+    if (!result.ok) {
+        warn("切换提示词失败：未找到 id={}", id);
+        return false;
     }
-    warn("切换提示词失败：未找到 id={}", id);
-    return false;
+    const QString old = m_defaultPrompt;
+    m_defaultPrompt   = QString::fromStdString(result.activeContent);
+    if (old != m_defaultPrompt) emit defaultPromptChanged();
+    savePrompts();
+    emit promptsChanged();
+    info("活动提示词已切换为: {}", id);
+    return true;
 }
 
-QString ChatBot::getActivePrompt() {
-    std::string activeId = m_promptsData.value("activePromptId", "");
-    for (const auto& p : m_promptsData["prompts"]) {
-        if (p["id"] == activeId) {
-            json result        = p;
-            result["isActive"] = true;
-            return QString::fromStdString(result.dump(2));
-        }
-    }
-    return "{}";
-}
+QString ChatBot::getActivePrompt() { return QString::fromStdString(m_promptCatalog.activePromptJson()); }
 
 // -----------------------------------------------------------------------
 // 多会话管理
@@ -3002,22 +2177,11 @@ json ChatBot::autoTitleConfig() const {
     return ai["auto_title"];
 }
 
-bool ChatBot::getAutoTitleEnabled() const {
-    const auto cfg = autoTitleConfig();
-    return cfg.contains("enabled") && cfg["enabled"].is_boolean() && cfg["enabled"].get<bool>();
-}
+bool ChatBot::getAutoTitleEnabled() const { return autoTitleEnabledFromConfig(autoTitleConfig()); }
 
-QString ChatBot::getAutoTitleModelId() const {
-    const auto cfg = autoTitleConfig();
-    return cfg.contains("modelId") && cfg["modelId"].is_string()
-             ? QString::fromStdString(cfg["modelId"].get<std::string>())
-             : QString();
-}
+QString ChatBot::getAutoTitleModelId() const { return autoTitleModelIdFromConfig(autoTitleConfig()); }
 
-int ChatBot::getAutoTitleFrequency() const {
-    const auto cfg = autoTitleConfig();
-    return cfg.contains("frequency") && cfg["frequency"].is_number_integer() && cfg["frequency"] == 3 ? 3 : 0;
-}
+int ChatBot::getAutoTitleFrequency() const { return autoTitleFrequencyFromConfig(autoTitleConfig()); }
 
 void ChatBot::setAutoTitleConfig(const char* key, const json& value) {
     auto ai = mod::Config::getInstance().read("ai");
@@ -3041,332 +2205,125 @@ void ChatBot::setAutoTitleModelId(const QString& id) {
     }
     setAutoTitleConfig("modelId", id.toStdString());
 }
-void ChatBot::setAutoTitleFrequency(int frequency) { setAutoTitleConfig("frequency", frequency == 3 ? 3 : 0); }
-
-void ChatBot::cancelTitleRequest() {
-    auto* reply  = m_titleReply;
-    m_titleReply = nullptr;
-    m_httpRunner.cancel(reply, this);
+void ChatBot::setAutoTitleFrequency(int frequency) {
+    setAutoTitleConfig("frequency", normalizeAutoTitleFrequency(frequency));
 }
 
-void ChatBot::completedRound() {
-    if (m_cancelled || m_responseSessionId != m_currentSessionId || !m_sessions.contains(m_currentSessionId)) return;
-    auto& session = m_sessions[m_currentSessionId];
-    if (session.messages.isEmpty()) return;
-    const auto& answer = session.messages.last();
-    // “完成一轮”的严格口径：用户发了一条消息，且这一轮以最终 assistant 回答结束。
-    // 工具续轮（assistant 只带 tool_calls）不算；同一轮里完成回调可能来多次，靠下面按
-    // user messageId 的 completedUserIds 去重——模型多调几次工具、多说几句话都不会多计一轮。
-    if (answer.role != "assistant" || answer.messageId != m_responseMessageId
-        || (!answer.toolCallsJson.isEmpty() && answer.toolCallsJson != "[]")
-        || (answer.content.isEmpty() && answer.parts.isEmpty()))
-        return;
-    // 工具结果还没提交（批处理未 flush）说明这一轮没结束，不能计轮。
-    if (m_toolTracker.hasBatch() || m_toolTracker.hasActiveNonServerTool()) return;
-    QString userId;
-    for (auto it = session.messages.crbegin(); it != session.messages.crend(); ++it) {
-        if (it->role == "user") {
-            userId = it->messageId;
-            break;
-        }
-    }
-    if (userId.isEmpty()) {
-        debug("Round not counted: session={} 找不到用户消息", m_currentSessionId.toStdString());
-        return;
-    }
-    if (session.completedUserIds.contains(userId)) {
-        debug(
-            "Round not counted: session={} 该用户消息已计过轮次 (user={})",
-            m_currentSessionId.toStdString(),
-            userId.toStdString()
-        );
-        return;
-    }
-    session.completedUserIds.insert(userId);
-    session.lastCompletedUserId = userId;
-    ++session.completedRounds;
+void ChatBot::cancelTitleRequest() { m_autoTitleService.cancel(this); }
 
-    // 原生标题兜底：官方指南建议“响应不带标题时自行兜底，例如取用户消息的前若干字符”。
-    // 只在确实请求过原生标题、且服务端没给标题的会话上做一次（有标题 / 手动改名都不覆盖）。
-    const auto sessionId = m_currentSessionId;
-    if (getDeepseekSessionTitleActive() && m_nativeTitleRequested.contains(sessionId)
-        && (isPlaceholderSessionTitle(session.title) || session.previewTitle) && !session.manualTitle) {
-        // 只用用户正文：附件上下文（parts 里的 text 段）是“用户引用了以下文件…”这类机器文本，
-        // 拿来当标题没有意义。
-        for (const auto& message : session.messages) {
-            if (message.role != "user") continue;
-            const QString text = message.content.simplified();
-            if (text.isEmpty()) continue;
-            session.title        = text.left(16);
-            // 兜底标题也是预览性质（官方指南："响应不一定带标题，请自行兜底"）。
-            session.previewTitle = true;
-            session.updatedAt    = QDateTime::currentDateTime().toString(Qt::ISODate);
-            emit sessionsChanged();
-            break;
+void ChatBot::completedRound() {
+    const QString sessionId = m_sessionManager.currentSessionId();
+    auto*         session   = m_sessionManager.findSession(sessionId);
+    if (m_cancelled || m_responseSessionId != sessionId || !session) return;
+
+    const bool hasActiveTools = m_toolTracker.hasBatch() || m_toolTracker.hasActiveNonServerTool();
+    const auto result         = recordCompletedRound(
+        *session,
+        m_responseMessageId,
+        hasActiveTools,
+        getDeepseekSessionTitleActive(),
+        m_autoTitleService.hasNativeTitleRequested(sessionId)
+    );
+    if (!result.counted) {
+        if (result.userId.isEmpty()) {
+            debug("Round not counted: session={} 找不到用户消息或尚未完成", sessionId.toStdString());
+        } else {
+            debug(
+                "Round not counted: session={} 该用户消息已计过轮次 (user={})",
+                sessionId.toStdString(),
+                result.userId.toStdString()
+            );
         }
+        return;
     }
+    if (result.fallbackTitleApplied) emit sessionsChanged();
 
     saveSessions();
-    const auto id  = m_currentSessionId;
-    const int  seq = m_requestSeq;
+    const int seq = m_requestSeq;
     info(
         "Round completed: session={}, round={}, frequency={}, user={}",
-        id.toStdString(),
-        session.completedRounds,
+        sessionId.toStdString(),
+        result.completedRounds,
         getAutoTitleFrequency(),
-        userId.toStdString()
+        result.userId.toStdString()
     );
-    QTimer::singleShot(0, this, [this, id, seq] { requestAutoTitle(id, seq); });
+    QTimer::singleShot(0, this, [this, sessionId, seq] { requestAutoTitle(sessionId, seq); });
 }
 
 void ChatBot::requestAutoTitle(const QString& sessionId, int requestSeq) {
-    if (requestSeq != m_requestSeq || sessionId != m_currentSessionId || !m_sessions.contains(sessionId)
-        || !getAutoTitleEnabled() || m_cancelled)
-        return;
-    // 标题模型“冻结为 DeepSeek 原生标题”：没有独立标题接口，原生标题由对话请求里的
-    // title 开关顺带生成（见 makeApiRequest / applyNativeSessionTitle），所以这里不再单独发请求。
-    if (getDeepseekSessionTitleActive()) {
-        info("Auto-title skipped: DeepSeek native title handles this session (session={})", sessionId.toStdString());
-        return;
-    }
-    auto&     session   = m_sessions[sessionId];
-    const int round     = session.completedRounds;
-    const int frequency = getAutoTitleFrequency();
-    const int attempt   = session.titleAttemptRound;
-    // 刷新条件只看“用户与 AI 完成了几轮互动”：frequency == 0 表示只在首轮生成，
-    // 否则第 frequency、2*frequency… 轮刷新；且同一轮只尝试一次（attempt 兜住失败重试）。
-    const bool due = frequency == 0 ? round == 1 : (round > 0 && round % frequency == 0);
-    if (session.manualTitle || round <= attempt || !due) {
-        debug(
-            "Auto-title skipped: session={}, round={}, frequency={}, attempt={}, manualTitle={}",
-            sessionId.toStdString(),
-            round,
-            frequency,
-            attempt,
-            session.manualTitle
-        );
-        return;
-    }
-    info(
-        "Auto-title due: session={}, round={}, frequency={}, attempt={}",
-        sessionId.toStdString(),
-        round,
-        frequency,
-        attempt
-    );
-    const auto  modelId  = getAutoTitleModelId().toStdString();
-    const json* modelPtr = m_modelCatalog.findModel(modelId);
-    if (!modelPtr) {
-        warn("Auto-title skipped: selected model is missing (session={}, round={})", sessionId.toStdString(), round);
-        return;
-    }
-    const json model = *modelPtr;
-    const QString endpoint = QString::fromStdString(model.value("endpoint", ""));
-    const QString key      = QString::fromStdString(model.value("apiKey", ""));
-    if (endpoint.isEmpty() || key.isEmpty()) {
-        warn("Auto-title skipped: model endpoint/key is not configured (session={}, round={})",
-             sessionId.toStdString(), round);
-        return;
-    }
-
-    const QString prompt = buildAutoTitlePrompt(session.messages);
-    if (prompt.isEmpty()) return;
-
-    const bool  responses = model.value("apiProtocol", "chat_completions") == "responses";
-    const bool  anthropic = !responses && endpoint.contains("/messages");
-    QJsonObject extraParams;
-    if (model.contains("extraParams")) {
-        const auto       extra = model["extraParams"];
-        const QByteArray bytes = QByteArray::fromStdString(extra.is_string() ? extra.get<std::string>() : extra.dump());
-        extraParams            = QJsonDocument::fromJson(bytes).object();
-    }
-    const QJsonObject body = buildAutoTitleRequestBody(
-        QString::fromStdString(model.value("modelId", "")),
-        extraParams,
-        prompt,
-        responses,
-        anthropic
-    );
-    HttpRequestOptions opts;
-    opts.contentType = QStringLiteral("application/json");
-    if (anthropic) opts.anthropicApiKey = key.toUtf8();
-    else opts.bearerToken = key.toUtf8();
-    opts.timeoutMs = 20000;
-    opts.maxBytes  = 64 * 1024;
-    opts.auxiliary = true;
-
-    cancelTitleRequest();
-    session.titleAttemptRound = round; // Failures are bounded to one attempt per scheduled round.
-    saveSessions();
-    const auto configSnapshot       = autoTitleConfig();
-    const auto conversationSnapshot = session.messages;
-    info(
-        "Auto-title request started: session={}, round={}, frequency={}, attempt={}, protocol={}, promptChars={}",
-        sessionId.toStdString(),
-        round,
-        frequency,
-        attempt,
-        responses ? "responses" : (anthropic ? "anthropic" : "chat-completions"),
-        prompt.size()
-    );
-    m_titleReply = m_httpRunner.post(
-        this,
-        QUrl(endpoint),
-        QJsonDocument(body).toJson(QJsonDocument::Compact),
-        opts,
-        [this,
-         sessionId,
-         requestSeq,
-         round,
-         configSnapshot,
-         conversationSnapshot,
-         model,
-         modelId,
-         responses,
-         anthropic](const HttpResponse& resp) {
-            m_titleReply = nullptr;
-            const bool ok = !resp.timedOut && !resp.tooLarge && resp.error == QNetworkReply::NoError;
-            if (!ok || requestSeq != m_requestSeq || sessionId != m_currentSessionId || !m_sessions.contains(sessionId)
-                || configSnapshot != autoTitleConfig()) {
-                warn("Auto-title reply rejected: session={}, round={}, networkOk={}, requestCurrent={}, sessionCurrent={}, configCurrent={}",
-                     sessionId.toStdString(), round, ok, requestSeq == m_requestSeq,
-                     sessionId == m_currentSessionId && m_sessions.contains(sessionId),
-                     configSnapshot == autoTitleConfig());
-                return;
-            }
-            const json* currentModel = m_modelCatalog.findModel(modelId);
-            const bool  sameModel    = currentModel != nullptr && *currentModel == model;
-            auto& target = m_sessions[sessionId];
-            if (!sameModel || target.manualTitle || target.completedRounds != round
-                || !sameConversation(target.messages, conversationSnapshot))
-                return;
-            const QString candidate = extractAutoTitleResponse(resp.body, responses, anthropic);
-            if (candidate.isEmpty()) return;
-            // 标题没变就不要写盘、也不要发 sessionsChanged（列表重排/闪烁都来自多余的通知）。
-            if (candidate == target.title) {
-                debug(
-                    "Auto-title unchanged: session={}, round={}, title={}",
-                    sessionId.toStdString(),
-                    round,
-                    candidate.toStdString()
-                );
-                return;
-            }
-            target.title     = candidate;
-            target.updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
-            saveSessions();
-            emit sessionsChanged();
-        }
-    );
+    m_autoTitleService.requestIfDue(this, sessionId, requestSeq);
 }
 
-QString ChatBot::getCurrentSessionId() { return m_currentSessionId; }
+QString ChatBot::getCurrentSessionId() { return m_sessionManager.currentSessionId(); }
 
-QString ChatBot::getSessions() {
-    json result;
-    result["activeSessionId"] = m_currentSessionId.toStdString();
-    json sessionsArr          = json::array();
-
-    for (auto it = m_sessions.constBegin(); it != m_sessions.constEnd(); ++it) {
-        const SessionData& session = it.value();
-        if (session.messages.isEmpty()) continue;
-        json sessionObj;
-        sessionObj["id"]                 = session.id.toStdString();
-        sessionObj["title"]              = session.title.toStdString();
-        sessionObj["createdAt"]          = session.createdAt.toStdString();
-        sessionObj["lastConversationAt"] = session.lastConversationAt.toStdString();
-        sessionObj["updatedAt"]          = session.updatedAt.toStdString();
-        sessionObj["messageCount"]       = conversationMessageCount(session.messages);
-        sessionsArr.push_back(sessionObj);
-    }
-    result["sessions"] = sessionsArr;
-    return QString::fromStdString(result.dump(2));
-}
+QString ChatBot::getSessions() { return m_sessionManager.sessionsJson(); }
 
 bool ChatBot::switchSession(const QString& sessionId) {
-    if (!m_sessions.contains(sessionId)) {
+    if (!m_sessionManager.contains(sessionId)) {
         warn("切换会话失败：未找到 id={}", sessionId.toStdString());
         return false;
     }
-    if (m_currentSessionId == sessionId) return true;
+    if (m_sessionManager.currentSessionId() == sessionId) return true;
 
     // 先收尾旧会话进行中的请求与工具调用
     cancelTitleRequest();
-    if (hasForegroundReplies() || m_toolTracker.hasBatch() || m_shellExecutor.hasPending()
-        || m_shellExecutor.hasActive() || m_shellExecutor.hasQueued()) {
-        cancelRequest();
-    }
-    // 不在这里丢弃"空"的旧会话：空会话不写索引，一旦它离开 m_sessions，紧随其后的
-    // saveSessions() 就会把它的磁盘文件当成孤儿删掉——表现就是点一下历史记录、上一段对话
-    // 消失。空会话只能在用户显式删除时清理。
-    m_currentSessionId = sessionId;
+    if (hasActiveWork()) cancelRequest();
+
+    m_sessionManager.switchSession(sessionId);
     saveSessions();
     emit messagesChanged();
     emit sessionSwitched(sessionId);
     // 用量统计跟着会话走：切换到该会话自己的累计值（没有记录就是 0）。
     emit usageStatsChanged();
     // #21-3：切会话后后台预热该会话历史图片缓存。
-    warmAttachmentCache(m_sessions[sessionId]);
+    if (const auto* session = m_sessionManager.findSession(sessionId)) warmAttachmentCache(*session);
     info("已切换到会话: {}", sessionId.toStdString());
     return true;
 }
 
 QString ChatBot::createSession(const QString& title) {
-    if (m_sessions.contains(m_currentSessionId) && currentMessages().isEmpty()) {
+    const auto* existing = m_sessionManager.currentSession();
+    if (existing && existing->messages.isEmpty()) {
         cancelRequest();
         // 复用同一个空会话开新对话：用量统计同样归零（“新会话”语义）。
-        m_usageTracker.removeSession(m_currentSessionId);
+        m_usageTracker.removeSession(existing->id);
         emit usageStatsChanged();
-        return m_currentSessionId;
+        return existing->id;
     }
     cancelTitleRequest();
-    SessionData session;
-    session.id        = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    session.title     = title.isEmpty() ? "新对话" : title;
-    session.createdAt = QDateTime::currentDateTime().toString(Qt::ISODate);
-    session.updatedAt = session.createdAt;
+    if (hasActiveWork()) cancelRequest();
 
-    if (hasForegroundReplies() || m_toolTracker.hasBatch() || m_shellExecutor.hasPending()
-        || m_shellExecutor.hasActive() || m_shellExecutor.hasQueued()) {
-        cancelRequest();
-    }
-
-    m_sessions.insert(session.id, session);
-    m_currentSessionId = session.id;
+    const CreateSessionResult created = m_sessionManager.createSession(title);
     // 新会话从零开始统计用量。
-    m_usageTracker.removeSession(session.id);
+    m_usageTracker.removeSession(created.id);
     saveSessions();
     emit messagesChanged();
     emit sessionsChanged();
-    emit sessionSwitched(session.id);
+    emit sessionSwitched(created.id);
     emit usageStatsChanged();
-    info("已创建新会话: {} ({})", session.title.toStdString(), session.id.toStdString());
-    return session.id;
+    info("已创建新会话: {} ({})", created.title.toStdString(), created.id.toStdString());
+    return created.id;
 }
 
 bool ChatBot::deleteSession(const QString& sessionId) {
-    if (sessionId == m_currentSessionId) cancelTitleRequest();
-    // 删除当前会话前先收尾进行中的请求
-    if (sessionId == m_currentSessionId
-        && (hasForegroundReplies() || m_toolTracker.hasBatch() || m_shellExecutor.hasPending()
-            || m_shellExecutor.hasActive() || m_shellExecutor.hasQueued())) {
-        cancelRequest();
+    const bool isCurrent = (sessionId == m_sessionManager.currentSessionId());
+    if (isCurrent) {
+        cancelTitleRequest();
+        // 删除当前会话前先收尾进行中的请求
+        if (hasActiveWork()) cancelRequest();
     }
 
-    if (!m_sessions.contains(sessionId)) {
+    const DeleteSessionResult result = m_sessionManager.deleteSession(sessionId);
+    if (!result.ok) {
         warn("删除会话失败：未找到 id={}", sessionId.toStdString());
         return false;
     }
-    m_observedMessages.remove(sessionId);
-    m_sessions.remove(sessionId);
     m_usageTracker.removeSession(sessionId);
     AttachmentManager::removeSession(QFileInfo(sessionsFilePath()).absolutePath(), sessionId);
-    if (m_currentSessionId == sessionId) {
+    if (result.wasCurrent) {
         cancelTitleRequest();
-        m_currentSessionId.clear();
-        ensureCurrentSession();
         emit messagesChanged();
-        emit sessionSwitched(m_currentSessionId);
+        emit sessionSwitched(result.newCurrentId);
     }
     emit usageStatsChanged();
     saveSessions();
@@ -3376,32 +2333,20 @@ bool ChatBot::deleteSession(const QString& sessionId) {
 }
 
 bool ChatBot::setSessionPreviewTitle(const QString& sessionId, const QString& newTitle) {
-    if (!m_sessions.contains(sessionId) || newTitle.trimmed().isEmpty()) return false;
-    auto& session = m_sessions[sessionId];
-    // 只覆盖"还没标题"的会话：手动改名（manualTitle）和已经兜过预览串的都不再改。
-    if (session.manualTitle || !isPlaceholderSessionTitle(session.title)) return false;
-    session.title        = newTitle.trimmed();
-    // 标记成预览：DeepSeek 原生标题回来时必须能覆盖它。以前没有这个标记，
-    // 于是响应里的标题被 applyNativeSessionTitle() 的"已有标题就不覆盖"判成已存在 ——
-    // 真机上就是"开与不开没区别"（列表里永远是发送时那句用户原话）。
-    session.previewTitle = true;
-    session.updatedAt    = QDateTime::currentDateTime().toString(Qt::ISODate);
-    m_sessionsDirty = true;
-    m_saveTimer->start();
+    if (!m_sessionManager.setPreviewTitle(sessionId, newTitle)) return false;
+    if (QCoreApplication::instance()) m_saveTimer->start();
     emit sessionsChanged();
     return true;
 }
 
 bool ChatBot::renameSession(const QString& sessionId, const QString& newTitle) {
-    if (!m_sessions.contains(sessionId)) {
+    if (!m_sessionManager.contains(sessionId)) {
         warn("重命名会话失败：未找到 id={}", sessionId.toStdString());
         return false;
     }
     if (newTitle.trimmed().isEmpty()) return false;
-    if (sessionId == m_currentSessionId) cancelTitleRequest();
-    m_sessions[sessionId].manualTitle = true;
-    m_sessions[sessionId].title       = newTitle.trimmed();
-    m_sessions[sessionId].updatedAt   = QDateTime::currentDateTime().toString(Qt::ISODate);
+    if (sessionId == m_sessionManager.currentSessionId()) cancelTitleRequest();
+    if (!m_sessionManager.renameSession(sessionId, newTitle)) return false;
     saveSessions();
     emit sessionsChanged();
     info("会话已重命名: {} -> {}", sessionId.toStdString(), newTitle.toStdString());
@@ -3409,15 +2354,7 @@ bool ChatBot::renameSession(const QString& sessionId, const QString& newTitle) {
 }
 
 QVariantList ChatBot::getSessionMessages(const QString& sessionId) {
-    QVariantList messageList;
-    if (!m_sessions.contains(sessionId)) return messageList;
-    for (const auto& msg : m_sessions[sessionId].messages) {
-        QVariantMap m;
-        m["role"]    = msg.role;
-        m["content"] = msg.content;
-        messageList.append(m);
-    }
-    return messageList;
+    return m_sessionManager.sessionMessagesVariant(sessionId);
 }
 
 // -----------------------------------------------------------------------
@@ -3485,40 +2422,18 @@ QString ChatBot::sanitizeAnswerText(const QString& text) const {
 }
 
 bool ChatBot::nativeTitleRequestWanted() const {
-    if (!getDeepseekSessionTitleActive()) return false;
-    // 「会话标题」这个模型能力开关本身就是授权，不再要求外层 ai.auto_title.enabled：
-    // 后者默认是 false（见 Config 默认值），再要求它等于让原生标题默认永远静默 ——
-    // 真机反馈"开了没区别"的一半原因就是这个。冻结语义也没变：原生标题生效期间
-    // requestAutoTitle() 会跳过本会话，不需要外层开关来"关掉"本地标题模型。
-    // 官方文档核对（2026-11-22）：请求体是 "title": {"enabled": true}，
-    // Chat Completions 流式取最后一个 chunk 的 choices[0].delta.title、非流式取
-    // choices[0].message.title；Responses/Messages 取顶层 title 或 response.title ——
-    // 与本文件的 extractSessionTitle() 一致。
-    if (!m_sessions.contains(m_currentSessionId)) return false;
-    const auto& session = m_sessions[m_currentSessionId];
-    if (session.manualTitle || session.completedRounds > 0
-        || (!session.previewTitle && !isPlaceholderSessionTitle(session.title)))
-        return false;
-    // 官方建议只在会话第一次请求上开启 title（响应最多多等 5 秒），每个会话只发一次。
-    return !m_nativeTitleRequested.contains(m_currentSessionId);
+    const QString sessionId = m_sessionManager.currentSessionId();
+    const auto*   session   = m_sessionManager.findSession(sessionId);
+    if (!session) return false;
+    return m_autoTitleService.isNativeTitleWanted(sessionId, *session, getDeepseekSessionTitleActive());
 }
 
 void ChatBot::applyNativeSessionTitle(const QString& title) {
-    const QString value = title.simplified();
-    if (value.isEmpty() || value.size() > 80 || value.contains("data:", Qt::CaseInsensitive)) return;
-    if (!m_sessions.contains(m_currentSessionId)) return;
-    auto& session = m_sessions[m_currentSessionId];
-    // 手动改名优先，与本地自动标题同样的保护；已经有真实标题也不覆盖。
-    // 但"发送时用用户原话兜出来的预览标题"必须能被覆盖：那条预览串在请求发出时就写进
-    // session.title 了，而原生标题要等响应回来，否则这里永远判定"已有标题"而丢弃。
-    if (session.manualTitle) return;
-    if (!isPlaceholderSessionTitle(session.title) && !session.previewTitle) return;
-    session.previewTitle = false;
-    session.title     = value.left(32);
-    session.updatedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    auto* session = m_sessionManager.currentSession();
+    if (!session || !applyNativeSessionTitleToSession(*session, title)) return;
     saveSessions();
     emit sessionsChanged();
-    info("已应用 DeepSeek 原生会话标题: {}", session.title.toStdString());
+    info("已应用 DeepSeek 原生会话标题: {}", session->title.toStdString());
 }
 
 void ChatBot::setNativeSearchEnabled(bool v) {
@@ -3587,23 +2502,6 @@ void ChatBot::setTavilyConfig(const QString& configJson) {
     info("Tavily 配置已保存");
 }
 
-void ChatBot::injectToolDefinitions(QJsonObject& requestBody) {
-    ToolRegistryOptions opts;
-    opts.usesResponsesApi    = usesResponsesApi();
-    opts.deepseekAdapter     = deepseekAdapterActive();
-    opts.anthropicEndpoint   = m_apiEndpoint.contains(QStringLiteral("/messages"), Qt::CaseInsensitive);
-    opts.capNativeWebTools   = m_capNativeWebTools;
-    opts.nativeSearchEnabled = m_webSearch.nativeEnabled();
-    opts.nativeSearchActive  = getNativeSearchActive();
-    opts.capReadUrl          = m_capReadUrl;
-    opts.capImageGeneration  = m_capImageGeneration;
-    opts.searchToolAvailable = searchToolAvailable();
-    opts.toolsEnabled        = m_toolsEnabled;
-    opts.capToolCall         = m_capToolCall;
-    opts.shellMode           = m_shellExecutor.mode();
-    mod::chatbot::injectToolDefinitions(requestBody, opts);
-}
-
 void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
     if (m_cancelled) return;
     const auto doc = QJsonDocument::fromJson(toolCallsJson.toUtf8());
@@ -3620,16 +2518,17 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
     for (int i = 0; i < calls.size(); ++i) {
         const auto call = calls[i].toObject();
         const auto id   = call["id"].toString();
-        prepareTool(i, json::parse(QJsonDocument(call).toJson().toStdString()));
+        prepareTool(i, call);
         m_toolTracker.registerBatchEntry(id, call["function"].toObject()["name"].toString());
     }
     // Store repaired IDs only locally and in the API's own tool_calls field.
-    for (auto& message : currentMessages()) {
-        if (message.messageId == m_responseMessageId) {
-            message.toolCallsJson = QString::fromUtf8(QJsonDocument(calls).toJson(QJsonDocument::Compact));
-            message.toolStates    = m_toolTracker.states();
-        }
-    }
+    const QString currentSessionId = m_sessionManager.currentSessionId();
+    m_sessionManager.updateMessageToolCallsAndStates(
+        currentSessionId,
+        m_responseMessageId,
+        QString::fromUtf8(QJsonDocument(calls).toJson(QJsonDocument::Compact)),
+        m_toolTracker.states()
+    );
     emit toolCallReceived(toolCallsJson);
     const ToolCallDispatchContext dispatchCtx{
         m_toolsEnabled,
@@ -3677,7 +2576,7 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
             QueuedShellExec request;
             request.toolCallId = decision.id;
             request.command    = decision.argument;
-            request.sessionId  = m_currentSessionId;
+            request.sessionId  = currentSessionId;
             request.batchId    = m_responseMessageId;
             request.requestSeq = m_requestSeq;
             request.automatic  = true;
@@ -3742,19 +2641,17 @@ void ChatBot::setShellToolConfig(const QString& configJson) {
 }
 
 void ChatBot::approveShellCommand(const QString& toolCallId) {
-    m_shellExecutor.approve(toolCallId, m_currentSessionId, m_responseMessageId, m_requestSeq);
+    m_shellExecutor.approve(toolCallId, m_sessionManager.currentSessionId(), m_responseMessageId, m_requestSeq);
 }
 
 void ChatBot::denyShellCommand(const QString& toolCallId) { m_shellExecutor.deny(toolCallId); }
 
 bool ChatBot::isShellRequestCurrent(const QueuedShellExec& request) const {
-    return request.requestSeq == m_requestSeq && request.sessionId == m_currentSessionId
+    return request.requestSeq == m_requestSeq && request.sessionId == m_sessionManager.currentSessionId()
         && request.batchId == m_responseMessageId;
 }
 
 void ChatBot::abortAllShellExecs(const QString& reason) { m_shellExecutor.abortAll(reason); }
-
-void ChatBot::abortAutomaticShellExecs(const QString& reason) { m_shellExecutor.abortAutomatic(reason); }
 
 
 // -----------------------------------------------------------------------

@@ -137,6 +137,9 @@ jobs:
           python3 scripts/check_pdf_resolver.py
           python3 scripts/check_tool_registry.py
           python3 scripts/check_tool_call_tracker.py
+          python3 scripts/check_balance_client.py
+          python3 scripts/check_context_compactor.py
+          python3 scripts/check_stream_session.py
 
       # 内嵌 CA 包没有任何吊销检查（issue #18）：黑名单里的根或 hash 与 PEM 错位时直接失败；
       # certifi 跟 Mozilla 最快，比对只报 warning，提示该跑 scripts/update_ca_bundle.sh 了。
@@ -252,8 +255,11 @@ jobs:
       - name: 校验聊天会话存储与模型配置
         run: |
           python3 scripts/check_session_store.py
+          python3 scripts/check_session_manager.py
           python3 scripts/check_model_config.py
           python3 scripts/check_model_catalog.py
+          python3 scripts/check_prompt_catalog.py
+          python3 scripts/check_auto_title.py
           python3 scripts/check_web_search.py
           python3 scripts/check_vision_proxy.py
           python3 scripts/check_shell_executor.py

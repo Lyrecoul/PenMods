@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <QElapsedTimer>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -17,8 +16,6 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QObject>
-#include <QProcess>
-#include <QQueue>
 #include <QSet>
 #include <QThreadPool>
 #include <QTimer>
@@ -31,16 +28,20 @@
 using json = nlohmann::json;
 
 #include "chatbot/AttachmentPipeline.h"
+#include "chatbot/AutoTitleService.h"
+#include "chatbot/BalanceClient.h"
 #include "chatbot/ContextBudget.h"
+#include "chatbot/ContextCompactor.h"
 #include "chatbot/HttpRequestRunner.h"
 #include "chatbot/ModelCatalog.h"
 #include "chatbot/PdfAttachmentResolver.h"
+#include "chatbot/PromptCatalog.h"
 #include "chatbot/PromptPrefix.h"
 #include "chatbot/RequestBuilder.h"
 #include "chatbot/SessionData.h"
+#include "chatbot/SessionManager.h"
 #include "chatbot/ShellToolExecutor.h"
-#include "chatbot/StreamParser.h"
-#include "chatbot/SessionStore.h"
+#include "chatbot/StreamSession.h"
 #include "chatbot/ToolCallTracker.h"
 #include "chatbot/ToolRegistry.h"
 #include "chatbot/UsageTracker.h"
@@ -278,8 +279,8 @@ public:
     void        setReasoningEffort(const QString& effort);
     QVariantMap getUsageStats() const;
     Q_INVOKABLE void refreshBalance();
-    QString     getBalanceText() const { return m_balanceText; }
-    bool        getBalanceLoading() const { return m_balanceLoading; }
+    QString     getBalanceText() const { return m_balanceClient.text(); }
+    bool        getBalanceLoading() const { return m_balanceClient.loading(); }
     bool        getCompactMode() const { return m_compactMode; }
     void        setCompactMode(bool compact);
 
@@ -414,17 +415,17 @@ private:
     HttpRequestRunner      m_httpRunner;
     bool                   m_cancelled        = false;
     bool                   m_resetting        = false; // resetService 防重入
-    bool                   m_streamEndEmitted = false;
-    bool                   m_streamProtocolCompleted = false;
     int                    m_requestSeq       = 0;
     QString                m_responseMessageId;
     QString                m_responseSessionId;
     ToolCallTracker        m_toolTracker;
-    void prepareTool(int index, const json& call);
+    void prepareTool(int index, const QJsonObject& call);
     void updateTool(const QString& callId, const QString& state, const QString& text,
                     const QString& result = QString());
     void publishTool(QVariantMap state);
     void finishOutstandingTools(const QString& state, const QString& reason);
+    void finishIncompleteStreamTools();
+    bool syncToolStatesToMessage();
     void updateServerTool(const QJsonObject& item, const QString& state);
     void attachResponseMetadata(MessageData& message) const;
     void commitAssistantMessage(
@@ -468,9 +469,6 @@ private:
     bool m_capReadUrl        = false; // 声明 deepseek_read_url
     bool m_capSessionTitle   = false; // 请求体带 title:{enabled:true}
     bool m_capMetaMarker     = false; // 每轮插入 latest_reminder 元信息消息
-    // 已为该会话请求过原生标题：官方建议只在会话第一次请求上开 title（最多等 5 秒）。
-    // 纯内存态；重启后重发一次也无害，因为已有标题不会被覆盖。
-    QSet<QString> m_nativeTitleRequested;
 
     QString m_proxyVisionModelId;
     QString m_proxyVisionPrompt = "请详细描述这张图片的内容。如果图片中有文字，请完整转录。";
@@ -483,31 +481,23 @@ private:
     // 也不得按条数截断。历史列表里的对话数由 getSessions() 按实际对话消息统计。
 
     // 会话管理
-    QMap<QString, SessionData> m_sessions;
-    QString                    m_currentSessionId;
-    QString                    m_sessionsPath;
-    QTimer*                    m_saveTimer = nullptr;
-    QThreadPool                m_sessionSavePool;
-    // 上次成功提交的快照、会话文件名索引与保留集；线程约定见 SessionStore.h。
-    SessionStore               m_sessionStore;
-    bool                       m_sessionsDirty      = false;
-    bool                       m_sessionSaveRunning = false;
+    SessionManager m_sessionManager;
+    QString        m_sessionsPath;
+    QTimer*        m_saveTimer = nullptr;
+    QThreadPool    m_sessionSavePool;
 
     void    initSessions();
     void    saveSessions();
     void    flushSessions();
     QString sessionsFilePath();
     void    ensureCurrentSession();
-    QMap<QString, QVector<MessageData>> m_observedMessages;
-    void                                completedRound();
-    void                                requestAutoTitle(const QString& sessionId, int requestSeq);
-    void                                cancelTitleRequest();
-    json                                autoTitleConfig() const;
-    void                                setAutoTitleConfig(const char* key, const json& value);
-    QNetworkReply*                      m_titleReply = nullptr;
+    void    completedRound();
+    void    requestAutoTitle(const QString& sessionId, int requestSeq);
+    void    cancelTitleRequest();
+    json    autoTitleConfig() const;
+    void    setAutoTitleConfig(const char* key, const json& value);
+    AutoTitleService m_autoTitleService;
 
-    // 将 MessageData 序列化为 OpenAI API 格式的 QJsonObject
-    QJsonObject messageToJson(const MessageData& msg) const;
     // 将当前历史（加 system prompt）组装为 API messages 数组
     QJsonArray buildApiMessages(
         const QVector<MessageData>& history,
@@ -518,52 +508,29 @@ private:
     void                  makeApiRequest(const QJsonArray& messages);
     PdfTransport          pdfTransport() const;
     PdfAttachmentResolver m_pdfResolver;
+    ContextCompactor      m_contextCompactor;
     void                  postApiRequest(const QJsonArray& messages, int seq, bool hasPdf);
-    struct ContextRequest;
-    void requestContextSummary(const std::shared_ptr<ContextRequest>& request);
-    void handleContextSummaryFailure(const ContextRequest& request);
     void sendApiRequest(const QJsonObject& body, int seq, bool restrictRedirect, bool nativeTitle);
     // 前缀指纹诊断（只写日志）：逐条比较与上一次请求的短哈希，指出缓存前缀能复用多少。
     void logCachePrefix(const QJsonObject& requestBody);
     void       handleNetworkReply(QNetworkReply* reply, bool isStream);
-    void       finishStream(bool success);
-    void       emitContentChunk(const QString& content);
-    void       appendAnswerChunk(const QString& text);
-    void       appendReasoningChunk(const QString& text);
-    void       flushEmbeddedContent();
-    void       reclassifyFinalAnswer();
     QJsonArray buildApiMessagesFromHistory();
     // 流式网关可能在每个 chunk 里都带 usage（且中途的值是临时的）：先暂存最新快照，
     // 等本轮请求成功完成后再一次性提交，避免界面在生成中跳动或只累计第一份临时值。
     void       stageApiUsage(const QJsonObject& usage);
     void       commitApiUsage();
     bool       usesResponsesApi() const;
-    QJsonArray messagesToResponsesInput(const QJsonArray& messages) const;
     void       abortActiveReplies();
-    // 清空一轮请求的流式/工具临时缓冲（不发信号、不落盘）。
-    void       resetStreamState();
     // 除余额查询/标题请求外的前台回复（用于会话切换与工具状态展示）。
     bool hasForegroundReplies() const;
+    bool hasActiveWork() const;
     // 取消在途余额查询并清空展示；账号（endpoint/key）变化时调用。
     void invalidateBalance();
     // 重读 ai 配置（供 reloadConfig/resetService 复用；不新增 connect，不构造第二个 ChatBot）
     void applyAiConfigReload();
     void wireToolCallbacks();
 
-    QString m_currentStreamBuffer;
-    QString m_currentReasoningBuffer;
-    QString m_embeddedContentBuffer;
-    bool    m_embeddedReasoningActive = false;
-    StreamParser m_streamParser;
-    // 流式 tool_calls 累积缓冲（按 index 存储各工具调用的片段）
-    QMap<int, json>    m_toolCallsBuffer;
-    bool               m_serverToolCallActive = false;
-    QString            m_serverToolCallName;
-
-    // 发送前本地清洗/校验的统计与"历史结构摘要"。只用于 400 时打日志定位问题：
-    // 只有条数、工具调用数、协议、模型 id 与 payload 字节数，绝不含密钥或消息正文。
-    int     m_lastSanitizeRepairs = 0;
-    QString m_lastRequestFacts;
+    StreamSession m_streamSession;
 
     // 缓存前缀诊断：逐条比较与上一次请求的短哈希，只用于日志（不改动请求内容）。
     // 缓存只在"与上次请求字节一致的前缀"上命中，命中率异常时要靠它指出从第几条开始失效。
@@ -580,11 +547,7 @@ private:
     UsageTracker m_usageTracker;
 
     // 余额查询（异步、静默失败）。文本只在 UI 展示，不写日志。
-    QString        m_balanceText    = QStringLiteral("未获取到");
-    bool           m_balanceLoading = false;
-    QNetworkReply* m_balanceReply   = nullptr;
-    // 在途请求对应的 endpoint + key；账号切换后旧结果不再发布。
-    QString        m_balanceReplyKey;
+    BalanceClient m_balanceClient;
 
     // 多模型管理
     ModelCatalog m_modelCatalog;
@@ -594,7 +557,7 @@ private:
     void applyModelConfig(const json& modelObj);
 
     // 多提示词管理
-    json m_promptsData;
+    PromptCatalog m_promptCatalog;
 
     void initPrompts();
     void savePrompts();
@@ -605,9 +568,6 @@ private:
     // 工具（Shell）总开关 / 简洁模式：读 ai.tools_enabled、ai.compact_mode；写回配置时只覆盖这两个 key。
     void initAssistantPreferences();
     void persistAssistantPreferences();
-    // 余额查询：endpoint 推断、响应格式化（不含日志输出）。
-    QString balanceEndpoint() const;
-    QString formatBalance(const QByteArray& body) const;
     // 记录首个内容/思维链 chunk 的到达时刻，供 tokPerSec 用（只算生成阶段）。
     void noteFirstToken();
 
@@ -626,7 +586,6 @@ private:
     void applyNativeSessionTitle(const QString& title);
     // 落库/渲染前的正文清洗：仅在 DeepSeek 联网适配生效时剥掉内联引用角标
     QString sanitizeAnswerText(const QString& text) const;
-    void    injectToolDefinitions(QJsonObject& requestBody);
     // editMessageWithMedia / editMessageWithParts 共用：落盘图片、重建 parts、写历史并重新请求。
     void
     applyEditedMessage(int index, const QString& newContent, const QVector<MessagePart>& editedParts, bool fullReplace);
@@ -647,8 +606,6 @@ private:
     void                     abortPendingShellExecs(const QString& reason);
     // 模式切到 off 时，取消所有待确认/排队/执行中的命令，并给模型明确结果
     void abortAllShellExecs(const QString& reason);
-    // 模式切走 automatic 时，取消排队/正在执行的 automatic 命令并给模型明确结果
-    void abortAutomaticShellExecs(const QString& reason);
 
     // 数学公式渲染
     MathServerRuntime* m_mathRuntime = nullptr;

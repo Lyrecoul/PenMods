@@ -16,8 +16,14 @@ from unpack_qrc import extract
 ROOT = Path(__file__).resolve().parents[1]
 resources = {p: b.decode() for p, b, _ in extract(
     (ROOT / "resource/models/YDP02X/qrc_qml.h").read_text()
-) if p.endswith(".qml")}
+) if p.endswith((".qml", ".js"))}
 source = resources["qml/ChatAssistant.qml"]
+js_imports = "\n".join(
+    line for line in source.splitlines()
+    if re.match(r'^import "\./assistant/messages/[^"]+\.js" as \w+$', line)
+)
+if not js_imports:
+    raise RuntimeError("Missing assistant/messages JS imports in ChatAssistant.qml")
 
 
 def block(name):
@@ -77,6 +83,7 @@ menu += "\n" + next(line for line in source.splitlines()
 tests = r'''
 import QtQuick 2.15
 import QtTest 1.2
+__JS_IMPORTS__
 Item {
     id: id_chat_assistant_page
     width: 320; height: 170
@@ -380,8 +387,373 @@ Item {
             _syncHistoryIndices(); compare(chatModel.get(2).historyIndex, 0);
         }
     }
+    TestCase {
+        name: "ChatbotQmlModules"
+        when: windowShown
+        function test_attachmentFileLanguagesAndMime() {
+            compare(AttachmentHelpers.getFileLanguage(""), "");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/main.cpp"), "cpp");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/a.CC"), "cpp");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/a.hpp"), "hpp");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/a.h"), "h");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/a.c"), "c");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/a.py"), "python");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/a.js"), "javascript");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/a.tsx"), "typescript");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/a.jsx"), "jsx");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/a.htm"), "html");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/a.css"), "css");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/a.json"), "json");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/Page.qml"), "xml");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/README.markdown"), "markdown");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/cfg.yml"), "yaml");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/Main.java"), "java");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/run.sh"), "bash");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/CMakeLists.txt"), "cmake");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/app.go"), "go");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/lib.rs"), "rust");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/init.lua"), "lua");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/q.sql"), "sql");
+            compare(AttachmentHelpers.getFileLanguage("/tmp/noext"), "");
+            compare(AttachmentHelpers.isPdfFile("/tmp/doc.PDF"), true);
+            compare(AttachmentHelpers.isPdfFile("/tmp/doc.txt"), false);
+            compare(AttachmentHelpers.isPdfFile(""), false);
+            compare(AttachmentHelpers.imageMimeForName("pic.PNG"), "image/png");
+            compare(AttachmentHelpers.imageMimeForName("pic.webp"), "image/webp");
+            compare(AttachmentHelpers.imageMimeForName("pic.gif"), "image/gif");
+            compare(AttachmentHelpers.imageMimeForName("pic.jpg"), "image/jpeg");
+            compare(AttachmentHelpers.imageMimeForName("pic.JPEG"), "image/jpeg");
+            compare(AttachmentHelpers.imageMimeForName("doc.pdf"), "");
+            compare(AttachmentHelpers.isImageFileName("a.jpg"), true);
+            compare(AttachmentHelpers.isImageFileName("a.txt"), false);
+        }
+        function test_attachmentCanonicalPathAndExtensions() {
+            compare(AttachmentHelpers.canonicalPath(""), "");
+            compare(AttachmentHelpers.canonicalPath("///a//b///"), "/a/b");
+            compare(AttachmentHelpers.canonicalPath("/"), "/");
+            compare(AttachmentHelpers.pickFileExtensions(true, ["txt"]), []);
+            var exts = AttachmentHelpers.pickFileExtensions(false, ["txt", "md"]);
+            compare(exts, ["txt", "md", "jpg", "jpeg", "png", "webp", "gif", "pdf"]);
+            var fallback = AttachmentHelpers.pickFileExtensions(false, null);
+            verify(fallback.indexOf("cpp") >= 0);
+            verify(fallback.indexOf("pdf") >= 0);
+            verify(fallback.indexOf("png") >= 0);
+            compare(AttachmentHelpers.isFileExtensionAllowed("notes.MD", null), true);
+            compare(AttachmentHelpers.isFileExtensionAllowed("notes.bin", null), false);
+            compare(AttachmentHelpers.isFileExtensionAllowed("README", null), false);
+            compare(AttachmentHelpers.isFileExtensionAllowed("notes.bin", function(n) { return n === "notes.bin"; }), true);
+            compare(AttachmentHelpers.isFileExtensionAllowed("notes.txt", function() { return false; }), false);
+        }
+        function test_attachmentSnapshotsAndEditRestore() {
+            var mediaSnap = AttachmentHelpers.snapshotMediaItem({type: "image_url", localPath: "/tmp/a.png", extra: "drop"});
+            compare(mediaSnap.type, "image_url");
+            compare(mediaSnap.localPath, "/tmp/a.png");
+            compare(mediaSnap.url, "");
+            compare(mediaSnap.extra, undefined);
+            var fileSnap = AttachmentHelpers.snapshotFileItem({path: "/tmp/a.py", name: "a.py", size: 42});
+            compare(fileSnap.path, "/tmp/a.py");
+            compare(fileSnap.size, 42);
+            compare(fileSnap.language, "");
+
+            attachedMediaModel.clear();
+            attachedMediaModel.append({type: "image_url", url: "data:image/jpeg;base64,abc", label: "图1"});
+            var collected = AttachmentHelpers.collectListModelItems(attachedMediaModel, AttachmentHelpers.snapshotMediaItem);
+            compare(collected.length, 1);
+            compare(collected[0].label, "图1");
+            compare(collected[0].localPath, "");
+
+            var restoredImg = AttachmentHelpers.parseEditRestoreAttachments(
+                JSON.stringify([{type: "image_url", source: "file:///a.png", localPath: "/a.png", name: "a.png"},
+                                {type: "input_audio", data: "AAAA", format: "wav", name: "v.wav"}]),
+                "[图片]");
+            compare(restoredImg.imageCount, 1);
+            compare(restoredImg.mediaItems.length, 2);
+            compare(restoredImg.mediaItems[0].url, "");
+            compare(restoredImg.mediaItems[1].format, "wav");
+            compare(restoredImg.fileItems.length, 0);
+            compare(restoredImg.restoredText, "");
+
+            var restoredFile = AttachmentHelpers.parseEditRestoreAttachments(
+                JSON.stringify([{type: "file", localPath: "/tmp/b.txt", name: "b.txt", language: "text"}]),
+                "请阅读附件内容");
+            compare(restoredFile.fileItems.length, 1);
+            compare(restoredFile.fileItems[0].path, "/tmp/b.txt");
+            compare(restoredFile.restoredText, "");
+
+            var restoredBadJson = AttachmentHelpers.parseEditRestoreAttachments("{broken", "你好");
+            compare(restoredBadJson.mediaItems.length, 0);
+            compare(restoredBadJson.fileItems.length, 0);
+            compare(restoredBadJson.restoredText, "你好");
+        }
+        function test_draftCapabilityValidation() {
+            var pdfBlocked = AttachmentHelpers.validateDraftCapabilities({
+                trimmed: "看文档", fileCount: 1, hasPdfFile: true, supportsPdf: false,
+                imageCount: 0, audioCount: 0, capVision: true, proxyVisionModelId: "", capAudio: true
+            });
+            compare(pdfBlocked.blocked, true);
+            compare(pdfBlocked.unsupportedPdf, true);
+
+            var imgOnlyBlocked = AttachmentHelpers.validateDraftCapabilities({
+                trimmed: "", fileCount: 0, hasPdfFile: false, supportsPdf: true,
+                imageCount: 1, audioCount: 0, capVision: false, proxyVisionModelId: "", capAudio: false
+            });
+            compare(imgOnlyBlocked.blocked, true);
+            compare(imgOnlyBlocked.warnings.length, 1);
+
+            var imgWithProxy = AttachmentHelpers.validateDraftCapabilities({
+                trimmed: "", fileCount: 0, hasPdfFile: false, supportsPdf: true,
+                imageCount: 1, audioCount: 0, capVision: false, proxyVisionModelId: "v-proxy", capAudio: false
+            });
+            compare(imgWithProxy.blocked, false);
+            compare(imgWithProxy.warnings.length, 0);
+
+            var mixedWarn = AttachmentHelpers.validateDraftCapabilities({
+                trimmed: "hi", fileCount: 0, hasPdfFile: false, supportsPdf: true,
+                imageCount: 2, audioCount: 1, capVision: false, proxyVisionModelId: "", capAudio: false
+            });
+            compare(mixedWarn.blocked, false);
+            compare(mixedWarn.warnings.length, 2);
+
+            var audioOnlyBlocked = AttachmentHelpers.validateDraftCapabilities({
+                trimmed: "", fileCount: 0, hasPdfFile: false, supportsPdf: true,
+                imageCount: 0, audioCount: 1, capVision: true, proxyVisionModelId: "", capAudio: false
+            });
+            compare(audioOnlyBlocked.blocked, true);
+            compare(audioOnlyBlocked.warnings.length, 1);
+        }
+        function test_buildNewAndEditDraftPayloads() {
+            var imgOnly = AttachmentHelpers.buildNewDraftPayload(
+                "", null,
+                [{type: "image_url", url: "", source: "file:///a.png", localPath: "/a.png", label: "图"}],
+                [], false, null);
+            compare(imgOnly.displayText, "");
+            compare(imgOnly.autoTitle, "图片");
+            compare(imgOnly.messageAttachments.length, 1);
+            compare(imgOnly.messageAttachments[0].source, "file:///a.png");
+
+            var fileOnly = AttachmentHelpers.buildNewDraftPayload(
+                "", null, [],
+                [{path: "/tmp/a.py", name: "a.py", language: "python", mimeType: "text/plain"}],
+                false, null);
+            compare(fileOnly.displayText, "请阅读附件内容");
+            compare(fileOnly.requestParts.length, 1);
+            verify(fileOnly.filesJson.indexOf("a.py") >= 0);
+
+            var imgAndFile = AttachmentHelpers.buildNewDraftPayload(
+                "", null,
+                [{type: "image_url", url: "data:image/jpeg;base64,x", localPath: "", label: "图"}],
+                [{path: "/tmp/a.py", name: "a.py", language: "python"}],
+                false, null);
+            compare(imgAndFile.displayText, "[图片]");
+            compare(imgAndFile.requestParts.length, 2);
+
+            var followupPayload = AttachmentHelpers.buildNewDraftPayload(
+                "为什么这里需要异步调用并且超过二十个字符的标题",
+                {source: "apple", translation: "苹果"},
+                [], [], false,
+                {sourcePrefix: "原文：", translationPrefix: "译文：", followupPrefix: "追问："});
+            compare(followupPayload.displayText, "原文：apple\n译文：苹果\n\n追问：为什么这里需要异步调用并且超过二十个字符的标题");
+            compare(followupPayload.autoTitle, "为什么这里需要异步调用并且超过二十个字符...");
+
+            var editImgOnly = AttachmentHelpers.buildEditDraftPayload(
+                "", [{type: "image_url", localPath: "/a.png", source: "file:///a.png", name: "a.png"}], [], false);
+            compare(editImgOnly.imageCount, 1);
+            compare(editImgOnly.finalText, "");
+            compare(editImgOnly.editParts[0].url, "");
+
+            var editSkipAudio = AttachmentHelpers.buildEditDraftPayload(
+                "", [{type: "input_audio", data: "AA", format: "mp3"}],
+                [{path: "/tmp/b.txt", name: "b.txt"}], false);
+            compare(editSkipAudio.editParts.length, 1);
+            compare(editSkipAudio.finalText, "请阅读附件内容");
+        }
+        function test_imageOnlyPlaceholderAndUserDisplay() {
+            var imgParts = [{type: "image_url", localPath: "/a.png"}];
+            compare(ChatHistoryModel.isImageOnlyPlaceholder("[图片]", imgParts), true);
+            compare(ChatHistoryModel.isImageOnlyPlaceholder("[图片]", [{type: "file"}]), false);
+            compare(ChatHistoryModel.isImageOnlyPlaceholder("hello", imgParts), false);
+            compare(ChatHistoryModel.displayUserContent("[图片]", imgParts), "");
+            compare(ChatHistoryModel.displayUserContent("[图片]", []), "[图片]");
+            compare(ChatHistoryModel.displayUserContent("你好", imgParts), "你好");
+            compare(ChatHistoryModel.messageHasImagePart(imgParts), true);
+            compare(ChatHistoryModel.messageHasImagePart([{type: "file"}]), false);
+            compare(ChatHistoryModel.messageHasImagePart(null), false);
+        }
+        function test_historyRowsImagePlaceholderAndLegacyTools() {
+            var history = [
+                {role: "system", messageId: "sys", content: "ignored"},
+                {role: "user", messageId: "u1", content: "[图片]", parts: [{type: "image_url", localPath: "/p.jpg"}]},
+                {role: "assistant", messageId: "a1", content: "看好了",
+                 toolCallsJson: JSON.stringify([
+                     {id: "tc1", function: {name: "shell", arguments: "{\"cmd\":\"ls\"}"}},
+                     {id: "tc2", function: {name: "search", arguments: "{}"}}
+                 ])},
+                {role: "tool", messageId: "t1", toolCallId: "tc1", content: "用户取消了执行"},
+                {role: "tool", messageId: "t2", toolCallId: "tc2", content: "done"}
+            ];
+            var rows = ChatHistoryModel.buildHistoryRows(history, [], "s1");
+            compare(rows.length, 3);
+            compare(rows[0].messageId, "u1:user");
+            compare(rows[0].raw_text, "");
+            compare(rows[1].messageId, "a1:answer");
+            compare(rows[2].messageId, "a1:tools");
+            compare(rows[2].isToolCall, true);
+            compare(rows[2].toolState, "error");
+            var entries = JSON.parse(rows[2].toolEntriesJson);
+            compare(entries[0].state, "cancelled");
+            compare(entries[0].text, "历史工具调用（已取消）");
+            compare(entries[1].state, "error");
+            compare(entries[1].text, "历史工具调用（状态未记录）");
+        }
+        function test_findSentRowIndexAndPersistedAttachments() {
+            var history = [
+                {role: "user", messageId: "u0", content: "旧消息", parts: []},
+                {role: "user", messageId: "u1", content: "[图片描述]猫[用户消息]这是什么", parts: [{type: "image_url", localPath: "/cat.jpg"}]},
+                {role: "user", messageId: "u2", content: "[图片]", parts: [{type: "image_url", localPath: "/only.jpg"}]}
+            ];
+            compare(ChatHistoryModel.findSentRowIndex(history, "这是什么", 1, -1, ""), -1);
+            compare(ChatHistoryModel.findSentRowIndex(history.slice(0, 2), "这是什么", 1, -1, ""), 1);
+            compare(ChatHistoryModel.findSentRowIndex(history, "", 2, -1, ""), 2);
+            compare(ChatHistoryModel.findSentRowIndex(history, "旧消息", 2, -1, ""), -1);
+            compare(ChatHistoryModel.findSentRowIndex(history, "旧消息", 0, 0, "u0"), 0);
+            compare(ChatHistoryModel.findSentRowIndex(history, "旧消息", 0, 0, "wrong"), -1);
+
+            var unpersisted = {role: "user", content: "这是什么", parts: [{type: "image_url", source: "data:x"}]};
+            compare(ChatHistoryModel.extractPersistedAttachments(unpersisted, "这是什么"), "");
+            var persisted = {role: "user", content: "[图片描述]猫\n这是什么",
+                             parts: [{type: "image_url", localPath: "/cat.jpg"}, {type: "audio", localPath: "/a.wav"}]};
+            var json = ChatHistoryModel.extractPersistedAttachments(persisted, "这是什么");
+            var parsed = JSON.parse(json);
+            compare(parsed.length, 1);
+            compare(parsed[0].localPath, "/cat.jpg");
+            compare(ChatHistoryModel.extractPersistedAttachments(persisted, "其他"), "");
+        }
+        function test_upsertToolEntryAndHistoryIndexLookup() {
+            var entries = ChatHistoryModel.upsertToolEntry([], {key: "k1", state: "pending"});
+            compare(entries.length, 1);
+            entries = ChatHistoryModel.upsertToolEntry(entries, {key: "k1", state: "done"});
+            compare(entries.length, 1);
+            compare(entries[0].state, "done");
+            entries = ChatHistoryModel.upsertToolEntry(entries, {key: "k2", state: "searching"});
+            compare(entries.length, 2);
+
+            var history = [{messageId: "m1"}, {messageId: "m2"}];
+            compare(ChatHistoryModel.findHistoryIndexForRow(history, "m1:user"), 0);
+            compare(ChatHistoryModel.findHistoryIndexForRow(history, "m2:answer"), 1);
+            compare(ChatHistoryModel.findHistoryIndexForRow(history, "m2:answer:12"), 1);
+            compare(ChatHistoryModel.findHistoryIndexForRow(history, "m2:tools"), 1);
+            compare(ChatHistoryModel.findHistoryIndexForRow(history, "m2:reasoning"), -1);
+            compare(ChatHistoryModel.findHistoryIndexForRow(history, "compact:m2:reasoning"), -1);
+        }
+        function test_compactSummaryTextAndCounts() {
+            compare(CompactMode.groupRowId("k"), "compact:k");
+            compare(CompactMode.summaryText(0, 0), "思考与工具调用");
+            compare(CompactMode.summaryText(2, 0), "进行了 2 次思考");
+            compare(CompactMode.summaryText(0, 3), "调用了 3 次工具");
+            compare(CompactMode.summaryText(1, 4), "进行了 1 次思考，调用了 4 次工具");
+            var children = [
+                {isReasoning: true, raw_text: "r1"},
+                {isToolCall: true, toolEntriesJson: JSON.stringify([{key: "a"}, {key: "b"}])},
+                {isToolCall: true, toolEntriesJson: "{bad"}
+            ];
+            compare(CompactMode.reasoningCount(children), 1);
+            compare(CompactMode.toolCount(children), 2);
+            compare(CompactMode.isRunRow(children[0]), true);
+            compare(CompactMode.isRunRow({isUser: true}), false);
+        }
+        function test_compactProjectRowsCollapsedAndExpanded() {
+            var rows = [
+                {messageId: "u1:user", isUser: true},
+                {messageId: "a1:reasoning", isReasoning: true, raw_text: "想"},
+                {messageId: "a1:tools", isToolCall: true, toolEntriesJson: JSON.stringify([{key: "c1"}])},
+                {messageId: "a1:answer", isUser: false, raw_text: "答"}
+            ];
+            var raw = CompactMode.projectRows(rows, false, {});
+            compare(raw.length, 4);
+
+            var collapsed = CompactMode.projectRows(rows, true, {});
+            compare(collapsed.length, 3);
+            compare(collapsed[1].isCompactSummary, true);
+            compare(collapsed[1].messageId, "compact:a1:reasoning");
+            compare(collapsed[1].compactThinkingCount, 1);
+            compare(collapsed[1].compactToolCount, 1);
+            compare(collapsed[1].compactExpanded, false);
+
+            var expandedMap = CompactMode.setExpanded({}, "a1:reasoning", true);
+            compare(CompactMode.isExpanded(expandedMap, "a1:reasoning"), true);
+            var expanded = CompactMode.projectRows(rows, true, expandedMap);
+            compare(expanded.length, 5);
+            compare(expanded[1].compactExpanded, true);
+            compare(expanded[2].compactChildKey, "a1:reasoning");
+            compare(expanded[3].compactChildKey, "a1:reasoning");
+            // Serialized children inside compactChildrenJson must not carry compactChildKey
+            compare(CompactMode.parseChildren(expanded[1])[0].compactChildKey, undefined);
+
+            var closedMap = CompactMode.setExpanded(expandedMap, "a1:reasoning", false);
+            compare(CompactMode.isExpanded(closedMap, "a1:reasoning"), false);
+        }
+        function test_compactLiveMutationsAndReasoningId() {
+            var children = [{messageId: "a1:reasoning", isReasoning: true, raw_text: "ab", isComplete: false}];
+            compare(CompactMode.appendReasoningText(children, "a1:reasoning", "cd"), true);
+            compare(children[0].raw_text, "abcd");
+            compare(CompactMode.appendReasoningText(children, "missing", "ef"), false);
+            compare(CompactMode.completeReasoningChild(children, "a1:reasoning"), true);
+            compare(children[0].isComplete, true);
+
+            var updated = CompactMode.upsertToolChild(
+                children, "a1:tools",
+                {key: "k1", batchId: "a1", callId: "c1", state: "searching", text: "搜索"},
+                ChatHistoryModel.toolRow);
+            compare(updated.length, 2);
+            updated = CompactMode.upsertToolChild(
+                updated, "a1:tools",
+                {key: "k1", batchId: "a1", callId: "c1", state: "done", text: "搜索", result: "ok"},
+                ChatHistoryModel.toolRow);
+            compare(updated.length, 2);
+            compare(updated[1].toolState, "done");
+
+            var summary = CompactMode.makeSummaryRow("a1:reasoning", updated, false, true);
+            // Expanded duplicate child row must NOT be double-counted in nextReasoningRowId
+            var mixedRows = [
+                summary,
+                {messageId: "a1:reasoning", isReasoning: true, raw_text: "abcd", compactChildKey: "a1:reasoning"},
+                {messageId: "a1:reasoning:99", isReasoning: true, raw_text: "xy"}
+            ];
+            compare(CompactMode.nextReasoningRowId("a1", mixedRows), "a1:reasoning:6");
+        }
+        function test_scanPolicyAndCaptureTarget() {
+            compare(ScanCapturePolicy.scanInterceptGate(null), false);
+            compare(ScanCapturePolicy.scanInterceptGate({scanInterceptConfig: false, autoSendScanConfig: true}), false);
+            compare(ScanCapturePolicy.scanInterceptGate({autoSendScanConfig: true}), true);
+
+            compare(ScanCapturePolicy.scanBehavior(null), "send");
+            compare(ScanCapturePolicy.scanBehavior({scanBehavior: "capture"}), "capture");
+            compare(ScanCapturePolicy.scanBehavior({autoSendScanConfig: false}), "off");
+
+            compare(ScanCapturePolicy.isScanIntercepted(null, true, true), false);
+            compare(ScanCapturePolicy.isScanIntercepted({autoSendScan: false}, false, true), true);
+            compare(ScanCapturePolicy.isScanIntercepted({autoSendScan: true, scanInterceptConfig: true}, true, false), true);
+            compare(ScanCapturePolicy.isScanIntercepted({autoSendScan: true, scanInterceptConfig: true}, false, false), false);
+
+            compare(ScanCapturePolicy.scanCaptureTarget({hasCamera: false, hasPopContainer: true}), null);
+            compare(ScanCapturePolicy.scanCaptureTarget({hasCamera: true, hasPopContainer: false}), null);
+            compare(ScanCapturePolicy.scanCaptureTarget({hasCamera: true, hasPopContainer: true, visible: false}), false);
+            compare(ScanCapturePolicy.scanCaptureTarget({hasCamera: true, hasPopContainer: true, visible: true, captureModeActive: true}), null);
+            compare(ScanCapturePolicy.scanCaptureTarget({hasCamera: true, hasPopContainer: true, visible: true, popCount: 1}), null);
+            compare(ScanCapturePolicy.scanCaptureTarget({hasCamera: true, hasPopContainer: true, visible: true, behavior: "send", hasKeyBoard: true, autoSendScan: true}), false);
+            compare(ScanCapturePolicy.scanCaptureTarget({hasCamera: true, hasPopContainer: true, visible: true, behavior: "capture", hasKeyBoard: true, autoSendScan: false}), false);
+            compare(ScanCapturePolicy.scanCaptureTarget({hasCamera: true, hasPopContainer: true, visible: true, behavior: "capture", hasKeyBoard: true, autoSendScan: true}), true);
+
+            var buf = [];
+            for (var i = 0; i < 12; ++i)
+                buf = ScanCapturePolicy.appendCaptureBuffer(buf, "img" + i, 10);
+            compare(buf.length, 10);
+            compare(buf[0], "img2");
+            compare(buf[9], "img11");
+        }
+    }
 }
-'''.replace("__PROPERTIES__", properties).replace("__LOGIC__", logic).replace("__MENU__", menu)
+'''.replace("__JS_IMPORTS__", js_imports).replace("__PROPERTIES__", properties).replace("__LOGIC__", logic).replace("__MENU__", menu)
 runner = shutil.which("qmltestrunner") or next((str(p) for p in (
     Path("/usr/lib/qt6/bin/qmltestrunner"), Path("/usr/lib/qt5/bin/qmltestrunner")
 ) if p.is_file()), None)
@@ -389,6 +761,11 @@ if not runner:
     raise SystemExit("qmltestrunner not found (install Qt Quick Test)")
 with tempfile.TemporaryDirectory(prefix="penmods-chat-qml-") as directory:
     (Path(directory) / "MoreMenuPopup.qml").write_text(resources["qml/assistant/dialogs/MoreMenuPopup.qml"])
+    js_dir = Path(directory) / "assistant/messages"
+    js_dir.mkdir(parents=True, exist_ok=True)
+    for res_path, content in resources.items():
+        if res_path.startswith("qml/assistant/messages/") and res_path.endswith(".js"):
+            (js_dir / Path(res_path).name).write_text(content)
     path = Path(directory) / "tst_chatbot.qml"
     path.write_text(tests)
     subprocess.run([runner, "-input", str(path)], check=True,

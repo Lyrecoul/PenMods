@@ -76,7 +76,9 @@ python3 tools/package_update.py --component core --version 2.7.0 --source build/
 
 ## 手动安装迁移包
 
-已有 PenMods 底座、但曾只替换动态库的设备，需要额外运行完整 OTA 包一次来安装独立更新启动器。新版页面提示“更新启动器尚未安装”时也使用此方法；单独下载主库和资源库无法补齐它。V2.7.0 / V2.7.1 的启动器存在冷启动故障，已安装的设备也应手动执行一次新版完整包，参见[修复教程](RECOVERY_2.7.3.md)。迁移包不负责原厂系统首次安装。
+已有 PenMods 底座、但曾只替换动态库的设备，需要额外运行完整 OTA 包一次来安装独立更新启动器。新版页面提示“更新启动器尚未安装”时也使用此方法；单独下载主库和资源库无法补齐它。V2.7.0 / V2.7.1 的启动器存在冷启动故障，已安装的设备也应手动执行一次新版完整包，参见[修复教程](RECOVERY_2.7.3.md)。
+
+> **原厂系统首次安装**：单独在设备上执行迁移包中的 `_do_update.sh` 不会修补原厂主程序；原厂设备请使用电脑端安装向导 `penmods-installer`（配合同一份 `update_v*.zip`），详见 [新手安装指南](INSTALL_GUIDE.md)。
 
 从[对应 Release](https://github.com/Lyrecoul/PenMods/releases/tag/V2.7.3)下载 `update_v2.7.3.zip`，连接 ADB 后执行：
 

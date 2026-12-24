@@ -21,9 +21,9 @@ AI 助手的 PDF 附件需要模型支持。可在模型设置中为支持 PDF �
 
 从 [Releases](https://github.com/Lyrecoul/PenMods/releases) 获取发布包，并阅读对应版本说明。
 
+- **原厂系统首次安装 / 电脑端管理（推荐新手阅读）**：请按 **[新手安装与更新指南](doc/INSTALL_GUIDE.md)** 下载 `penmods-installer`，连接词典笔后即可自动探测最新正式版并下载安装（自动备份原厂主程序并接入新版更新中心，也支持电脑端更新与扩展组件管理）。
 - **已使用新版更新中心**：在「更多设置 → 软件更新」中管理主程序、视频播放器、MathJax 和 PP-OCRv5。更新暂存后，在下次启动应用时生效；启动验证失败会自动回退。
-- **从旧版迁移，或提示更新启动器未安装**：按[迁移说明](doc/UPDATE_SYSTEM.md#手动安装迁移包)执行完整迁移包。
-- **原厂系统首次安装**：需要匹配设备与固件的底座安装方案；完整迁移包不提供首次安装功能。
+- **从旧版迁移，或提示更新启动器未安装**：使用 `penmods-installer` 直接刷入 `update_v*.zip`，或按[迁移说明](doc/UPDATE_SYSTEM.md#手动安装迁移包)手动执行完整迁移包。
 
 > **V2.7.0 / V2.7.1 用户**：请先阅读[启动故障修复与迁移教程](doc/RECOVERY_2.7.3.md)。仅更新 core 或替换动态库无法修复旧启动器。
 
@@ -108,6 +108,7 @@ CI 的编译器参数使用 `build/ci-zig/zig-cc` 和 `zig-c++` 的绝对路径�
 
 ## 文档
 
+- [新手安装指南（首次安装与迁移）](doc/INSTALL_GUIDE.md)
 - [更新中心与迁移](doc/UPDATE_SYSTEM.md)
 - [自定义词典](doc/CUSTOM_DICT_GUIDE.md)
 - [插件开发](doc/PLUGIN_DEV_GUIDE.md)

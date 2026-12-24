@@ -24,6 +24,8 @@ js_imports = "\n".join(
 )
 if not js_imports:
     raise RuntimeError("Missing assistant/messages JS imports in ChatAssistant.qml")
+if 'MarkdownParser.js' not in js_imports:
+    js_imports += '\nimport "./assistant/messages/MarkdownParser.js" as MarkdownParser'
 
 
 def block(name):
@@ -128,6 +130,20 @@ Item {
     __PROPERTIES__
     __LOGIC__
     MoreMenuPopup { id: id_more_menu; __MENU__ }
+    property var mathWarnings: []
+    QtObject {
+        id: mockMathBot
+        property bool mathRenderEnabled: true
+        function startMathServer() {}
+    }
+    MathServerMonitor {
+        id: testMathMonitor
+        bot: mockMathBot
+        active: false
+        onWarningRequested: function(message, durationMs) {
+            id_chat_assistant_page.mathWarnings.push({message: message, durationMs: durationMs});
+        }
+    }
     TestCase {
         name: "ChatbotQmlRegression"
         when: windowShown
@@ -751,6 +767,319 @@ Item {
             compare(buf[0], "img2");
             compare(buf[9], "img11");
         }
+        function test_prepareDraftImageAndPath() {
+            var sampleMedia = [
+                {type: "image_url", url: "data:image/jpeg;base64,1111", source: ""},
+                {type: "image_url", url: "", source: "file:///a.png"}
+            ];
+            compare(AttachmentHelpers.draftMediaChars(sampleMedia), 27 + 13);
+
+            var emptyRes = AttachmentHelpers.prepareDraftImage("", sampleMedia, 100, 200);
+            compare(emptyRes.ok, false);
+            compare(emptyRes.level, "");
+
+            var tooBig = AttachmentHelpers.prepareDraftImage("abcdefgh", [], 25, 200);
+            compare(tooBig.ok, false);
+            compare(tooBig.level, "warning");
+            verify(tooBig.message.indexOf("单张上限") >= 0);
+
+            var dupUrl = AttachmentHelpers.prepareDraftImage("1111", sampleMedia, 100, 200);
+            compare(dupUrl.ok, false);
+            compare(dupUrl.level, "info");
+
+            var totalFull = AttachmentHelpers.prepareDraftImage("2222", sampleMedia, 100, 200);
+            compare(totalFull.ok, false);
+            compare(totalFull.level, "warning");
+            verify(totalFull.message.indexOf("总大小") >= 0);
+
+            var validImg = AttachmentHelpers.prepareDraftImage("AAAA", [], 100, 1000);
+            compare(validImg.ok, true);
+            compare(validImg.entry.type, "image_url");
+            compare(validImg.entry.label, "图片 1");
+            compare(validImg.entry.mimeType, "image/jpeg");
+            compare(validImg.entry.size, Math.round(("data:image/jpeg;base64,AAAA".length - 23) * 3 / 4));
+
+            var emptyPath = AttachmentHelpers.prepareDraftImagePath("", []);
+            compare(emptyPath.ok, false);
+            var badFmt = AttachmentHelpers.prepareDraftImagePath("/tmp/doc.pdf", []);
+            compare(badFmt.ok, false);
+            compare(badFmt.level, "warning");
+            var dupPath = AttachmentHelpers.prepareDraftImagePath("/tmp//a.png/", [{localPath: "/tmp/a.png"}]);
+            compare(dupPath.ok, false);
+            compare(dupPath.level, "info");
+            var validPath = AttachmentHelpers.prepareDraftImagePath("/tmp//shot.PNG/", []);
+            compare(validPath.ok, true);
+            compare(validPath.entry.localPath, "/tmp/shot.PNG");
+            compare(validPath.entry.source, "file:///tmp/shot.PNG");
+            compare(validPath.entry.mimeType, "image/png");
+            compare(validPath.entry.label, "shot.PNG");
+        }
+        function test_prepareDraftFile() {
+            compare(AttachmentHelpers.prepareDraftFile("", [], 8, null).ok, false);
+            compare(AttachmentHelpers.prepareDraftFile("/", [], 8, null).ok, false);
+
+            var pdfRes = AttachmentHelpers.prepareDraftFile("/tmp//book.PDF", [], 8, function() { return false; });
+            compare(pdfRes.ok, true);
+            compare(pdfRes.entry.mimeType, "application/pdf");
+            compare(pdfRes.entry.language, "");
+
+            var disallowed = AttachmentHelpers.prepareDraftFile("/tmp/app.bin", [], 8, null);
+            compare(disallowed.ok, false);
+            compare(disallowed.level, "warning");
+
+            var dup = AttachmentHelpers.prepareDraftFile("/tmp//a.py", [{path: "/tmp/a.py"}], 8, null);
+            compare(dup.ok, false);
+            compare(dup.level, "info");
+
+            var full = AttachmentHelpers.prepareDraftFile("/tmp/b.py", [{path: "/tmp/a.py"}], 1, null);
+            compare(full.ok, false);
+            compare(full.level, "warning");
+            verify(full.message.indexOf("最多 1 个") >= 0);
+
+            var valid = AttachmentHelpers.prepareDraftFile("/tmp//main.py/", [], 8, null);
+            compare(valid.ok, true);
+            compare(valid.entry.path, "/tmp/main.py");
+            compare(valid.entry.name, "main.py");
+            compare(valid.entry.language, "python");
+            compare(valid.entry.mimeType, "text/plain");
+        }
+        function test_mathServerMonitorHealthAndAbort() {
+            mathWarnings = [];
+            testMathMonitor._warnedVersion = false;
+            testMathMonitor._warnedFont = false;
+            testMathMonitor.available = false;
+            testMathMonitor.modern = false;
+            testMathMonitor.active = true;
+
+            testMathMonitor.handleHealthPayload(JSON.stringify({status: "ok", renderer: 3, cjkFont: true}), 200);
+            compare(testMathMonitor.available, true);
+            compare(testMathMonitor.modern, true);
+            compare(mathWarnings.length, 0);
+
+            // Bad JSON or non-ok status is ignored
+            testMathMonitor.handleHealthPayload("{bad", 200);
+            testMathMonitor.handleHealthPayload(JSON.stringify({status: "error", renderer: 1, cjkFont: false}), 200);
+            compare(mathWarnings.length, 0);
+
+            // Old renderer warns once, deduplicated
+            testMathMonitor.handleHealthPayload(JSON.stringify({status: "ok", renderer: 1}), 200);
+            compare(testMathMonitor.modern, false);
+            compare(mathWarnings.length, 1);
+            verify(mathWarnings[0].message.indexOf("版本过旧") >= 0);
+            testMathMonitor.handleHealthPayload(JSON.stringify({status: "ok", renderer: 1}), 200);
+            compare(mathWarnings.length, 1);
+
+            // Missing CJK font warns once, deduplicated
+            testMathMonitor.handleHealthPayload(JSON.stringify({status: "ok", renderer: 2, cjkFont: false}), 200);
+            compare(mathWarnings.length, 2);
+            verify(mathWarnings[1].message.indexOf("中文字体") >= 0);
+            testMathMonitor.handleHealthPayload(JSON.stringify({status: "ok", renderer: 2, cjkFont: false}), 200);
+            compare(mathWarnings.length, 2);
+
+            // Both problems together emit a single combined warning
+            testMathMonitor._warnedVersion = false;
+            testMathMonitor._warnedFont = false;
+            mathWarnings = [];
+            testMathMonitor.handleHealthPayload(JSON.stringify({status: "ok", renderer: 1, cjkFont: false}), 200);
+            compare(mathWarnings.length, 1);
+            verify(mathWarnings[0].message.indexOf("；") >= 0);
+            compare(mathWarnings[0].durationMs, 8000);
+
+            // Active -> false aborts in-flight probe request and clears it
+            var aborted = false;
+            testMathMonitor._probeRequest = { abort: function() { aborted = true; } };
+            testMathMonitor.active = false;
+            compare(aborted, true);
+            compare(testMathMonitor._probeRequest, null);
+        }
+        function test_markdownInlineAndEmphasisResolved() {
+            compare(MarkdownParser.escapeHtml("<a>&b"), "&lt;a&gt;&amp;b");
+            compare(MarkdownParser.escapeHtml(""), "");
+
+            var rich = MarkdownParser.renderMarkdownInline("**b** *i* ***bi*** `a*b` [t](u) ![alt](img) ~~s~~ ==h==", false);
+            verify(rich.indexOf("<b>b</b>") >= 0);
+            verify(rich.indexOf("<i>i</i>") >= 0);
+            verify(rich.indexOf("<b><i>bi</i></b>") >= 0);
+            verify(rich.indexOf("a*b</code>") >= 0);
+            verify(rich.indexOf('<a href="u" style="color:#62A8EA;text-decoration:none">t</a>') >= 0);
+            verify(rich.indexOf('<a href="img" style="color:#62A8EA">[alt]</a>') >= 0);
+            verify(rich.indexOf("<s>s</s>") >= 0);
+            verify(rich.indexOf('<span style="background:#FFFF0033">h</span>') >= 0);
+
+            var resolved = MarkdownParser.renderMarkdownInline("2 * 3 * 4 `x` [t](u) ~~s~~ ==h==", true);
+            verify(resolved.indexOf("2 * 3 * 4 `x`") === 0);
+            verify(resolved.indexOf('<a href="u"') >= 0);
+            verify(resolved.indexOf("<s>s</s>") >= 0);
+            verify(resolved.indexOf('<span style="background:#FFFF0033">h</span>') >= 0);
+
+            verify(MarkdownParser.renderInlineText("<x>", true, false).indexOf("&lt;x&gt;</code>") >= 0);
+            compare(MarkdownParser.renderInlineText("", false, false), "");
+        }
+        function test_markdownMergeStyledSegmentsAndBlocks() {
+            var html = MarkdownParser.styledSegmentHtml({content: "a\n<b", code: true, strike: true, italic: true, bold: true});
+            compare(html, '<b><i><s><code style="background:#3a3a3a;padding:1px 4px;border-radius:3px;font-family:Consolas,monospace;font-size:12px;color:#E8A0BF">a<br>&lt;b</code></s></i></b>');
+
+            var segs = MarkdownParser.mergeStyledSegments([
+                {type: "text", content: "hi "},
+                {type: "text", content: "all", bold: true},
+                {type: "math", content: "x^2"},
+                {type: "label", content: "col"},
+                {type: "text", content: "!"}
+            ]);
+            compare(segs.length, 4);
+            compare(segs[0].type, "rich");
+            compare(segs[0].plain, "hi all");
+            compare(segs[0].content, "hi <b>all</b>");
+            compare(segs[1].type, "math");
+            compare(segs[2].type, "label");
+            compare(segs[3].plain, "!");
+
+            var blocks = MarkdownParser.mergeStyledBlocks([
+                {type: "paragraph", segments: [{type: "text", content: "p"}]},
+                {type: "list_block", items: [[{type: "text", content: "i1"}]]},
+                {type: "table", headers: [[{type: "text", content: "H"}]], rows: [[[{type: "text", content: "C"}]]]}
+            ]);
+            compare(blocks[0].segments[0].type, "rich");
+            compare(blocks[1].items[0][0].type, "rich");
+            compare(blocks[2].headers[0][0].type, "rich");
+            compare(blocks[2].rows[0][0][0].type, "rich");
+        }
+        function test_markdownTablePackingAndCellHelpers() {
+            compare(MarkdownParser.cellSegments(null), []);
+            compare(MarkdownParser.cellSegments("abc"), [{type: "text", content: "abc"}]);
+            compare(MarkdownParser.cellText([{type: "rich", content: "<b>x</b>", plain: "x"}, {type: "text", content: " y "}]), "x y");
+
+            var packed = MarkdownParser.packTableRows(
+                ["名", "值"],
+                [["a", ""], ["", ""], ["b", "2"]]
+            );
+            compare(packed.length, 3);
+            compare(packed[0].header, true);
+            compare(packed[0].cells.length, 2);
+            compare(packed[1].header, false);
+            compare(packed[1].stripe, true);
+            compare(packed[1].cells.length, 1);
+            compare(packed[1].cells[0].segments[0].type, "label");
+            compare(packed[1].cells[0].segments[0].content, "名");
+            compare(packed[2].stripe, true); // row index 2 is even
+
+            var singleCol = MarkdownParser.packTableRows(["仅一列"], [["v"]]);
+            compare(singleCol[1].cells[0].segments[0].type, "text");
+        }
+        function test_markdownParseDocument() {
+            compare(MarkdownParser.requiresBlockLayout("plain text"), false);
+            compare(MarkdownParser.requiresBlockLayout("a $x$ b"), true);
+            compare(MarkdownParser.requiresBlockLayout("```js\n```"), true);
+            compare(MarkdownParser.requiresBlockLayout("\\(x\\)"), true);
+            compare(MarkdownParser.requiresBlockLayout("\\[x\\]"), true);
+            compare(MarkdownParser.requiresBlockLayout("| a | b |"), true);
+
+            compare(MarkdownParser.parseDocument(""), []);
+
+            var doc = [
+                "# Title ##",
+                "---",
+                "```py",
+                "print(1)",
+                "```",
+                "$$a^2$$",
+                "\\[b^2\\]",
+                "> q1",
+                "> q2",
+                "- u1",
+                "",
+                "- u2",
+                "1. o1",
+                "",
+                "2. o2",
+                "| A | B |",
+                "| :--- | ---: |",
+                "| 1 |",
+                "| x | y | extra |",
+                "| not | a table",
+                "text \\(c\\) $x+1$ $ 5 $ `code`"
+            ].join("\n");
+            var blocks = MarkdownParser.parseDocument(doc);
+            var types = blocks.map(function(b) { return b.type; });
+            verify(types.indexOf("heading") >= 0);
+            verify(types.indexOf("hr") >= 0);
+            verify(types.indexOf("code_block") >= 0);
+            verify(types.indexOf("math_block") >= 0);
+            verify(types.indexOf("blockquote") >= 0);
+            verify(types.indexOf("list_block") >= 0);
+            verify(types.indexOf("table") >= 0);
+
+            var heading = blocks[0];
+            compare(heading.level, 1);
+            compare(heading.segments[0].content, "Title");
+
+            var code = blocks.filter(function(b) { return b.type === "code_block"; })[0];
+            compare(code.language, "py");
+            compare(code.content, "print(1)");
+
+            var lists = blocks.filter(function(b) { return b.type === "list_block"; });
+            compare(lists.length, 2);
+            compare(lists[0].ordered, false);
+            compare(lists[0].items.length, 2);
+            compare(lists[1].ordered, true);
+            compare(lists[1].items.length, 2);
+
+            var tbl = blocks.filter(function(b) { return b.type === "table"; })[0];
+            compare(tbl.headers, ["A", "B"]);
+            compare(tbl.rows[0], ["1", ""]);
+            compare(tbl.rows[1], ["x", "y"]);
+
+            var lastPara = blocks[blocks.length - 1];
+            compare(lastPara.type, "paragraph");
+            var mathSegs = lastPara.segments.filter(function(s) { return s.type === "math"; });
+            compare(mathSegs.length, 2);
+            compare(mathSegs[0].content, "c");
+            compare(mathSegs[1].content, "x+1");
+            verify(lastPara.segments.some(function(s) { return s.content === "`code`"; }));
+        }
+        function test_draftStateRollbackAndFilePartition() {
+            var expected = ["none", "minimal", "low", "medium", "high", "xhigh", ""];
+            var cur = "";
+            for (var i = 0; i < expected.length; ++i) {
+                cur = DraftState.nextReasoningEffort(cur);
+                compare(cur, expected[i]);
+            }
+            compare(DraftState.nextReasoningEffort("unknown"), "");
+
+            var history = [{role: "assistant", messageId: "a1"}, {role: "user", messageId: "u12345678"}];
+            compare(DraftState.buildRollbackSnapshot("hi", null, [], [], "s1", -1, history), null);
+            compare(DraftState.buildRollbackSnapshot("hi", null, [], [], "s1", 0, history), null);
+            var snap = DraftState.buildRollbackSnapshot("hi", null, [{type: "image_url"}], [], "s1", 1, history);
+            compare(snap.messageId, "u12345678");
+            compare(snap.sessionId, "s1");
+
+            compare(DraftState.evaluateRollback(null, "s1", false, false, history).ok, false);
+            verify(DraftState.evaluateRollback(snap, "s2", false, false, history).reason.indexOf("session-mismatch") === 0);
+            compare(DraftState.evaluateRollback(snap, "s1", true, true, history).reason, "new-draft-in-progress");
+            compare(DraftState.evaluateRollback(snap, "s1", false, false, []).reason, "empty-history");
+            verify(DraftState.evaluateRollback(snap, "s1", false, false, [{role: "assistant", messageId: "x"}]).reason.indexOf("last-message-mismatch") === 0);
+            var okVerdict = DraftState.evaluateRollback(snap, "s1", false, false, history);
+            compare(okVerdict.ok, true);
+            compare(okVerdict.failedIndex, 1);
+
+            var part = DraftState.partitionSelectedFiles(
+                "/a.png;;/b.pdf;/c.txt",
+                AttachmentHelpers.isImageFileName,
+                AttachmentHelpers.isPdfFile,
+                false);
+            compare(part.images, ["/a.png"]);
+            compare(part.files, ["/c.txt"]);
+            compare(part.unsupportedPdf, true);
+            compare(part.totalParts, 4);
+
+            var partPdfOk = DraftState.partitionSelectedFiles(
+                "/b.pdf",
+                AttachmentHelpers.isImageFileName,
+                AttachmentHelpers.isPdfFile,
+                true);
+            compare(partPdfOk.files, ["/b.pdf"]);
+            compare(partPdfOk.unsupportedPdf, false);
+        }
     }
 }
 '''.replace("__JS_IMPORTS__", js_imports).replace("__PROPERTIES__", properties).replace("__LOGIC__", logic).replace("__MENU__", menu)
@@ -761,6 +1090,7 @@ if not runner:
     raise SystemExit("qmltestrunner not found (install Qt Quick Test)")
 with tempfile.TemporaryDirectory(prefix="penmods-chat-qml-") as directory:
     (Path(directory) / "MoreMenuPopup.qml").write_text(resources["qml/assistant/dialogs/MoreMenuPopup.qml"])
+    (Path(directory) / "MathServerMonitor.qml").write_text(resources["qml/assistant/components/MathServerMonitor.qml"])
     js_dir = Path(directory) / "assistant/messages"
     js_dir.mkdir(parents=True, exist_ok=True)
     for res_path, content in resources.items():

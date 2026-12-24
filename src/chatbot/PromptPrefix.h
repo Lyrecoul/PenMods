@@ -8,6 +8,8 @@
 #include <QString>
 #include <QVector>
 
+#include <string>
+
 namespace mod::chatbot {
 
 // 一次请求与"上一次请求"的前缀对比结果。
@@ -52,5 +54,14 @@ private:
     QByteArray          m_toolsDigest;
     QVector<QByteArray> m_messageDigests;
 };
+
+enum class PrefixLogLevel { Debug, Info, Warn };
+
+struct PrefixDiffLog {
+    PrefixLogLevel level = PrefixLogLevel::Info;
+    std::string    message;
+};
+
+PrefixDiffLog formatPrefixDiffLog(const PrefixDiff& diff, bool expectedRewrite);
 
 } // namespace mod::chatbot

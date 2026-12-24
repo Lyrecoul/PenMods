@@ -115,6 +115,39 @@ int main(int argc, char** argv) {
         tracker.reset();
         const PrefixDiff d6 = tracker.observe("s2", "chat", m1, tools);
         assert(!d6.hasPrevious);
+
+        // 5. formatPrefixDiffLog covers all 7 branches
+        {
+            const auto lFirst = formatPrefixDiffLog(d1, false);
+            assert(lFirst.level == PrefixLogLevel::Debug && lFirst.message.find("首次请求") != std::string::npos);
+
+            const auto lRewrite = formatPrefixDiffLog(d2, true);
+            assert(lRewrite.level == PrefixLogLevel::Info && lRewrite.message.find("预期") != std::string::npos);
+
+            const auto lAppend = formatPrefixDiffLog(d2, false);
+            assert(lAppend.level == PrefixLogLevel::Info && lAppend.message.find("尾部追加") != std::string::npos);
+
+            const auto lIdentical = formatPrefixDiffLog(d3, false);
+            assert(lIdentical.level == PrefixLogLevel::Info && lIdentical.message.find("完全一致") != std::string::npos);
+
+            const auto lSys = formatPrefixDiffLog(d4, false);
+            assert(lSys.level == PrefixLogLevel::Warn && lSys.message.find("system prompt") != std::string::npos);
+
+            PrefixDiff toolsDiff;
+            toolsDiff.hasPrevious       = true;
+            toolsDiff.toolsChanged      = true;
+            toolsDiff.previousToolsHash = "aaaaaaaa";
+            toolsDiff.toolsHash         = "bbbbbbbb";
+            const auto lTools = formatPrefixDiffLog(toolsDiff, false);
+            assert(lTools.level == PrefixLogLevel::Warn && lTools.message.find("工具定义变化") != std::string::npos);
+
+            PrefixDiff forkDiff;
+            forkDiff.hasPrevious = true;
+            forkDiff.firstBreak  = 3;
+            forkDiff.totalTokens = 100;
+            const auto lFork = formatPrefixDiffLog(forkDiff, false);
+            assert(lFork.level == PrefixLogLevel::Warn && lFork.message.find("第 3 条") != std::string::npos);
+        }
     }
 
     std::cout << "PASS: ContextBudget and PromptPrefixTracker JSON checks verified\n";

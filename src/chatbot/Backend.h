@@ -27,12 +27,14 @@
 #include <nlohmann/json.hpp>
 using json = nlohmann::json;
 
+#include "chatbot/ActiveModelState.h"
 #include "chatbot/AttachmentPipeline.h"
 #include "chatbot/AutoTitleService.h"
 #include "chatbot/BalanceClient.h"
 #include "chatbot/ContextBudget.h"
 #include "chatbot/ContextCompactor.h"
 #include "chatbot/HttpRequestRunner.h"
+#include "chatbot/MessageComposer.h"
 #include "chatbot/ModelCatalog.h"
 #include "chatbot/PdfAttachmentResolver.h"
 #include "chatbot/PromptCatalog.h"
@@ -42,7 +44,7 @@ using json = nlohmann::json;
 #include "chatbot/SessionManager.h"
 #include "chatbot/ShellToolExecutor.h"
 #include "chatbot/StreamSession.h"
-#include "chatbot/ToolCallTracker.h"
+#include "chatbot/ToolCoordinator.h"
 #include "chatbot/ToolRegistry.h"
 #include "chatbot/UsageTracker.h"
 #include "chatbot/VisionProxyClient.h"
@@ -275,7 +277,7 @@ public:
     // 助手偏好（工具开关 / 简洁模式 / reasoning effort）与余额、用量统计
     bool        getToolsEnabled() const { return m_toolsEnabled; }
     void        setToolsEnabled(bool enabled);
-    QString     getReasoningEffort() const { return m_reasoningEffort; }
+    QString     getReasoningEffort() const { return m_activeModel.reasoningEffort(); }
     void        setReasoningEffort(const QString& effort);
     QVariantMap getUsageStats() const;
     Q_INVOKABLE void refreshBalance();
@@ -284,17 +286,17 @@ public:
     bool        getCompactMode() const { return m_compactMode; }
     void        setCompactMode(bool compact);
 
-    bool getCapText() const { return m_capText; }
-    bool getCapVision() const { return m_capVision; }
+    bool getCapText() const { return m_activeModel.capText(); }
+    bool getCapVision() const { return m_activeModel.capVision(); }
     bool getCapPdf() const;
-    bool getCapAudio() const { return m_capAudio && !deepseekAdapterActive(); }
-    bool getCapToolCall() const { return m_capToolCall; }
-    bool getCapReasoning() const { return m_capReasoning; }
-    bool getCapImageGeneration() const { return m_capImageGeneration && !deepseekAdapterActive(); }
+    bool getCapAudio() const { return m_activeModel.capAudio(); }
+    bool getCapToolCall() const { return m_activeModel.capToolCall(); }
+    bool getCapReasoning() const { return m_activeModel.capReasoning(); }
+    bool getCapImageGeneration() const { return m_activeModel.capImageGeneration(); }
 
-    QString getProxyVisionModelId() const { return m_proxyVisionModelId; }
+    QString getProxyVisionModelId() const { return m_activeModel.proxyVisionModelId(); }
     void    setProxyVisionModelId(const QString& v);
-    QString getProxyVisionPrompt() const { return m_proxyVisionPrompt; }
+    QString getProxyVisionPrompt() const { return m_activeModel.proxyVisionPrompt(); }
     void    setProxyVisionPrompt(const QString& v);
 
     bool    getNativeSearchActive() const;
@@ -418,14 +420,12 @@ private:
     int                    m_requestSeq       = 0;
     QString                m_responseMessageId;
     QString                m_responseSessionId;
-    ToolCallTracker        m_toolTracker;
+    ToolCoordinator        m_toolCoordinator;
     void prepareTool(int index, const QJsonObject& call);
     void updateTool(const QString& callId, const QString& state, const QString& text,
                     const QString& result = QString());
     void publishTool(QVariantMap state);
     void finishOutstandingTools(const QString& state, const QString& reason);
-    void finishIncompleteStreamTools();
-    bool syncToolStatesToMessage();
     void updateServerTool(const QJsonObject& item, const QString& state);
     void attachResponseMetadata(MessageData& message) const;
     void commitAssistantMessage(
@@ -437,41 +437,10 @@ private:
     );
     void persistPartialResponse();
 
-    QString m_apiKey;
-    QString m_apiEndpoint;
-    QString m_model;
-    QString m_apiProtocol = "chat_completions";
-    qreal   m_temperature;
-    QString m_defaultPrompt;
-    bool    m_isStreaming;
-
-    // 当前活动模型的额外请求体参数（JSON object 字符串）
-    json m_extraParams;
-
-    // 当前活动模型的能力标志
-    bool    m_capText                 = true;
-    bool    m_capVision               = false;
-    bool    m_capPdf                  = false;
-    bool    m_capAudio                = false;
-    bool    m_capToolCall             = false;
-    bool    m_capReasoning            = false;
-    bool    m_capImageGeneration      = false;
-    bool    m_nativeWebSearchEnabled  = false;
-    QString m_nativeWebSearchProvider = "auto";
-    QString m_reasoningEffort;
-    int     m_maxContextSize = 0;
-
-    // DeepSeek 官方 API 适配。缺省全 false：旧配置没有这些字段时一律按关闭处理，
-    // normalizeModel 只补默认值，不会把旧模型判成非法。
-    bool m_deepseekAdapter   = false;
-    bool m_capNativeWebTools = false; // 声明 deepseek_web_search
-    bool m_capFileParsing    = false; // 启用 PDF 解析并放宽非 PDF 文本的扩展名限制
-    bool m_capReadUrl        = false; // 声明 deepseek_read_url
-    bool m_capSessionTitle   = false; // 请求体带 title:{enabled:true}
-    bool m_capMetaMarker     = false; // 每轮插入 latest_reminder 元信息消息
-
-    QString m_proxyVisionModelId;
-    QString m_proxyVisionPrompt = "请详细描述这张图片的内容。如果图片中有文字，请完整转录。";
+    ActiveModelState m_activeModel;
+    qreal            m_temperature;
+    QString          m_defaultPrompt;
+    bool             m_isStreaming;
 
     QVector<MessageData>&       currentMessages();
     const QVector<MessageData>& currentMessages() const;
@@ -614,7 +583,6 @@ private:
     void initMathRender();
 
     void submitToolResultBatched(const QString& toolCallId, const QString& toolName, const QString& result);
-    void tryFlushToolBatch();
     void resolvePendingToolCalls(const QString& reason);
 
     VisionProxyClient m_visionProxy;

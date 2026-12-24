@@ -137,6 +137,8 @@ jobs:
           python3 scripts/check_pdf_resolver.py
           python3 scripts/check_tool_registry.py
           python3 scripts/check_tool_call_tracker.py
+          python3 scripts/check_tool_coordinator.py
+          python3 scripts/check_message_composer.py
           python3 scripts/check_balance_client.py
           python3 scripts/check_context_compactor.py
           python3 scripts/check_stream_session.py
@@ -258,6 +260,7 @@ jobs:
           python3 scripts/check_session_manager.py
           python3 scripts/check_model_config.py
           python3 scripts/check_model_catalog.py
+          python3 scripts/check_active_model_state.py
           python3 scripts/check_prompt_catalog.py
           python3 scripts/check_auto_title.py
           python3 scripts/check_web_search.py

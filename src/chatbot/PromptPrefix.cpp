@@ -9,6 +9,8 @@
 #include <QJsonObject>
 #include <QJsonValue>
 
+#include <cstdio>
+
 namespace mod::chatbot {
 namespace {
 
@@ -144,6 +146,68 @@ PrefixDiff PromptPrefixTracker::observe(
     m_messageDigests.reserve(messages.size());
     for (const auto& message : messages) m_messageDigests.append(digestOf(message));
     return diff;
+}
+
+PrefixDiffLog formatPrefixDiffLog(const PrefixDiff& diff, bool expectedRewrite) {
+    if (!diff.hasPrevious) {
+        return {
+            PrefixLogLevel::Debug,
+            "[CachePrefix] 首次请求，无可复用前缀（" + std::to_string(diff.totalCount) + " 条消息，≈"
+                + std::to_string(diff.totalTokens) + " tok）",
+        };
+    }
+    const qint64 lostTokens = qMax<qint64>(0, diff.totalTokens - diff.reusableTokens);
+    if (expectedRewrite) {
+        return {
+            PrefixLogLevel::Info,
+            "[CachePrefix] 压缩后前缀重建（预期）：其后约 " + std::to_string(lostTokens) + " tok 不在缓存内（共 "
+                + std::to_string(diff.totalCount) + " 条消息）",
+        };
+    }
+    if (diff.systemChanged) {
+        return {
+            PrefixLogLevel::Warn,
+            "[CachePrefix] system prompt 变化（" + diff.previousSystemHash.toStdString() + " -> "
+                + diff.systemHash.toStdString() + "），本轮前缀缓存全部失效",
+        };
+    }
+    if (diff.toolsChanged) {
+        return {
+            PrefixLogLevel::Warn,
+            "[CachePrefix] 工具定义变化（" + diff.previousToolsHash.toStdString() + " -> "
+                + diff.toolsHash.toStdString() + "），本轮前缀缓存全部失效（开关切换或换模型）",
+        };
+    }
+    if (diff.identical) {
+        return {
+            PrefixLogLevel::Info,
+            "[CachePrefix] 与上次请求完全一致（重发），前缀可全复用 ≈ " + std::to_string(diff.totalTokens) + " tok",
+        };
+    }
+    if (diff.appendOnly) {
+        double rate = 0.0;
+        if (diff.totalTokens > 0)
+            rate = 100.0 * static_cast<double>(diff.reusableTokens) / static_cast<double>(diff.totalTokens);
+        char buf[256];
+        std::snprintf(
+            buf,
+            sizeof(buf),
+            "[CachePrefix] msgs=%d 尾部追加 %d 条，可复用前缀 %d/%d 条 ≈ %lld/%lld tok（%.1f%%）",
+            diff.totalCount,
+            diff.totalCount - diff.previousCount,
+            diff.reusableCount,
+            diff.previousCount,
+            static_cast<long long>(diff.reusableTokens),
+            static_cast<long long>(diff.totalTokens),
+            rate
+        );
+        return {PrefixLogLevel::Info, buf};
+    }
+    return {
+        PrefixLogLevel::Warn,
+        "[CachePrefix] 前缀在第 " + std::to_string(diff.firstBreak) + " 条消息处分叉（历史被改写），其后约 "
+            + std::to_string(lostTokens) + " tok 无法命中",
+    };
 }
 
 } // namespace mod::chatbot

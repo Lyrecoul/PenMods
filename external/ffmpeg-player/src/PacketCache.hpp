@@ -56,9 +56,9 @@ public:
     aborted_ = true;
     changed_.notify_all();
   }
-  void Wait() {
+  void Wait(int timeoutMs = 10) {
     std::unique_lock<std::mutex> lock(mutex_);
-    changed_.wait_for(lock, std::chrono::milliseconds(10));
+    changed_.wait_for(lock, std::chrono::milliseconds(timeoutMs));
   }
   void SetPosition(double position) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -120,12 +120,18 @@ public:
     const bool transient = cost > (config_.enabled ? config_.forward : limit);
     trimLocked(false);
     if (!config_.enabled && unreadCount(stream) >= (video ? 20u : 80u)) {
-      capacity_ = true;
+      if (!capacity_) {
+        capacity_ = true;
+        changed_.notify_all();
+      }
       return false;
     }
     if (transient) {
       if (transient_) {
-        capacity_ = true;
+        if (!capacity_) {
+          capacity_ = true;
+          changed_.notify_all();
+        }
         return false;
       }
     } else {
@@ -133,7 +139,10 @@ public:
     }
     if ((!transient && (used_ + cost > limit ||
          (config_.enabled && used_ - backward_bytes_ + cost > config_.forward))) || (transient && transient_)) {
-      capacity_ = true;
+      if (!capacity_) {
+        capacity_ = true;
+        changed_.notify_all();
+      }
       return false;
     }
     stream.entries.emplace_back();
@@ -372,6 +381,51 @@ public:
     }
     changed_.notify_all();
     return false;
+  }
+  // Discard unread video packets up to target without decoding them (audio-only
+  // background playback). Keeps future packets in cache while space allows so
+  // WantRead() pacing stays intact, but sheds ahead when the cache hits
+  // capacity or audio is starved so video backpressure can never deadlock audio.
+  bool DiscardVideoUpTo(double target, int serial, bool *drained = nullptr) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (drained) *drained = false;
+    if (aborted_ || serial != serial_) return false;
+    auto &stream = streams_[0];
+    const auto &audio = streams_[1];
+    const bool shedAhead = capacity_ ||
+        (audio.active && audio.read == audio.entries.end() && (!eof_ || audio.flushed));
+    const int64_t usedBefore = used_;
+    bool progressed = false;
+    while (stream.read != stream.entries.end()) {
+      const auto it = stream.read;
+      if (!shedAhead) {
+        if (it->reliable && it->start > target) break;
+        if (!it->reliable && !eof_ && std::next(it) == stream.entries.end()) break;
+      }
+      stream.lastPopped = it->id;
+      stream.cursor = it->id + 1;
+      ++stream.read;
+      progressed = true;
+      if (!config_.enabled || !config_.network || it->transient) eraseLocked(stream, it);
+    }
+    if (shedAhead && config_.enabled && config_.network &&
+        stream.entries.size() > unreadCount(stream)) {
+      discardConsumedLocked(stream);
+    }
+    const bool freed = progressed || used_ < usedBefore;
+    if (shedAhead && freed) {
+      capacity_ = false;
+    }
+    if (eof_ && stream.read == stream.entries.end()) {
+      stream.flushed = true;
+      if (drained) *drained = true;
+    }
+    if (freed) changed_.notify_all();
+    return freed;
+  }
+  void Wake() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    changed_.notify_all();
   }
   bool Empty(bool video) const {
     std::lock_guard<std::mutex> lock(mutex_);

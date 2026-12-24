@@ -165,7 +165,8 @@ Config::Config() : Logger("Config") {
             {"pause_on_scan", false},
             {"hide_floating_window", false},
             {"quick_panel_music_view", false},
-            {"remember_playback_progress", false}
+            {"remember_playback_progress", false},
+            {"video_play_mode", "once"}
         }},
         {"wallpaper", {
             {"mode", 0},

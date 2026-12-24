@@ -201,6 +201,7 @@ private:
 
   void startWorkers() {
     if (!is_running_.load()) return;
+    workers_started_ = true;
     read_thread_ = std::thread(&PlaybackSession::readThreadFunc, this);
     if (has_video_) video_thread_ = std::thread(&PlaybackSession::videoThreadFunc, this);
     if (has_audio_) audio_thread_ = std::thread(&PlaybackSession::audioThreadFunc, this);
@@ -248,6 +249,22 @@ private:
 
   double playbackRate() const { return playback_rate_.load(); }
   bool seeking() const { return seeking_.load(std::memory_order_acquire); }
+
+  void setVideoOutputEnabled(bool enabled) {
+    const bool previous = video_output_enabled_.exchange(enabled, std::memory_order_acq_rel);
+    if (previous == enabled) return;
+    if (!enabled && workers_started_ && has_audio_) {
+      ++video_generation_;
+      ready_frames_.Clear();
+      {
+        std::lock_guard<std::mutex> lock(frame_mutex_);
+        av_frame_free(&pending_frame_);
+      }
+      video_recovering_.store(false, std::memory_order_release);
+      video_waiting_.store(false, std::memory_order_release);
+    }
+    packet_cache_.Wake();
+  }
 
   double position() const {
     if (!audio_clock_.IsStarted())
@@ -536,7 +553,8 @@ private:
       return !is_running_.load(std::memory_order_acquire) ||
              playback_controller_.IsSeekRequested() ||
              seek_serial_.load(std::memory_order_acquire) != last_seek_serial ||
-             generation != video_generation_.load(std::memory_order_acquire);
+             generation != video_generation_.load(std::memory_order_acquire) ||
+             (has_audio_ && !video_output_enabled_.load(std::memory_order_acquire));
     };
 
     const FrameCallback on_frame = [&](AVFrame *frame) -> bool {
@@ -596,7 +614,74 @@ private:
       return true;
     };
 
+    bool video_disabled = false;
     while (is_running_.load(std::memory_order_acquire)) {
+      const bool output_disabled = has_audio_ && !video_output_enabled_.load(std::memory_order_acquire);
+      if (output_disabled) {
+        if (!video_disabled) {
+          video_disabled = true;
+          video_decoder_->Flush();
+          video_decoder_->SetSkipLevel(0);
+          synthetic_pts = -1.0;
+          replay_until_pts = -1.0;
+          last_output_pts = -1.0;
+          wait_keyframe = false;
+          finding_key = recover = false;
+          video_recovering_.store(false, std::memory_order_release);
+          video_waiting_.store(false, std::memory_order_release);
+          late_since = 0;
+          video_lag = 0;
+          late_streak = 0;
+          ontime_streak = 0;
+          generation = video_generation_.load(std::memory_order_acquire);
+        }
+        const int current_serial = seek_serial_.load(std::memory_order_acquire);
+        if (current_serial != last_seek_serial && !playback_controller_.IsSeekRequested()) {
+          last_seek_serial = current_serial;
+          video_drained_serial_.store(video_dead ? last_seek_serial : -1, std::memory_order_release);
+        }
+        if (!playback_controller_.IsSeekRequested()) {
+          bool drained = false;
+          packet_cache_.DiscardVideoUpTo(audio_clock_.GetClock(), last_seek_serial, &drained);
+          if (drained && last_seek_serial == seek_serial_.load(std::memory_order_acquire) &&
+              !playback_controller_.IsSeekRequested()) {
+            video_drained_serial_.store(last_seek_serial, std::memory_order_release);
+          }
+        }
+        packet_cache_.Wait(40);
+        continue;
+      }
+      if (video_disabled) {
+        video_disabled = false;
+        const int current_serial = seek_serial_.load(std::memory_order_acquire);
+        if (current_serial != last_seek_serial && !playback_controller_.IsSeekRequested()) {
+          last_seek_serial = current_serial;
+          video_drained_serial_.store(video_dead ? last_seek_serial : -1, std::memory_order_release);
+        }
+        video_decoder_->Flush();
+        video_decoder_->SetSkipLevel(0);
+        generation = ++video_generation_;
+        ready_frames_.Clear();
+        synthetic_pts = -1.0;
+        replay_until_pts = -1.0;
+        last_output_pts = -1.0;
+        late_since = 0;
+        video_lag = 0;
+        late_streak = 0;
+        ontime_streak = 0;
+        if (!video_dead && !playback_controller_.IsPaused() &&
+            !seeking_.load(std::memory_order_acquire) && !playback_controller_.IsSeekRequested()) {
+          recovery_target = audio_clock_.GetClock();
+          video_recovering_.store(true, std::memory_order_release);
+          finding_key = true;
+          wait_keyframe = true;
+        } else {
+          video_recovering_.store(false, std::memory_order_release);
+          finding_key = false;
+          wait_keyframe = true;
+        }
+      }
+
       // 暂停时休眠（但仍响应 seek）
       if (playback_controller_.IsPaused() &&
           !seeking_.load() && !playback_controller_.IsSeekRequested()) {
@@ -620,7 +705,8 @@ private:
       AVPacket *pkt = nullptr;
       int packet_serial = 0;
       if (!packet_cache_.Pop(true, pkt, packet_serial, [this] {
-            return !is_running_.load() || playback_controller_.IsSeekRequested();
+            return !is_running_.load() || playback_controller_.IsSeekRequested() ||
+                   (has_audio_ && !video_output_enabled_.load(std::memory_order_acquire));
           }))
         continue;
 
@@ -821,7 +907,8 @@ private:
       audio_waiting_.store(false, std::memory_order_release);
       while (buffer_hold_.load(std::memory_order_acquire) && !cancelled())
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      if (!has_video_ && !cancelled()) completeSeek(last_seek_serial);
+      if ((!has_video_ || !video_output_enabled_.load(std::memory_order_acquire)) && !cancelled())
+        completeSeek(last_seek_serial);
       while (playback_controller_.IsPaused() && !cancelled()) {
         audio_out.Pause(true);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1011,15 +1098,16 @@ private:
       int frame_serial = 0;
       uint64_t frame_generation = 0;
       if (!ready_frames_.Pop(frame, true, 20, &frame_serial, &frame_generation)) {
+        const bool video_active = has_video_ && (!has_audio_ || video_output_enabled_.load(std::memory_order_acquire));
         video_output_serial_.store(-1, std::memory_order_release);
-        video_waiting_.store(buffer_video_ && !video_recovering_.load() && !eof_reached_.load() &&
+        video_waiting_.store(buffer_video_ && video_active && !video_recovering_.load() && !eof_reached_.load() &&
             !seeking_.load() && !playback_controller_.IsSeekRequested() &&
             video_drained_serial_.load() != seek_serial_.load() &&
             packet_cache_.Empty(true), std::memory_order_release);
         const int eof_serial = seek_serial_.load(std::memory_order_acquire);
         // 解复用到达 EOF 且解码器已排空，才算真正播放完毕
         if (eof_reached_.load(std::memory_order_acquire) &&
-            (!has_video_ || video_drained_serial_.load(std::memory_order_acquire) == seek_serial_.load()) &&
+            (!video_active || video_drained_serial_.load(std::memory_order_acquire) == seek_serial_.load()) &&
             (!has_audio_ || audio_drained_serial_.load(std::memory_order_acquire) == seek_serial_.load()) &&
             !playback_controller_.IsSeekRequested() &&
             ready_frames_.Size() == 0) {
@@ -1193,6 +1281,7 @@ private:
   double duration_ = 0;
   int video_width_ = 0, video_height_ = 0;
   bool has_video_ = false, has_audio_ = false, buffer_video_ = false;
+  bool workers_started_ = false;
   PacketCache::Config active_cache_config_;
   PacketCache packet_cache_;
   bool initial_network_buffer_pending_ = false;
@@ -1209,6 +1298,7 @@ private:
   FrameQueue ready_frames_;
   std::atomic<uint64_t> video_generation_{0}, callback_drops_{0}, present_drops_{0}, render_drops_{0};
   std::atomic<bool> video_recovering_{false};
+  std::atomic<bool> video_output_enabled_{true};
   uint64_t pending_generation_ = 0;
   Clock audio_clock_;
   std::mutex clock_update_mutex_;

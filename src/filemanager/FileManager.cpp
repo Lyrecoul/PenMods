@@ -476,6 +476,7 @@ bool FileManager::getOrderReversed() const { return mOrderReversed; }
 void FileManager::setOrder(int order) {
     if (mOrder != order) {
         mOrder                 = order;
+        mCfg                   = Config::getInstance().read(mClassName);
         mCfg["order"]["basic"] = order;
         WRITE_CFG;
         emit orderChanged();
@@ -485,6 +486,7 @@ void FileManager::setOrder(int order) {
 void FileManager::setOrderReversed(bool val) {
     if (mOrderReversed != val) {
         mOrderReversed            = val;
+        mCfg                      = Config::getInstance().read(mClassName);
         mCfg["order"]["reversed"] = val;
         WRITE_CFG;
         emit orderReversedChanged();
@@ -683,6 +685,7 @@ bool FileManager::getHidePairedLyrics() const { return mHidePairedLyrics; }
 void FileManager::setHidePairedLyrics(bool val) {
     if (mHidePairedLyrics != val) {
         mHidePairedLyrics          = val;
+        mCfg                       = Config::getInstance().read(mClassName);
         mCfg["hide_paired_lyrics"] = val;
         WRITE_CFG;
         emit hidePairedLyricsChanged();
@@ -694,6 +697,7 @@ bool FileManager::getShowHiddenFiles() const { return mShowHiddenFiles; }
 void FileManager::setShowHiddenFiles(bool val) {
     if (mShowHiddenFiles != val) {
         mShowHiddenFiles          = val;
+        mCfg                      = Config::getInstance().read(mClassName);
         mCfg["show_hidden_files"] = val;
         WRITE_CFG;
         emit showHiddenFilesChanged();

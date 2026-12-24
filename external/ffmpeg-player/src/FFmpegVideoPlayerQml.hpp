@@ -120,6 +120,7 @@ class VideoPlayer : public QQuickItem {
   Q_PROPERTY(int videoWidth READ videoWidth NOTIFY videoSizeChanged)
   Q_PROPERTY(int videoHeight READ videoHeight NOTIFY videoSizeChanged)
   Q_PROPERTY(bool downsamplingEnabled READ downsamplingEnabled WRITE setDownsamplingEnabled NOTIFY downsamplingEnabledChanged)
+  Q_PROPERTY(bool videoOutputEnabled READ videoOutputEnabled WRITE setVideoOutputEnabled NOTIFY videoOutputEnabledChanged)
   Q_PROPERTY(
       FillMode fillMode READ fillMode WRITE setFillMode NOTIFY fillModeChanged)
   Q_PROPERTY(
@@ -283,6 +284,7 @@ public:
   int videoWidth() const { return video_width_; }
   int videoHeight() const { return video_height_; }
   bool downsamplingEnabled() const { return downsampling_enabled_; }
+  bool videoOutputEnabled() const { return video_output_enabled_; }
   FillMode fillMode() const { return fill_mode_; }
   int rotation() const { return rotation_angle_; }
   bool hasVideo() const { return has_video_; }
@@ -306,6 +308,17 @@ public slots:
     downsampling_enabled_ = enabled;
     emit downsamplingEnabledChanged();
     update(); // Also switches the current material when playback is paused.
+  }
+
+  void setVideoOutputEnabled(bool enabled) {
+    if (video_output_enabled_ == enabled)
+      return;
+    video_output_enabled_ = enabled;
+    if (playback_)
+      playback_->setVideoOutputEnabled(enabled);
+    syncItemContents();
+    syncSubtitles();
+    emit videoOutputEnabledChanged();
   }
 
   void setProgressBarEnabled(bool enabled) {
@@ -626,6 +639,7 @@ signals:
   void progressBarPositionChanged();
   void videoSizeChanged();
   void downsamplingEnabledChanged();
+  void videoOutputEnabledChanged();
   void fillModeChanged();
   void rotationChanged();
   void mediaStatusChanged();
@@ -729,11 +743,12 @@ private:
     const auto stats = playback_->packet_cache_.Get(pos);
     const double target = playback_->active_cache_config_.network && playback_->active_cache_config_.enabled
         ? playback_->active_cache_config_.networkSeconds : BufferingStats::LocalTargetSeconds;
+    const bool trackVideo = buffer_video_ && (!has_audio_ || video_output_enabled_);
     const auto handed = playback_->buffer_stats_.Get(pos, target, duration_);
     const double videoEnd = std::max(stats.videoEnd, handed.videoEnd);
     const double audioEnd = std::max(stats.audioEnd, handed.audioEnd);
-    double end = buffer_video_ && has_audio_ ? std::min(videoEnd, audioEnd)
-               : buffer_video_ ? videoEnd : has_audio_ ? audioEnd : pos;
+    double end = trackVideo && has_audio_ ? std::min(videoEnd, audioEnd)
+               : trackVideo ? videoEnd : has_audio_ ? audioEnd : pos;
     if (duration_ > 0) end = std::min(duration_, end);
     end = std::max(pos, end);
     const double seconds = end - pos;
@@ -753,7 +768,7 @@ private:
     // 缺包需持续 150ms；解码慢、正常帧间隔以及片尾排空不作为网络缓冲。
     const bool eof = playback_->eof_reached_.load(std::memory_order_acquire);
     const bool waiting = playback_->read_waiting_.load(std::memory_order_acquire) &&
-        ((has_audio_ && playback_->audio_waiting_.load()) || (buffer_video_ && playback_->video_waiting_.load()));
+        ((has_audio_ && playback_->audio_waiting_.load()) || (trackVideo && playback_->video_waiting_.load()));
     const bool canWait = state_ == PlayingState && !seeking() && !eof;
     if (canWait && waiting) {
       if (starvation_since_ == 0) starvation_since_ = now;
@@ -770,7 +785,7 @@ private:
     }
 
     if (playback_->buffer_hold_.load()) {
-      const bool videoReady = !buffer_video_ || (has_audio_ && playback_->video_recovering_.load()) ||
+      const bool videoReady = !trackVideo || (has_audio_ && playback_->video_recovering_.load()) ||
           playback_->video_output_serial_.load() == playback_->seek_serial_.load() ||
           playback_->video_drained_serial_.load() == playback_->seek_serial_.load();
       const bool audioReady = !has_audio_ || playback_->audio_output_serial_.load() == playback_->seek_serial_.load() ||
@@ -791,6 +806,21 @@ private:
     // QML 信号处理器可以停止或更换媒体，后续通知不能泄漏到新会话。
     if (!guard || session != session_id_.load()) return;
     if (statsChanged) emit bufferStatsChanged();
+  }
+
+  void syncItemContents() {
+    const bool keepContents = video_output_enabled_ || !has_audio_;
+    if (flags().testFlag(ItemHasContents) != keepContents)
+      setFlag(ItemHasContents, keepContents);
+    if (!keepContents) {
+      // Clearing ItemHasContents tells the scene graph to delete the paint node
+      // (textures + held AVFrames) on the next sync even if an ancestor hides us.
+      clear_node_.store(true, std::memory_order_release);
+      if (auto *win = window())
+        win->update();
+    } else {
+      update();
+    }
   }
 
   void syncProgressBar() {
@@ -839,6 +869,7 @@ private:
   void syncSubtitles() {
     if (!subtitle_overlay_) return;
     const bool active = subtitles_enabled_ && subtitle_document_ && isVisible() && window() &&
+                        (!has_audio_ || video_output_enabled_) &&
                         (state_ == PlayingState || state_ == PausedState);
     if (subtitle_document_ && subtitle_default_font_.isEmpty()) subtitle_default_font_ = subtitles::defaultFont();
     const QString font = subtitle_font_file_.isEmpty() ? subtitle_default_font_ :
@@ -998,6 +1029,8 @@ private:
     video_decoder_name_.clear();
     hardware_decoding_ = false;
     clear_node_.store(true, std::memory_order_release);
+    if (!flags().testFlag(ItemHasContents))
+      setFlag(ItemHasContents, true);
     update();
 
     // QML handlers may immediately open another source or destroy this item.
@@ -1096,6 +1129,7 @@ private:
     callbacks.frameReady = [this, id] {
       if (id != session_id_.load() || !playback_) return;
       playback_->update_posted_.store(false, std::memory_order_release);
+      if (!video_output_enabled_ && has_audio_) return;
       update();
     };
     callbacks.error = [this, id](const QString &message) {
@@ -1135,6 +1169,7 @@ private:
     playback->validation_audio_device = validation_audio_device;
 #endif
     playback_ = playback;
+    playback_->setVideoOutputEnabled(video_output_enabled_);
     download_rate_.Reset(monotonicSeconds());
     playback->open(inputPath(source_), inputPath(audio_source_), headers);
     const QPointer<VideoPlayer> guard(this);
@@ -1151,6 +1186,7 @@ private:
     duration_ = playback->duration_;
     has_video_ = playback->has_video_;
     has_audio_ = playback->has_audio_;
+    syncItemContents();
     buffer_video_ = playback->buffer_video_;
     video_width_ = playback->video_width_;
     video_height_ = playback->video_height_;
@@ -1177,6 +1213,7 @@ private:
   std::atomic<uint64_t> session_id_{0};
   std::atomic<double> playback_rate_{1.0};
   bool downsampling_enabled_ = true;
+  bool video_output_enabled_ = true;
   QUrl subtitle_source_, subtitle_font_file_;
   bool subtitles_enabled_ = true, subtitle_loading_ = false;
   qreal subtitle_delay_ = 0, subtitle_font_scale_ = 1;

@@ -4,8 +4,8 @@
 （面向 RK3326 / AArch64 / Qt 5.15 的 QML 视频播放器插件），用来给 PenMods 提供
 「画在 Qt 场景图里」的视频播放能力（跟随左右手旋转、画面内控件、ASS/LRC 字幕）。
 
-- 上游版本: **v1.0.6**（commit `9ffe988`，tag `v1.0.6`），包含异步关闭、视频帧后台释放和字幕像素对齐修复。
-- 同步状态: `src/`、`examples/`、`patches/` 与 `CHANGELOG.md` 已与上游 **v1.0.6** 同步，保留 PenMods 构建适配、README 集成说明与设备库。
+- 上游版本: **v1.0.7**（commit `e6bfb92`，tag `v1.0.7`），新增 `videoOutputEnabled` 支持仅音频后台播放。
+- 同步状态: `src/`、`examples/`、`patches/` 与 `CHANGELOG.md` 已与上游 **v1.0.7**（`ce30498` / `e6bfb92`）同步，保留 PenMods 构建适配、README 集成说明与设备库。
 - 许可: **GPL-3.0**（与 PenMods 的 GPL-3.0-only 兼容）
 - 可行性分析、设备实测与坑位记录: [`doc/FFMPEG_PLAYER_ANALYSIS.md`](../../doc/FFMPEG_PLAYER_ANALYSIS.md)
 
@@ -80,9 +80,24 @@ QML 接口、示例、FFmpeg 补丁、依赖及设备库均未变化，PenMods �
 关闭诊断默认关闭，设置 `FFPLAYER_SHUTDOWN_TRACE=1` 可启用耗时日志；只有显式定义
 `FFPLAYER_SHUTDOWN_DIAGNOSTICS` 的诊断构建才安装应用事件探针并写入 `/tmp/ffplayer-shutdown.log`。
 
+## 上游 v1.0.7 相对 v1.0.6 的改动
+
+完整变更：[v1.0.6...v1.0.7](https://github.com/Haikure/ffmpeg-player/compare/v1.0.6...v1.0.7)。
+
+| 上游 commit | 内容 | 对 PenMods 的影响 |
+|---|---|---|
+| `ce30498` feat(player): add videoOutputEnabled for audio-only playback | 新增 `VideoPlayer.videoOutputEnabled`、`PacketCache::DiscardVideoUpTo()`/`Wake()` 与 `PlaybackSession` 仅音频播放路径，并修复异步打开阶段的 `has_audio_` 数据竞争 | `ExternalPlayerEmbedded.qml` 绑定 `videoOutputEnabled: !backgroundMode && !scanSuspended`，实现后台听视频与扫描挂起时的低开销音频播放；同步后须全量重编插件 |
+| `e6bfb92` chore(release): release v1.0.7 | 更新 v1.0.7 发布日志 | PenMods vendor 文档与 `CHANGELOG.md` 同步到 v1.0.7 |
+
+- `src/FFmpegVideoPlayerQml.hpp`：新增 `VideoPlayer.videoOutputEnabled`（默认 `true`）；关闭且存在音轨时清除 `ItemHasContents` 以释放场景图纹理与持有的 `AVFrame`、停用字幕叠加与 `frameReady` 重绘，并在缓冲统计与 `buffer_hold_` 判定中跳过视频轨。
+- `src/PacketCache.hpp`：新增 `DiscardVideoUpTo()`、`Wake()`、`Wait(timeoutMs)`，并在 `Push()` 触及容量上限由 `false` 变为 `true` 时广播 `changed_.notify_all()`，避免仅音频播放期间视频包背压阻塞音频。
+- `src/PlaybackSession.hpp`：新增 `video_output_enabled_`、`workers_started_` 与 `setVideoOutputEnabled()`；关闭视频输出时冲洗视频解码器并按音频时钟丢弃未读视频包，seek 完成判定与 EOF 排空不阻塞在视频轨；恢复视频输出默认等待下一关键帧以保持音频连续（调用方也可立即 `seek(position)` 换取瞬间出画）。`workers_started_` 避免异步打开阶段并发读取 `has_audio_` 的数据竞争。
+
+本次未改动 FFmpeg 补丁、依赖或设备库，PenMods 的 `network_revision` 保持 `10`（与上游 `12` 一致地未新增补丁）；同步 `src/` 后仍必须全量重编插件（`VideoPlayer` 对象布局有变化）。
+
 ## 与上游的差异
 
-以下差异以上游 **v1.0.6** 的独立工程为参照。
+以下差异以上游 **v1.0.7** 的独立工程为参照。
 `xmake.lua` 仍保留 PenMods 的集成适配，与上游独立工程的版本不同：
 
 | 改动 | 原因 |
@@ -98,7 +113,7 @@ QML 接口、示例、FFmpeg 补丁、依赖及设备库均未变化，PenMods �
 
 双方现在都使用 `ffplayer-openssl3 3.5.6`，相对原发布基线的版本调整已随 v1.0.2 进入上游，不再属于当前差异。
 
-当前 `src/` 与 `examples/` 已与上游 v1.0.6 同步。此前保留的 v1.0.3 过滤适配包括：
+当前 `src/` 与 `examples/` 已与上游 v1.0.7 同步。此前保留的 v1.0.3 过滤适配包括：
 
 - `VideoRenderNode.hpp`：原有自适应缩小采样，以及缩放时的独立单次采样材质、纹理过滤切换与 CPU 暂停帧保留。
 - `FFmpegVideoPlayerQml.hpp`：默认开启的 `downsamplingEnabled` 与继承属性 `smooth` 的更新通知。

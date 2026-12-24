@@ -125,6 +125,7 @@ VideoPlayer {
 | `position` / `duration` | 秒；未知时长为 0 |
 | `videoDecoder` / `hardwareDecoding` | 当前解码器及硬解状态 |
 | `downsamplingEnabled` | 默认 true；关闭后使用独立的单次采样着色器，暂停时立即生效 |
+| `videoOutputEnabled` | 默认 `true`；对有音轨媒体设为 `false` 时跳过视频解码、释放场景图节点并停用字幕绘制，仅保持音频连续播放（纯视频媒体忽略该开关） |
 | `smooth` | 继承自 QQuickItem，独立控制线性／最近邻纹理采样，不受 `downsamplingEnabled` 限制 |
 
 不要使用播放状态的数字值；用 `VideoPlayer.PlayingState` 等枚举。错误通过 `errorOccurred` 通知，媒体结束通过 `endOfMedia` 通知。

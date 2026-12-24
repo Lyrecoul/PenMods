@@ -115,6 +115,9 @@ public:
 
     Q_INVOKABLE void executeFile(const QString& fileName);
 
+    // Natural language comparison function for semantic sorting
+    static bool naturalCompare(const QString& a, const QString& b);
+
 signals:
 
     void currentTitleChanged();
@@ -157,9 +160,6 @@ private:
         IsExecutable,
         IsSymLink
     };
-
-    // Natural language comparison function for semantic sorting
-    static bool naturalCompare(const QString& a, const QString& b);
 
     std::string mClassName{"fm"};
     json        mCfg;

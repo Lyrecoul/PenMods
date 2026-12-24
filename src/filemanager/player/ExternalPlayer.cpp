@@ -12,7 +12,9 @@
 
 #include "common/Event.h"
 #include "common/Utils.h"
+#include "mod/Config.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -20,9 +22,11 @@
 #include <QLocalSocket>
 #include <QProcess>
 #include <QQmlContext>
+#include <QRandomGenerator>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QUrl>
+#include <algorithm>
 #include <cmath>
 
 namespace mod::filemanager {
@@ -32,6 +36,99 @@ namespace {
 // 内嵌 FFmpeg 播放器（QML 插件）部署目录，存在时由它接管视频播放，
 // 不再拉起独立的 mpv（进程内播放能跟随左右手旋转、支持画面内控件与字幕）。
 const char* EmbeddedPlayerDirectory = "/userdata/PenMods/qml/FFmpegPlayer";
+
+// 与 FileManager.cpp 保持一致的自然排序标志位
+constexpr int kNaturalSortFlag = 0x10000;
+
+QString normalizePlayMode(const QString& mode) {
+    if (mode == QLatin1String("order") || mode == QLatin1String("random") || mode == QLatin1String("loop")) {
+        return mode;
+    }
+    return QStringLiteral("once");
+}
+
+bool isVideoFileInfo(const QFileInfo& info) {
+    if (!info.isFile()) return false;
+    const QString ext = info.suffix().toLower();
+    return ext == QLatin1String("avi") || ext == QLatin1String("mp4") || ext == QLatin1String("mov")
+        || ext == QLatin1String("flv") || ext == QLatin1String("mkv") || ext == QLatin1String("webm");
+}
+
+QStringList listDirectoryVideos(const QString& currentFilePath) {
+    if (currentFilePath.isEmpty()) return {};
+    const QFileInfo currentInfo(currentFilePath);
+    const QDir      dir = currentInfo.absoluteDir();
+    if (!dir.exists()) return {};
+
+    auto&      fm           = FileManager::getInstance();
+    const bool rootMode     = fm.getRootMode();
+    const bool showHidden   = fm.getShowHiddenFiles();
+    const int  order        = fm.getOrder();
+    const bool useNatural   = (order & kNaturalSortFlag) != 0;
+    const bool isReversed   = fm.getOrderReversed() || (order & QDir::Reversed);
+
+    QDir::Filters flags = QDir::Files | QDir::NoDotAndDotDot;
+    if (rootMode) flags |= QDir::System | QDir::Hidden;
+    if (showHidden || currentInfo.fileName().startsWith('.')) flags |= QDir::Hidden;
+
+    QDir::SortFlags sortFlags = QDir::NoSort;
+    if (!useNatural) {
+        sortFlags = static_cast<QDir::SortFlags>(order | QDir::IgnoreCase);
+        if (isReversed) sortFlags |= QDir::Reversed;
+    }
+
+    QFileInfoList entries = dir.entryInfoList(flags, sortFlags);
+    QFileInfoList videos;
+    videos.reserve(entries.size());
+    const QString currentAbs = currentInfo.absoluteFilePath();
+    for (const auto& entry : entries) {
+        if (!isVideoFileInfo(entry)) continue;
+        if (!rootMode && !showHidden && entry.fileName().startsWith('.') && entry.absoluteFilePath() != currentAbs) {
+            continue;
+        }
+        videos.append(entry);
+    }
+
+    if (useNatural && videos.size() > 1) {
+        const bool sortByTime = (order & QDir::Time) != 0;
+        const bool sortBySize = (order & QDir::Size) != 0;
+        std::sort(
+            videos.begin(),
+            videos.end(),
+            [isReversed, sortByTime, sortBySize](const QFileInfo& a, const QFileInfo& b) {
+                if (a.isSymLink() && !b.isSymLink()) return false;
+                if (!a.isSymLink() && b.isSymLink()) return true;
+
+                auto compareLogic = [&](const QFileInfo& fa, const QFileInfo& fb) -> bool {
+                    const QString nameA = fa.fileName();
+                    const QString nameB = fb.fileName();
+                    if (!nameA.isEmpty() && !nameB.isEmpty()) {
+                        const QChar cA = nameA.front();
+                        const QChar cB = nameB.front();
+                        if (!cA.isDigit() && !cB.isDigit() && cA.toLower() != cB.toLower()) {
+                            return cA.toLower() < cB.toLower();
+                        }
+                    }
+                    if (nameA == nameB) {
+                        if (sortByTime) return fa.lastModified() < fb.lastModified();
+                        if (sortBySize) return fa.size() < fb.size();
+                        return fa.absoluteFilePath() < fb.absoluteFilePath();
+                    }
+                    return FileManager::naturalCompare(nameA, nameB);
+                };
+
+                return isReversed ? compareLogic(b, a) : compareLogic(a, b);
+            }
+        );
+    }
+
+    QStringList paths;
+    paths.reserve(videos.size());
+    for (const auto& video : videos) {
+        paths.append(video.absoluteFilePath());
+    }
+    return paths;
+}
 
 // 左右手模式只在主程序的 QML 层做 180° 旋转, mpv 作为独立进程拿不到这个信息.
 bool isLeftHandMode() {
@@ -135,6 +232,10 @@ private:
 } // namespace
 
 ExternalPlayer::ExternalPlayer() {
+    const auto cfg = Config::getInstance().read("fm");
+    if (cfg.is_object() && cfg.contains("video_play_mode") && cfg["video_play_mode"].is_string()) {
+        mPlayMode = normalizePlayMode(QString::fromStdString(cfg["video_play_mode"].get<std::string>()));
+    }
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         context->setContextProperty("externalPlayer", this);
     });
@@ -146,6 +247,26 @@ bool ExternalPlayer::hasEmbeddedPlayer() const {
         && QFileInfo(moduleDirectory.filePath("qmldir")).isFile();
 }
 
+void ExternalPlayer::setPlayMode(const QString& mode) {
+    const QString normalized = normalizePlayMode(mode);
+    if (mPlayMode == normalized) return;
+    mPlayMode              = normalized;
+    auto cfg               = Config::getInstance().read("fm");
+    cfg["video_play_mode"] = mPlayMode.toStdString();
+    Config::getInstance().write("fm", std::move(cfg));
+    emit playModeChanged();
+}
+
+void ExternalPlayer::updateDirectoryVideoCount(int count) {
+    if (mDirectoryVideoCount == count) return;
+    mDirectoryVideoCount = count;
+    emit directoryInfoChanged();
+}
+
+void ExternalPlayer::refreshDirectoryInfo() {
+    updateDirectoryVideoCount(listDirectoryVideos(mOpeningFilePath).size());
+}
+
 void ExternalPlayer::open(const QString& fileName, bool resume) {
     emit mediaAboutToChange();
     mOpeningFilePath = FileManager::getInstance().getCurrentPath().absoluteFilePath(fileName);
@@ -153,8 +274,68 @@ void ExternalPlayer::open(const QString& fileName, bool resume) {
     auto& progress   = PlaybackProgress::getInstance();
     mResumePosition  = resume ? progress.position(mProgressMedia) : 0;
     if (!resume) progress.forget(mProgressMedia);
+    updateDirectoryVideoCount(listDirectoryVideos(mOpeningFilePath).size());
     emit mediaChanged();
     if (!hasEmbeddedPlayer()) fallbackToMpv();
+    emit openOverlayRequested();
+}
+
+bool ExternalPlayer::advanceForEndOfMedia() {
+    if (mOpeningFilePath.isEmpty() || mPlayMode == QLatin1String("once")) return false;
+
+    if (mPlayMode == QLatin1String("loop")) {
+        if (!QFileInfo::exists(mOpeningFilePath)) return false;
+        mResumePosition = 0;
+        PlaybackProgress::getInstance().forget(mProgressMedia);
+        return true;
+    }
+
+    const QStringList videos = listDirectoryVideos(mOpeningFilePath);
+    updateDirectoryVideoCount(videos.size());
+    if (videos.isEmpty()) return false;
+
+    const QFileInfo currentInfo(mOpeningFilePath);
+    const QString   currentAbs   = currentInfo.absoluteFilePath();
+    const QString   currentCanon = currentInfo.canonicalFilePath();
+    int             currentIndex = videos.indexOf(currentAbs);
+    if (currentIndex < 0 && !currentCanon.isEmpty()) {
+        for (int i = 0; i < videos.size(); ++i) {
+            if (QFileInfo(videos.at(i)).canonicalFilePath() == currentCanon) {
+                currentIndex = i;
+                break;
+            }
+        }
+    }
+
+    int nextIndex = 0;
+    if (mPlayMode == QLatin1String("order")) {
+        nextIndex = currentIndex >= 0 ? (currentIndex + 1) % videos.size() : 0;
+    } else if (mPlayMode == QLatin1String("random")) {
+        if (videos.size() == 1) {
+            nextIndex = 0;
+        } else if (currentIndex >= 0) {
+            int pick = QRandomGenerator::global()->bounded(videos.size() - 1);
+            if (pick >= currentIndex) ++pick;
+            nextIndex = pick;
+        } else {
+            nextIndex = QRandomGenerator::global()->bounded(videos.size());
+        }
+    } else {
+        return false;
+    }
+
+    const QString nextPath = videos.at(nextIndex);
+    PlaybackProgress::getInstance().forget(mProgressMedia);
+    mResumePosition = 0;
+
+    if (nextPath == currentAbs) {
+        return true;
+    }
+
+    mOpeningFilePath = nextPath;
+    mProgressMedia   = PlaybackProgress::MediaFile::identify(mOpeningFilePath);
+    emit mediaChanged();
+    return true;
 }
 
 bool ExternalPlayer::fallbackToMpv() {
@@ -185,6 +366,11 @@ QString ExternalPlayer::getOpeningPath() {
 }
 
 QString ExternalPlayer::getTitle() { return QFileInfo(mOpeningFilePath).completeBaseName(); }
+
+QString ExternalPlayer::getCurrentDirectory() const {
+    if (mOpeningFilePath.isEmpty()) return {};
+    return QFileInfo(mOpeningFilePath).absolutePath();
+}
 
 void ExternalPlayer::saveProgress(qint64 position, qint64 duration) {
     PlaybackProgress::getInstance().save(mProgressMedia, position, duration);

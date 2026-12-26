@@ -239,6 +239,30 @@ Rules that cost a debugging session:
   step 1 — that symlink is the only way `/usr/share/fonts` becomes reachable on a stock unit, so without it the
   renderer silently loses CJK.
 
+### Optional zram Swap
+
+`src/helper/ZramSwap` (QML `zramSwap`) is an opt-in compressed RAM swap for tight-memory units;
+see `doc/ZRAM_SWAP.md` for measurements and verification. Default off (`zram.enabled` in
+`config.json`, `zram.size_mb` 192 clamped 64..512) because compressed pages still occupy RAM and
+the tested YDP02X only has ~180 MB `MemAvailable` at idle.
+
+- Toggling writes/removes `/etc/init.d/S23PenModsZram` (atomic `QSaveFile`, rootfs-remount retry
+  like `BluetoothStorage`) and applies at runtime on a 1-thread pool, so the UI thread never waits
+  on `mkswap`/`swapoff`. Failure rolls the persisted preference back (unless a newer toggle already
+  superseded it).
+- Kernel ABI: zram priority is `SWAP_FLAG_PREFER` (0x8000) with the priority in the **low 15 bits**
+  (`SWAP_FLAG_PRIO_MASK`); the priority is *not* shifted left 16, or `swapon(2)` returns `EINVAL`.
+  Runtime enable uses glibc `swapon("/dev/zram0", 0x8000 | 100)`; fallback is a plain `swapon`
+  followed by swapping the eMMC swap off/on so zram gets the less-negative priority.
+- Boot script runs after S21 (which enabled the eMMC swap while still empty): it swaps the eMMC
+  swap off, adds zram, then re-adds eMMC, leaving zram at priority -1 and eMMC at -2. `stop` is a
+  no-op; a reboot releases the device. The script is idempotent (skips when `/dev/zram0` is active).
+- Startup reconciliation (`beforeUiInitialization`) syncs the script with config and only applies
+  at runtime when the active swap disagrees. Missing `/dev/zram0`, non-root, or `PL_QEMU` makes
+  `supported` false and disables the QML switch.
+- `scripts/check_zram_swap.py` (run in CI) unpacks `qrc_qml.h` to verify the switch is in the
+  系统微调 page, checks the config defaults/ABI, and executes the boot script against a fake root.
+
 ### MathJax Formula Rendering Service
 
 `mathjax-server/` is the local service that renders LaTeX to PNG for the AI assistant (Node + MathJax 3 +

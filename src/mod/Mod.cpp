@@ -298,6 +298,7 @@ PEN_HOOK(bool, license_verify) { return true; }
 #include "helper/FontCache.h"
 #include "helper/NetworkSettings.h"
 #include "helper/ServiceManager.h"
+#include "helper/ZramSwap.h"
 
 #include "locker/Locker.h"
 
@@ -402,6 +403,7 @@ __attribute__((constructor)) static void BeforeMain() {
     INSTANCE(FontCache);
     INSTANCE(NetworkSettings);
     INSTANCE(ServiceManager);
+    INSTANCE(ZramSwap);
 
     // locker
     INSTANCE(Locker);

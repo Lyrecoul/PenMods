@@ -6,13 +6,15 @@
   "bin": "bundle.js",
   "scripts": {
     "start": "node index.js",
+    "build:worker": "esbuild worker.js --bundle --platform=node --format=cjs --target=node16 --external:typescript --outfile=worker.bundle.js",
     "build:js": "esbuild index.js --bundle --platform=node --outfile=bundle.js --external:typescript --external:@resvg/resvg-js",
-    "build": "npm run build:js && pkg . --targets node16-linux-arm64 --output dist/mathjax-server && rm -f bundle.js"
+    "build": "npm run build:worker && npm run build:js && pkg . --targets node16-linux-arm64 --output dist/mathjax-server && rm -f bundle.js worker.bundle.js"
   },
   "pkg": {
     "assets": [
       "node_modules/@resvg/resvg-js/**/*",
-      "node_modules/@resvg/resvg-js-linux-arm64-gnu/**/*"
+      "node_modules/@resvg/resvg-js-linux-arm64-gnu/**/*",
+      "worker.bundle.js"
     ]
   },
   "author": "",

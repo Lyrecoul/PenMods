@@ -295,6 +295,20 @@ in the OTA package** — the binary has to be shipped to users separately (the c
   node_modules/@resvg/resvg-js-linux-arm64-gnu`, and always start the freshly built binary once before pushing it
   to a device.
 
+- **MathJax conversion runs in a `worker_threads` pool** (default 2, `TEX_WORKERS=0..4`; 0 reverts to the old
+  in-process path), not on the event loop. Each worker holds its own MathJax engine (measured on device: service
+  RSS ~64 MB with 0 workers, ~97 MB idle / ~124 MB after a few batches with 1, ~131 MB idle / ~180 MB after heavy
+  use with 2 — each worker costs ~33 MB idle and up to ~50 MB under load; 3 workers gives no extra speed).
+  `worker.bundle.js` is built alongside `bundle.js`, embedded as a pkg asset, extracted to `os.tmpdir()` at
+  startup and started with `new Worker(path)` (a worker cannot be loaded straight from the pkg snapshot). A worker
+  only produces SVG strings + measured sizes; resvg rasterization and the `/render` response cache stay on the main
+  thread. Workers post `ready` only after two warm-up conversions (without that, the first 12-formula batch after a
+  cold start was ~1.9 s vs ~1.5 s with warm-up). If a worker crashes, hangs (`JOB_TIMEOUT_MS`) or cannot start
+  (`MAX_START_FAILURES`), its request falls back to an in-process MathJax engine and the pool is rebuilt/blocked;
+  `/health` additionally reports `texWorkers` (ready worker count). The whole service sets nice +5 (`MATHJAX_NICE`)
+  *before* requiring `@resvg/resvg-js` and spawning workers so its threads inherit the lower priority and the UI
+  wins on the 4×A35. `prepareWorkerScript()` in `index.js` still accepts a plain `worker.js` in non-pkg dev runs.
+
 ### Host Objects Used from PenMods QML
 
 | QML name | Host class | Notes |

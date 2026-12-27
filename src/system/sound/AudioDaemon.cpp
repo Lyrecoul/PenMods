@@ -166,6 +166,27 @@ void AudioDaemon::releaseFilePlayback() {
     release(AudioSource::FILE_PLAY);
 }
 
+bool AudioDaemon::acquirePlayback(const QString& owner) {
+    const QString key = owner.trimmed();
+    if (key.isEmpty()) return false;
+    if (mPlaybackOwners.contains(key)) return true;
+    mPlaybackOwners.insert(key);
+    acquire(AudioSource::FILE_PLAY);
+    return true;
+}
+
+bool AudioDaemon::releasePlayback(const QString& owner) {
+    const QString key = owner.trimmed();
+    if (key.isEmpty() || !mPlaybackOwners.remove(key)) return false;
+    release(AudioSource::FILE_PLAY);
+    return true;
+}
+
+bool AudioDaemon::hasPlayback(const QString& owner) const {
+    const QString key = owner.trimmed();
+    return !key.isEmpty() && mPlaybackOwners.contains(key);
+}
+
 // ========== 决策接口（供 detour 调用） ==========
 
 bool AudioDaemon::shouldOpenAudioOutput() {

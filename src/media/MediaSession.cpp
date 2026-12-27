@@ -11,6 +11,7 @@
 #include "common/Event.h"
 
 #include "plugin/PluginSDK.h"
+#include "system/sound/AudioDaemon.h"
 
 #include "Version.h"
 
@@ -292,6 +293,7 @@ void MediaSession::reset() {
     mMainLyric.clear();
     mTransLyric.clear();
     syncPositionTimer();
+    syncAudioWakeLock();
 
     emit titleChanged();
     emit artistChanged();
@@ -310,6 +312,17 @@ void MediaSession::syncPositionTimer() {
         }
     } else {
         mPositionTimer.stop();
+    }
+}
+
+void MediaSession::syncAudioWakeLock() {
+    static const QString kMediaSessionOwner = QStringLiteral("__media_session__");
+    const bool           wantLock           = mActive && mPlayState == Playing;
+    if (wantLock && !mHoldingAudioLock) {
+        mHoldingAudioLock = AudioDaemon::getInstance().acquirePlayback(kMediaSessionOwner);
+    } else if (!wantLock && mHoldingAudioLock) {
+        AudioDaemon::getInstance().releasePlayback(kMediaSessionOwner);
+        mHoldingAudioLock = false;
     }
 }
 
@@ -369,6 +382,7 @@ void MediaSession::closeSession() {
     info("Media session closed by '{}'.", mOwnerPluginId.toStdString());
     mActive = false;
     mOwnerPluginId.clear();
+    syncAudioWakeLock();
     reset();
     emit activeChanged();
 }
@@ -471,6 +485,7 @@ void MediaSession::setPlayState(PlayState value) {
     if (mPlayState == value) return;
     mPlayState = value;
     syncPositionTimer();
+    syncAudioWakeLock();
     emit playStateChanged();
 }
 

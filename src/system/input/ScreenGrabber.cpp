@@ -9,7 +9,9 @@
 #include "common/Event.h"
 
 #include <QByteArray>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QImage>
 #include <QImageWriter>
 #include <QQmlContext>
@@ -27,8 +29,9 @@ constexpr const char* kLog = "/tmp/penmods_shot.log";
 
 ScreenGrabber::ScreenGrabber() : Logger("ScreenGrabber") {
 
-    connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext*) {
+    connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         mView = &view;
+        context->setContextProperty("screenGrabber", this);
         info("宿主窗口已就绪 {}x{}", view.width(), view.height());
     });
 
@@ -60,61 +63,114 @@ void ScreenGrabber::tick() {
     grabNow();
 }
 
-QString ScreenGrabber::grabNow() {
+void ScreenGrabber::setLastError(const QString& error) {
+    if (mLastError == error) return;
+    mLastError = error;
+    emit lastErrorChanged();
+}
 
-    mBusy = true;
+void ScreenGrabber::setBusy(bool busy) {
+    if (mBusy == busy) return;
+    mBusy = busy;
+    emit busyChanged();
+}
+
+QString ScreenGrabber::captureFrame(const QString& targetPath, bool logToSentinelFile, QString& errorOut) {
+    setBusy(true);
     // maybe_unused：guard 的作用在**析构时**执行（每个 return 分支都会释放 mBusy），
     // 变量本身读不到，编译器会报 unused-variable。
-    [[maybe_unused]] auto guard = qScopeGuard([this] { mBusy = false; });
+    [[maybe_unused]] auto guard = qScopeGuard([this] { setBusy(false); });
 
-    auto logLine = [](const QString& s) {
+    auto logLine = [logToSentinelFile](const QString& s) {
+        if (!logToSentinelFile) return;
         QFile f(QString::fromUtf8(kLog));
         if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) f.write((s + '\n').toUtf8());
     };
 
     if (!mView) {
+        errorOut = QStringLiteral("no-view");
         logLine(QStringLiteral("err no-view"));
-        return QStringLiteral("no-view");
+        return QString();
     }
 
     // grabWindow 必须在 GUI 线程。正常情况下 QTimer 就在 GUI 线程，这里显式校验一次
     // —— 万一将来从别的线程调进来，静默失败会很难查。
     if (QThread::currentThread() != mView->thread()) {
+        errorOut = QStringLiteral("wrong-thread");
         logLine(QStringLiteral("err wrong-thread %1 vs %2")
                     .arg(quintptr(QThread::currentThread()), 0, 16)
                     .arg(quintptr(mView->thread()), 0, 16));
-        return QStringLiteral("wrong-thread");
+        return QString();
     }
 
     QImage img = mView->grabWindow();
     if (img.isNull()) {
+        errorOut = QStringLiteral("grab-null");
         logLine(QStringLiteral("err grab-null"));
-        return QStringLiteral("grab-null");
+        return QString();
     }
 
     // 设备上没有 PNG 编码器的话会写出 0 字节文件，症状和「抓图失败」一模一样，极易误判，
     // 所以先确认再保存。
     if (!QImageWriter::supportedImageFormats().contains(QByteArrayLiteral("png"))) {
+        errorOut = QStringLiteral("no-png-enc");
         logLine(QStringLiteral("err no-png-enc fmt=%1")
                     .arg(QString::fromLatin1(QImageWriter::supportedImageFormats().join(','))));
-        return QStringLiteral("no-png-enc");
+        return QString();
     }
 
-    const QString path = QStringLiteral("/tmp/penmods_shot-%1.png").arg(mSeq++);
-    if (!img.save(path, "PNG")) {
-        logLine(QStringLiteral("err save-fail %1").arg(path));
-        return QStringLiteral("save-fail");
+    const QFileInfo fi(targetPath);
+    if (!fi.dir().exists() && !fi.dir().mkpath(QStringLiteral("."))) {
+        errorOut = QStringLiteral("mkdir-fail");
+        logLine(QStringLiteral("err save-fail %1").arg(targetPath));
+        return QString();
+    }
+
+    if (!img.save(targetPath, "PNG")) {
+        errorOut = QStringLiteral("save-fail");
+        logLine(QStringLiteral("err save-fail %1").arg(targetPath));
+        return QString();
     }
 
     // exposed 只记录下来、不当门槛：本机实测抓图成功时 isExposed() 仍为 false
     // （Qt 在这个平台收不到 exposure 事件），拿它判断「能不能截」会永远截不到。
     logLine(QStringLiteral("ok %1 %2x%3 exposed=%4")
-                .arg(path)
+                .arg(targetPath)
                 .arg(img.width())
                 .arg(img.height())
                 .arg(mView->isExposed() ? 1 : 0));
-    info("已抓取 {}", path.toStdString());
-    return path;
+    errorOut.clear();
+    info("已抓取 {}", targetPath.toStdString());
+    return targetPath;
+}
+
+QString ScreenGrabber::grabNow() {
+    QString       error;
+    const QString path = QStringLiteral("/tmp/penmods_shot-%1.png").arg(mSeq++);
+    const QString out  = captureFrame(path, true, error);
+    setLastError(error);
+    if (out.isEmpty()) return error;
+    return out;
+}
+
+QString ScreenGrabber::grab(const QString& outputPath) {
+    QString       error;
+    const QString path = outputPath.trimmed().isEmpty()
+                             ? QStringLiteral("/tmp/penmods_grab-%1.png").arg(mGrabSeq++)
+                             : outputPath.trimmed();
+    const QString out = captureFrame(path, false, error);
+    setLastError(error);
+    if (out.isEmpty()) {
+        warn("grab failed ({}): {}", path.toStdString(), error.toStdString());
+        emit grabFailed(error);
+        return QString();
+    }
+    emit grabbed(out);
+    return out;
+}
+
+void ScreenGrabber::grabAsync(const QString& outputPath) {
+    QTimer::singleShot(0, this, [this, outputPath]() { grab(outputPath); });
 }
 
 } // namespace mod

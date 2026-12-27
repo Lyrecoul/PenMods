@@ -126,9 +126,11 @@ private:
     void reset();
     void closeSession();
     void syncPositionTimer();
+    void syncAudioWakeLock();
 
     bool    mActive{false};
     bool    mRevoking{false};
+    bool    mHoldingAudioLock{false};
     QString mOwnerPluginId;
 
     QString   mTitle;

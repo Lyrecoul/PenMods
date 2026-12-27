@@ -178,18 +178,26 @@ extern "C" void init_plugin_with_hook_api(PluginHookAPI* hook_api) {
 }
 ```
 
-### PluginHookAPI 接口
+### PluginHookAPI 接口（ABI v2）
 
-| 函数 | 说明 | 返回值 |
+| 函数 / 字段 | 说明 | 返回值 |
 |------|------|--------|
 | `querySymbol(name)` | 在主程序 `.symtab` 中查找符号地址 | 地址指针，失败返回 `nullptr` |
-| `hookFunction(target, detour, original)` | 用 Dobby 在 `target` 处安装 detour | `0` 成功，非 `0` 失败 |
+| `hookFunction(target, detour, original)` | 注册 Hook（v1 兼容入口） | `0` 成功，非 `0` 失败 |
+| `structSize` | 宿主填充 `sizeof(PluginHookAPI)`（v2） | 只读 |
+| `abiVersion` | 宿主填充 `PLUGIN_HOOK_ABI_VERSION`（当前为 `2`） | 只读 |
+| `hookFunctionEx(target, detour, original)` | 注册 Hook 并返回句柄（v2） | 非 `0` 句柄，失败返回 `0` |
+| `unhookFunction(handle)` | 按句柄撤销单个 Hook（v2） | `0` 成功，非 `0` 失败 |
+| `unhookByTarget(target, detour)` | 按 `(target, detour)` 撤销；`detour == NULL` 撤销当前插件在 `target` 上的全部 Hook（v2） | `0` 至少撤销了一条，非 `0` 未找到 |
 
-便利宏 `PLUGIN_SYM(sym)` 和 `PLUGIN_HOOK(target, detour, original)` 等价于直接调用上述函数，内部均检查 `g_hook_api` 非空。
+便利宏 `PLUGIN_SYM(sym)`、`PLUGIN_HOOK(target, detour, original)`、`PLUGIN_HOOK_EX(target, detour, original)`、`PLUGIN_UNHOOK(handle)`、`PLUGIN_UNHOOK_TARGET(target, detour)` 内部均检查 `g_hook_api`（v2 宏还会校验 `structSize` 和函数指针）。
 
 `querySymbol` 接受 C++ mangled name。可以用 `nm -D YoudaoDictPen` 或 IDA Pro（`binary/YoudaoDictPen.i64`）查找目标符号。常用符号见 `doc/PLUGIN_HOOK_DEV_GUIDE.md`。
 
-> **注意：** Hook 一旦安装无法卸载（Dobby 限制）。`destroy_plugin` 中不需要也无法移除 Hook。
+> **生命周期与多插件链式 Hook：**
+> - v2 在结构体末尾追加新字段，v1 的 `querySymbol` / `hookFunction` 偏移不变，旧插件无需重编即可兼容。
+> - 宿主为每个目标函数维护唯一的间接跳转入口和 Hook 调用链；多个插件同时 Hook 同一目标时，撤销任意插件不会破坏其它插件的调用链。
+> - 插件被禁用或卸载时，`PluginManager` 会先调用 `destroy_plugin()`，随后在 `dlclose` 之前自动撤销该插件注册的全部 Hook，避免悬空 detour 崩溃；重新启用插件时可经由同一入口再次安装 Hook。
 
 ---
 
@@ -219,6 +227,104 @@ Loader {
 插件 QML 文件中可以使用所有已注册的 context property，包括插件自己在 `attach_engine` 中注册的对象。
 
 **屏幕尺寸：** 目标设备屏幕为 320×170，QML 布局须适配此分辨率。优先使用 Youdao 原生 QML 组件而非标准 Qt Quick Controls。
+
+---
+
+## 宿主常用 QML API
+
+以下对象均由宿主注册在根上下文中，纯 QML 插件和带 `.so` 的插件均可直接使用。
+
+### 输入框 / 键盘（`inputPage`）
+
+宿主只维护并复用**一个** `YInputPage` 实例（关闭仅隐藏，下次打开自动清空并复位滚动位置），自动遵循用户在设置中选择的 `keyBoard.keyboardLayout`（`native` / `compact`），并自动保存/恢复 `keyBoard.inputPageShowing` 与 `keyBoard.autoSendScan`。
+
+```qml
+// 简单预填
+inputPage.open("初始文本")
+
+// 完整选项
+inputPage.open({
+    text: "默认值",
+    placeholder: "请输入内容", // 也兼容 title 字段
+    password: false,           // true 为单行密码输入并禁用换行
+    allowEmpty: false,         // true 允许空文本确认
+    onAccepted: function(text) { console.log("确认:", text) },
+    onDismissed: function() { console.log("取消") }
+})
+```
+
+| 成员 | 说明 |
+|---|---|
+| `showing`（只读） | 输入页当前是否打开 |
+| `open([prefill \| options])` | 打开共享输入框；`options` 支持 `text` / `placeholder` / `title` / `password` / `allowEmpty` / `onAccepted` / `onDismissed` |
+| `close()` | 主动关闭当前输入框（按取消处理并恢复 `autoSendScan`） |
+| `accepted(text)` | 确认输入信号 |
+| `dismissed()` | 返回 / 取消 / 被关闭信号 |
+
+若此前已有一个调用方打开了 `inputPage`，再次调用 `open()` 会先通知上一个调用方 `onDismissed` / `dismissed()` 再切到新请求，同时保留最初保存的 `autoSendScan` 状态。
+
+### Toast 提示（`toast`）
+
+旧信号 `qmlGlobal.showToast(msg, color)` 要求**必传两个参数**，少传参数会抛 `Insufficient arguments`；插件应改用 `toast` context property（任意线程安全，非 GUI 线程自动投递到主线程）：
+
+```qml
+toast.show("已保存")                // 使用默认主题色 #1A1B21
+toast.show("自定义颜色", "#3676B3") // 可传颜色名、hex 字符串或 QColor
+toast.info("提示信息")
+toast.success("操作成功")
+toast.warn("请注意")
+toast.error("操作失败")
+```
+
+### 截屏（`screenGrabber`）
+
+直接截取宿主 `QQuickView` 当前画面（逻辑分辨率 320×170，任何页面均可用，与调试哨兵 `/tmp/penmods_shot` 互不覆盖）：
+
+```qml
+var path = screenGrabber.grab()                   // 存至 /tmp/penmods_grab-<n>.png，失败返回 ""
+var path2 = screenGrabber.grab("/tmp/my_ui.png")  // 自动创建父目录
+screenGrabber.grabAsync("/tmp/my_ui.png")         // 异步抓取，结果通过信号返回
+```
+
+| 成员 | 说明 |
+|---|---|
+| `grab([outputPath])` | 同步抓取 PNG，成功返回路径，失败返回空串并设置 `lastError` |
+| `grabAsync([outputPath])` | 在下一轮事件循环抓取，通过 `grabbed(path)` / `grabFailed(reason)` 返回 |
+| `lastError`（只读） | 最近一次错误标识（如 `no-view` / `wrong-thread` / `grab-null` / `no-png-enc` / `mkdir-fail` / `save-fail`） |
+| `busy`（只读） | 是否正在抓取 |
+| `grabbed(path)` / `grabFailed(reason)` | 结果信号 |
+
+调试哨兵 `/tmp/penmods_shot` 通道继续保留，详见 `doc/SCREENSHOT_CHANNEL.md`。
+
+### 音频唤醒锁、自动休眠与蓝牙路由（`audioDaemon` / `mediaSession`）
+
+#### QML 侧按属主管理唤醒锁
+
+```qml
+audioDaemon.acquirePlayback("com.example.myplugin") // 幂等，返回 bool
+audioDaemon.hasPlayback("com.example.myplugin")
+audioDaemon.releasePlayback("com.example.myplugin")
+```
+
+- 同一 `owner` 重复调用 `acquirePlayback` 不会重复累加引用计数；`releasePlayback` 仅在当前 `owner` 持有时释放，防止跨插件误释放或计数下溢。
+- 插件被禁用/卸载时，`PluginManager` 会自动调用 `audioDaemon.releasePlayback(pluginId)`。
+- 已有 `acquireFilePlayback()` / `releaseFilePlayback()` 继续保留，兼容旧调用方。
+- 当插件通过 `mediaSession` 上报 `playState = MediaSession.Playing` 时，宿主会自动持有内部音频唤醒锁（`__media_session__`）；切换到 `Paused` / `Stopped` 或 `end()` 时自动释放。
+
+#### 外部进程文件锁协议（保证兼容）
+
+插件启动的外部播放器进程（如 `mpv`）可在 `audioDaemon.wakeLockDir`（默认为 `/tmp/audio_wakelocks`）下创建 `<name>.lock` 文件：
+
+- 文件内容写入持有者进程的 ASCII PID（例如 `echo $$ > /tmp/audio_wakelocks/com.example.myplugin.lock`）。
+- 保留名称 `TTS`、`MUSIC`、`FILE_PLAY`、`SYSTEM` 供宿主内部使用，插件请使用自己的插件 ID 作为前缀。
+- 宿主通过 `inotify` 监听创建/删除/移动事件（50ms 防抖），并每 15 秒扫描一次清理已退出 PID 对应的孤儿锁。
+- 进程退出或停止播放时删除对应 `.lock` 文件即可释放。
+
+#### 自动休眠 / 息屏与蓝牙路由恢复
+
+- `AudioDaemonState::PLAYING` 期间，是否抑制自动息屏、系统挂起与无操作自动关机取决于用户开启的 **`screenManager.intelSleepAudioLock`** 设置（未开启时允许息屏以支持锁屏听音）。
+- 音频输出路由切换（扬声器 / 模拟耳机 / USB 耳机 / 蓝牙）由 `VolumeGuard` 每 1 秒检测并发出 `volumeGuard.routeChanged` 信号；`AudioDaemon` 会自动执行 `ensureOutput` / `recoverOutput` 恢复宿主输出，亮屏后 `ScreenManager::onScreenOn` 也会延迟 300ms 触发一次恢复。
+- 如果外部子进程（如独立的 ALSA/BlueALSA 播放器）自己持有 PCM 句柄，可额外监听 `volumeGuard.routeChanged` 在路由切换后重开自己的输出设备。
 
 ---
 

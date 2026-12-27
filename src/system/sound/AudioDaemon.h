@@ -10,6 +10,7 @@
 #include "common/service/Singleton.h"
 #include "mod/Config.h"
 
+#include <QSet>
 #include <QSocketNotifier>
 #include <QTimer>
 
@@ -47,6 +48,7 @@ class AudioDaemon : public QObject, public Singleton<AudioDaemon>, private Logge
     Q_OBJECT
     Q_PROPERTY(int refCount READ refCount NOTIFY refCountChanged)
     Q_PROPERTY(AudioDaemonState daemonState READ state NOTIFY stateChanged)
+    Q_PROPERTY(QString wakeLockDir READ wakeLockDir CONSTANT)
 
 public:
     /// 获取音频输出引用。返回新的引用计数。
@@ -76,9 +78,17 @@ public:
     /// 时候底层设备已经失效但厂商状态仍认为打开的场合；没有活动音频时不做任何事。
     Q_INVOKABLE void recoverOutput(const QString& reason);
 
+    /// 外部进程文件唤醒锁目录（默认为 /tmp/audio_wakelocks）
+    QString wakeLockDir() const { return mWakeLockDir; }
+
     /// QML 视频等不经过宿主播放器的音频输出持有/释放。
     Q_INVOKABLE void acquireFilePlayback();
     Q_INVOKABLE void releaseFilePlayback();
+
+    /// 按属主幂等持有/释放音频播放引用（供插件使用，避免重复 acquire 或误释放其它插件的锁）。
+    Q_INVOKABLE bool acquirePlayback(const QString& owner);
+    Q_INVOKABLE bool releasePlayback(const QString& owner);
+    Q_INVOKABLE bool hasPlayback(const QString& owner) const;
 
     // --- hook 决策辅助接口 ---
     bool shouldOpenAudioOutput();
@@ -118,6 +128,7 @@ private:
     AudioDaemonState mState{AudioDaemonState::IDLE};
     int              mRefCount{0};
     std::array<int, 4> mSourceRefCounts{};
+    QSet<QString>    mPlaybackOwners;
     bool             mEnabled{true};
     bool             mPendingForceOpen{false};
     bool             mPendingForceClose{false};

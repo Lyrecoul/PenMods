@@ -96,14 +96,28 @@ extern "C" {
 
 ## Hook API 参考
 
-### PluginHookAPI 结构体
+### PluginHookAPI 结构体（ABI v2）
 
 ```cpp
-typedef struct {
+#define PLUGIN_HOOK_ABI_VERSION 2u
+
+typedef struct PluginHookAPI {
+    // --- ABI v1 (legacy offsets 0, 8 — do not reorder) ---
     void* (*querySymbol)(const char* symbolName);
     int (*hookFunction)(void* targetAddr, void* detourFunc, void** originalFunc);
+
+    // --- ABI v2 (appended for backward compatibility) ---
+    uint32_t structSize;
+    uint32_t abiVersion;
+    uint64_t (*hookFunctionEx)(void* targetAddr, void* detourFunc, void** originalFunc);
+    int (*unhookFunction)(uint64_t handle);
+    int (*unhookByTarget)(void* targetAddr, void* detourFunc);
 } PluginHookAPI;
 ```
+
+- **向后兼容：** v1 的两个字段偏移保持不变；使用 v2 字段前建议校验 `hook_api->structSize >= sizeof(PluginHookAPI)`。
+- **多插件链式 Hook：** 宿主在每个目标地址只安装一次底层 inline hook，并维护间接跳转调用链；撤销链头、链中或链尾的任意 Hook 都不会破坏其它插件的调用链。
+- **自动撤销与热重载：** 禁用或卸载插件时，`PluginManager` 会先调用 `destroy_plugin()`，再在 `dlclose` 前自动撤销该插件注册的所有 Hook；重新启用插件时可经由 `init_plugin_with_hook_api` 重新挂载。
 
 ### querySymbol - 查询符号地址
 
@@ -154,6 +168,30 @@ if (result != 0) {
 }
 ```
 
+### hookFunctionEx - 注册 Hook 并返回句柄（v2）
+
+```cpp
+uint64_t handle = hook_api->hookFunctionEx(addr, (void*)detour, (void**)&original);
+if (handle == 0) {
+    printf("Failed to hook!\n");
+}
+```
+
+### unhookFunction / unhookByTarget - 撤销 Hook（v2）
+
+- `unhookFunction(handle)`：按 `hookFunctionEx` 返回的句柄撤销单个 Hook，`0` 表示成功。
+- `unhookByTarget(targetAddr, detourFunc)`：按 `(targetAddr, detourFunc)` 撤销（兼容通过 `hookFunction` 注册的 Hook）；当 `detourFunc == NULL` 时撤销当前插件在 `targetAddr` 上注册的全部 Hook。`0` 表示至少撤销了一条，非 `0` 表示未找到。
+
+```cpp
+void destroy_plugin() {
+    if (g_hook_handle != 0) {
+        g_hook_api->unhookFunction(g_hook_handle);
+        g_hook_handle = 0;
+    }
+    // 即使不手动撤销，宿主也会在 dlclose 前自动清理本插件的全部 Hook。
+}
+```
+
 ## 便利宏
 
 PluginSDK.h 提供了便利宏来简化代码：
@@ -164,10 +202,18 @@ PluginSDK.h 提供了便利宏来简化代码：
 void* addr = PLUGIN_SYM("_ZN11YSystemBase8ocrStartEv");
 ```
 
-### PLUGIN_HOOK - 注册 Hook
+### PLUGIN_HOOK / PLUGIN_HOOK_EX - 注册 Hook
 
 ```cpp
 PLUGIN_HOOK(addr, detour_func, original_func);
+uint64_t handle = PLUGIN_HOOK_EX(addr, detour_func, original_func);
+```
+
+### PLUGIN_UNHOOK / PLUGIN_UNHOOK_TARGET - 撤销 Hook
+
+```cpp
+PLUGIN_UNHOOK(handle);
+PLUGIN_UNHOOK_TARGET(addr, detour_func);
 ```
 
 ## 常见任务

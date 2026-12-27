@@ -72,3 +72,16 @@ weston_screenshooter@5: error 0: screenshooter failed: permission denied. Debug 
 | `err save-fail ...` | 写文件失败（`/tmp` 满或权限） |
 
 `no-png-enc` 与 `save-fail` 都可能留下 **0 字节** PNG —— 别把「文件存在」当成抓成功。
+
+## 5. QML / 插件接口（`screenGrabber`）
+
+除了 `/tmp/penmods_shot` 调试哨兵外，`ScreenGrabber` 也已作为 QML context property `screenGrabber` 暴露给插件使用：
+
+```qml
+var path = screenGrabber.grab()                  // 默认保存到 /tmp/penmods_grab-<n>.png
+var custom = screenGrabber.grab("/tmp/test.png") // 自动创建父目录；失败返回 ""
+screenGrabber.grabAsync("/tmp/async.png")        // 异步抓取，触发 grabbed(path) / grabFailed(reason)
+```
+
+- `grab()` 默认使用 `/tmp/penmods_grab-<n>.png` 命名，且不会写入 `/tmp/penmods_shot.log`，避免与调试哨兵通道互相覆盖。
+- 只读属性 `screenGrabber.lastError` 记录最近一次错误标识；`screenGrabber.busy` 表示是否正在抓取。

@@ -33,12 +33,22 @@
 #include <cstdint>
 
 /**
+ * @brief Hook API ABI 版本，宿主填入 PluginHookAPI::abiVersion
+ */
+#define PLUGIN_HOOK_ABI_VERSION 2u
+
+/**
  * @brief Hook API 接口 - 供外部插件使用
  *
  * PluginManager 会在调用插件的 init_plugin_with_hook_api 时注入此接口
- * 插件可以通过这个接口查询符号地址和注册 Hook
+ * 插件可以通过这个接口查询符号地址、注册和撤销 Hook
+ *
+ * v2 在结构体末尾追加了 structSize / abiVersion / hookFunctionEx / unhookFunction /
+ * unhookByTarget，v1 的前两个字段偏移保持不变以兼容旧插件。
  */
-typedef struct {
+typedef struct PluginHookAPI {
+    // --- ABI v1 (legacy offsets 0, 8 — do not reorder) ---
+
     /**
      * @brief 查询符号地址
      * @param symbolName 符号名称（C++ mangled name）
@@ -68,6 +78,33 @@ typedef struct {
      *   hook_api->hookFunction(addr, (void*)detour_ocrStart, (void**)&original_ocrStart);
      */
     int (*hookFunction)(void* targetAddr, void* detourFunc, void** originalFunc);
+
+    // --- ABI v2 (appended for backward compatibility) ---
+
+    uint32_t structSize; //!< 由宿主填充 sizeof(PluginHookAPI)，插件只读
+    uint32_t abiVersion; //!< 由宿主填充 PLUGIN_HOOK_ABI_VERSION (2)，插件只读
+
+    /**
+     * @brief 安装 Hook 并返回非 0 句柄；失败返回 0。
+     *
+     * 同一目标被多个插件 Hook 时宿主会维护调用链，撤销任意一个节点不会破坏
+     * 其它插件的调用链。插件禁用/卸载时宿主也会在 dlclose 前自动撤销残留 Hook。
+     */
+    uint64_t (*hookFunctionEx)(void* targetAddr, void* detourFunc, void** originalFunc);
+
+    /**
+     * @brief 按句柄撤销单个 Hook
+     * @return 0 表示成功，非 0 表示失败
+     */
+    int (*unhookFunction)(uint64_t handle);
+
+    /**
+     * @brief 按 (targetAddr, detourFunc) 撤销 Hook（兼容 hookFunction）
+     *
+     * detourFunc == NULL 时撤销当前插件在 targetAddr 上注册的全部 Hook。
+     * @return 0 表示至少撤销了一条，非 0 表示未找到
+     */
+    int (*unhookByTarget)(void* targetAddr, void* detourFunc);
 } PluginHookAPI;
 
 // ==================== Media API ====================
@@ -250,3 +287,18 @@ extern PluginMediaAPI* g_media_api;
  */
 #define PLUGIN_HOOK(target, detour, original) \
     (g_hook_api ? g_hook_api->hookFunction(target, (void*)(detour), (void**)&(original)) : -1)
+
+#define PLUGIN_HOOK_EX(target, detour, original)                                                                       \
+    ((g_hook_api && g_hook_api->structSize >= sizeof(PluginHookAPI) && g_hook_api->hookFunctionEx)                     \
+         ? g_hook_api->hookFunctionEx(target, (void*)(detour), (void**)&(original))                                    \
+         : 0u)
+
+#define PLUGIN_UNHOOK(handle)                                                                                          \
+    ((g_hook_api && g_hook_api->structSize >= sizeof(PluginHookAPI) && g_hook_api->unhookFunction)                     \
+         ? g_hook_api->unhookFunction(handle)                                                                          \
+         : -1)
+
+#define PLUGIN_UNHOOK_TARGET(target, detour)                                                                           \
+    ((g_hook_api && g_hook_api->structSize >= sizeof(PluginHookAPI) && g_hook_api->unhookByTarget)                     \
+         ? g_hook_api->unhookByTarget(target, (void*)(detour))                                                         \
+         : -1)

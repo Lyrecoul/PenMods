@@ -44,15 +44,37 @@ namespace mod {
 class ScreenGrabber : public QObject, public Singleton<ScreenGrabber>, private Logger {
     Q_OBJECT
 
+    Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
+    Q_PROPERTY(bool busy READ isBusy NOTIFY busyChanged)
+
 public:
-    /// 立刻抓一帧，返回 PNG 路径；失败返回错误标识（同时写进 /tmp/penmods_shot.log）。
-    QString grabNow();
+    /// 立刻抓一帧（调试哨兵通道），返回 PNG 路径；失败返回错误标识（同时写进 /tmp/penmods_shot.log）。
+    Q_INVOKABLE QString grabNow();
+
+    /// 插件/QML 截屏接口：成功返回保存的 PNG 路径并 emit grabbed(path)，失败返回空串并 emit grabFailed(reason)。
+    /// 不传 outputPath 时保存到 /tmp/penmods_grab-<n>.png，避免与 /tmp/penmods_shot-<n>.png 冲突。
+    Q_INVOKABLE QString grab(const QString& outputPath = QString());
+
+    /// 在下一轮事件循环异步抓取一帧，通过 grabbed / grabFailed 信号返回结果。
+    Q_INVOKABLE void grabAsync(const QString& outputPath = QString());
+
+    QString lastError() const { return mLastError; }
+    bool    isBusy() const { return mBusy; }
+
+signals:
+    void grabbed(const QString& path);
+    void grabFailed(const QString& reason);
+    void lastErrorChanged();
+    void busyChanged();
 
 private:
     friend Singleton<ScreenGrabber>;
     explicit ScreenGrabber();
 
-    void tick();
+    void    tick();
+    void    setLastError(const QString& error);
+    void    setBusy(bool busy);
+    QString captureFrame(const QString& targetPath, bool logToSentinelFile, QString& errorOut);
 
     // Timer 用指针 + this 作 parent，生命周期跟着单例走，省掉析构。
     //
@@ -65,8 +87,10 @@ private:
     QTimer*     mTimer = nullptr;
     QQuickView* mView  = nullptr;
     int         mSeq   = 0;
+    int         mGrabSeq = 0;
     int         mTick  = 0;
     bool        mBusy  = false;
+    QString     mLastError;
 };
 
 } // namespace mod

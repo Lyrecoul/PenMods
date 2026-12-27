@@ -1,9 +1,11 @@
 #include "PluginManager.h"
+#include "PluginHookRegistry.h"
 #include "PluginSDK.h"
 #include "QmlPluginWrapper.h"
 #include "common/Event.h"
 #include "locker/Locker.h"
 #include "media/MediaSession.h"
+#include "system/sound/AudioDaemon.h"
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -13,8 +15,40 @@
 #include <QQmlContext>
 #include <QQuickView>
 #include <QUrl>
+#include <dlfcn.h>
 
 namespace mod {
+
+namespace {
+
+thread_local std::string t_activePluginId;
+
+class ScopedPluginContext {
+public:
+    explicit ScopedPluginContext(std::string pluginId) : m_prev(std::move(t_activePluginId)) {
+        t_activePluginId = std::move(pluginId);
+    }
+    ~ScopedPluginContext() { t_activePluginId = std::move(m_prev); }
+
+    ScopedPluginContext(const ScopedPluginContext&)            = delete;
+    ScopedPluginContext& operator=(const ScopedPluginContext&) = delete;
+
+private:
+    std::string m_prev;
+};
+
+std::string resolvePluginIdForAddr(void* addr) {
+    if (addr) {
+        Dl_info dli{};
+        if (dladdr(addr, &dli) && dli.dli_fbase) {
+            const std::string resolved = PluginHookRegistry::getInstance().resolvePluginByModuleBase(dli.dli_fbase);
+            if (!resolved.empty()) return resolved;
+        }
+    }
+    return t_activePluginId;
+}
+
+} // namespace
 
 // ============================================================
 // 插件 SO 必须导出的函数签名
@@ -24,6 +58,10 @@ namespace mod {
 // ============================================================
 
 PluginManager::PluginManager() : Logger("PluginManager") {
+    PluginHookRegistry::getInstance().setInstaller([](void* target, void* replace, void** originOut) {
+        return DobbyHook(target, reinterpret_cast<dobby_dummy_func_t>(replace), reinterpret_cast<dobby_dummy_func_t*>(originOut));
+    });
+
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         // 1. 暴露 wrapper 给 QML
         auto* wrapper = &QmlPluginWrapper::getInstance();
@@ -66,6 +104,7 @@ void PluginManager::attachEngineToLoadedPlugins() {
         auto attach = reinterpret_cast<AttachFunc>(lib->resolve("attach_engine"));
         if (attach) {
             spdlog::info("Attaching engine to plugin: {}", it.key().toStdString());
+            ScopedPluginContext ctx(it.key().toStdString());
             attach(m_engine);
         }
     }
@@ -215,14 +254,22 @@ bool PluginManager::loadSo(PluginInfo& info) {
     QLibrary* lib = new QLibrary(soPath);
 
     if (lib->load()) {
+        const std::string pluginIdStr = info.id.toStdString();
+
         // ---- 阶段 1: 基础初始化 ----
         typedef void (*InitFunc)();
         auto init = reinterpret_cast<InitFunc>(lib->resolve("init_plugin"));
         if (init) {
+            Dl_info dli{};
+            if (dladdr(reinterpret_cast<void*>(init), &dli) && dli.dli_fbase) {
+                PluginHookRegistry::getInstance().registerPluginModule(pluginIdStr, dli.dli_fbase);
+            }
+            ScopedPluginContext ctx(pluginIdStr);
             init();
-            spdlog::info("init_plugin() called for {}", info.id.toStdString());
+            spdlog::info("init_plugin() called for {}", pluginIdStr);
         } else {
             spdlog::error("No init_plugin symbol in {}", soPath.toStdString());
+            PluginHookRegistry::getInstance().unregisterPluginModule(pluginIdStr);
             lib->unload();
             delete lib;
             QFile::remove(loadingFlagPath);
@@ -234,8 +281,9 @@ bool PluginManager::loadSo(PluginInfo& info) {
             typedef void (*AttachFunc)(QQmlEngine*);
             auto attach = reinterpret_cast<AttachFunc>(lib->resolve("attach_engine"));
             if (attach) {
+                ScopedPluginContext ctx(pluginIdStr);
                 attach(m_engine);
-                spdlog::info("attach_engine() called for {}", info.id.toStdString());
+                spdlog::info("attach_engine() called for {}", pluginIdStr);
             }
         }
 
@@ -274,16 +322,37 @@ void PluginManager::setPluginPersistence(const PluginInfo& info, bool enable) {
 }
 
 void PluginManager::unloadSo(const QString& pluginId) {
-    // 插件卸载前先释放它持有的媒体会话，避免面板停留在一张没有内容的页面。
+    // 插件卸载前先释放它持有的媒体会话和音频播放唤醒锁。
     MediaSession::getInstance().releaseFor(pluginId);
+    AudioDaemon::getInstance().releasePlayback(pluginId);
 
-    QLibrary* lib = m_loadedLibraries.take(pluginId);
-    if (!lib) return;
+    const std::string pluginIdStr = pluginId.toStdString();
+    QLibrary*         lib         = m_loadedLibraries.take(pluginId);
+    if (!lib) {
+        const size_t removed = PluginHookRegistry::getInstance().unhookAllForPlugin(pluginIdStr);
+        if (removed > 0) {
+            spdlog::info("[PluginHookAPI] Auto-unhooked {} hook(s) for plugin: {}", removed, pluginIdStr);
+        }
+        PluginHookRegistry::getInstance().unregisterPluginModule(pluginIdStr);
+        return;
+    }
     if (lib->isLoaded()) {
         typedef void (*DestroyFunc)();
         auto destroy = reinterpret_cast<DestroyFunc>(lib->resolve("destroy_plugin"));
-        if (destroy) destroy();
+        if (destroy) {
+            ScopedPluginContext ctx(pluginIdStr);
+            destroy();
+        }
+        // 在 dlclose 之前自动撤销该插件残留的 Hook，避免 detour 悬空崩溃。
+        const size_t removed = PluginHookRegistry::getInstance().unhookAllForPlugin(pluginIdStr);
+        if (removed > 0) {
+            spdlog::info("[PluginHookAPI] Auto-unhooked {} hook(s) for plugin: {}", removed, pluginIdStr);
+        }
+        PluginHookRegistry::getInstance().unregisterPluginModule(pluginIdStr);
         lib->unload();
+    } else {
+        PluginHookRegistry::getInstance().unhookAllForPlugin(pluginIdStr);
+        PluginHookRegistry::getInstance().unregisterPluginModule(pluginIdStr);
     }
     delete lib;
 }
@@ -478,18 +547,70 @@ static void* querySymbolImpl(const char* symbolName) {
     return addr;
 }
 
-static int hookFunctionImpl(void* targetAddr, void* detourFunc, void** originalFunc) {
+static uint64_t hookFunctionExImpl(void* targetAddr, void* detourFunc, void** originalFunc) {
     if (!targetAddr || !detourFunc || !originalFunc) {
-        spdlog::error("[PluginHookAPI] Invalid parameters for hook (target: {}, detour: {}, original: {})",
-                     fmt::ptr(targetAddr), fmt::ptr(detourFunc), fmt::ptr(originalFunc));
-        return -1;
+        spdlog::error(
+            "[PluginHookAPI] Invalid parameters for hook (target: {}, detour: {}, original: {})",
+            fmt::ptr(targetAddr),
+            fmt::ptr(detourFunc),
+            fmt::ptr(originalFunc)
+        );
+        return 0;
     }
-    
-    int result = DobbyHook(targetAddr, (dobby_dummy_func_t)detourFunc, (dobby_dummy_func_t*)originalFunc);
-    if (result != 0) {
-        spdlog::error("[PluginHookAPI] Failed to hook at {:#x}", reinterpret_cast<uint64_t>(targetAddr));
+
+    const std::string pluginId = resolvePluginIdForAddr(detourFunc);
+    const uint64_t    handle =
+        PluginHookRegistry::getInstance().installHook(pluginId, targetAddr, detourFunc, originalFunc);
+    if (handle == 0) {
+        spdlog::error(
+            "[PluginHookAPI] Failed to hook at {:#x} (plugin: {})",
+            reinterpret_cast<uint64_t>(targetAddr),
+            pluginId.empty() ? "<unknown>" : pluginId
+        );
     } else {
-        spdlog::info("[PluginHookAPI] Successfully hooked at {:#x}", reinterpret_cast<uint64_t>(targetAddr));
+        spdlog::info(
+            "[PluginHookAPI] Successfully hooked at {:#x} (handle: {}, plugin: {})",
+            reinterpret_cast<uint64_t>(targetAddr),
+            handle,
+            pluginId.empty() ? "<unknown>" : pluginId
+        );
+    }
+    return handle;
+}
+
+static int hookFunctionImpl(void* targetAddr, void* detourFunc, void** originalFunc) {
+    return hookFunctionExImpl(targetAddr, detourFunc, originalFunc) != 0 ? 0 : -1;
+}
+
+static int unhookFunctionImpl(uint64_t handle) {
+    const int result = PluginHookRegistry::getInstance().unhookByHandle(handle);
+    if (result != 0) {
+        spdlog::warn("[PluginHookAPI] Failed to unhook handle {}", handle);
+    } else {
+        spdlog::info("[PluginHookAPI] Successfully unhooked handle {}", handle);
+    }
+    return result;
+}
+
+static int unhookByTargetImpl(void* targetAddr, void* detourFunc) {
+    void* const ownerProbe = detourFunc ? detourFunc : __builtin_return_address(0);
+    const std::string pluginId = resolvePluginIdForAddr(ownerProbe);
+    const int         result =
+        PluginHookRegistry::getInstance().unhookByTarget(pluginId, targetAddr, detourFunc);
+    if (result != 0) {
+        spdlog::warn(
+            "[PluginHookAPI] Failed to unhook target {:#x} (detour: {}, plugin: {})",
+            reinterpret_cast<uint64_t>(targetAddr),
+            fmt::ptr(detourFunc),
+            pluginId.empty() ? "<unknown>" : pluginId
+        );
+    } else {
+        spdlog::info(
+            "[PluginHookAPI] Successfully unhooked target {:#x} (detour: {}, plugin: {})",
+            reinterpret_cast<uint64_t>(targetAddr),
+            fmt::ptr(detourFunc),
+            pluginId.empty() ? "<unknown>" : pluginId
+        );
     }
     return result;
 }
@@ -507,9 +628,18 @@ void PluginManager::initializePluginHookAPI(const QString& id, QLibrary* lib) {
     }
 
     // static: 插件持有指向此结构体的指针，其生命周期必须覆盖插件整个运行期
-    static PluginHookAPI hookApi = { &querySymbolImpl, &hookFunctionImpl };
+    static PluginHookAPI hookApi = {
+        &querySymbolImpl,
+        &hookFunctionImpl,
+        sizeof(PluginHookAPI),
+        PLUGIN_HOOK_ABI_VERSION,
+        &hookFunctionExImpl,
+        &unhookFunctionImpl,
+        &unhookByTargetImpl,
+    };
 
     try {
+        ScopedPluginContext ctx(id.toStdString());
         initWithHookApi(&hookApi);
         spdlog::info("Hook API initialized for plugin: {}", id.toStdString());
     } catch (const std::exception& e) {
@@ -530,6 +660,7 @@ void PluginManager::initializePluginMediaAPI(const QString& id, QLibrary* lib) {
     }
 
     try {
+        ScopedPluginContext ctx(id.toStdString());
         initWithMediaApi(MediaSession::pluginApi());
         spdlog::info("Media API initialized for plugin: {}", id.toStdString());
     } catch (const std::exception& e) {

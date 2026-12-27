@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Static checks for plugin host QML APIs (Issues #62, #63, #64).
+
+Unpacks the committed resource/models/YDP02X/qrc_qml.h and inspects C++ headers/sources
+to ensure inputPage, toast, screenGrabber, audioDaemon, and mediaSession wiring stays intact.
+"""
+from pathlib import Path
+
+from unpack_qrc import extract
+
+ROOT = Path(__file__).resolve().parents[1]
+QRC = ROOT / "resource/models/YDP02X/qrc_qml.h"
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit("check_plugin_apis: " + message)
+
+
+def check_qml():
+    resources = {
+        path: data.decode("utf-8")
+        for path, data, _ in extract(QRC.read_text(encoding="utf-8"))
+        if path.endswith(".qml")
+    }
+
+    main_qml = resources.get("qml/../main.qml") or resources.get("main.qml")
+    require(main_qml is not None, "main.qml missing from qrc_qml.h")
+    require("PluginInputPageHost" in main_qml, "main.qml does not instantiate PluginInputPageHost")
+    require("inputPage.close()" in main_qml, "main.qml does not close inputPage on overlay/home dismissal")
+
+    host_qml = resources.get("qml/components/PluginInputPageHost.qml")
+    require(host_qml is not None, "qml/components/PluginInputPageHost.qml missing from qrc_qml.h")
+    require("on_openRequested" in host_qml, "PluginInputPageHost.qml missing on_openRequested handler")
+    require("on_closeRequested" in host_qml, "PluginInputPageHost.qml missing on_closeRequested handler")
+    require("_notifyAccepted" in host_qml, "PluginInputPageHost.qml missing _notifyAccepted call")
+    require("_notifyDismissed" in host_qml, "PluginInputPageHost.qml missing _notifyDismissed call")
+    require("destroyOnBack" in host_qml, "PluginInputPageHost.qml does not cache YInputPage instance")
+
+    input_page_qml = resources.get("qml/YInputPage.qml")
+    require(input_page_qml is not None, "qml/YInputPage.qml missing from qrc_qml.h")
+    require("id_input_flickable.contentY > 0" in input_page_qml, "YInputPage.qml missing contentY > 0 guard")
+    require("property alias passwordMode" in input_page_qml, "YInputPage.qml does not expose passwordMode")
+
+    title_area_qml = resources.get("qml/commons/input/YInputTextTitleArea.qml")
+    require(title_area_qml is not None, "YInputTextTitleArea.qml missing from qrc_qml.h")
+    require("property bool passwordMode" in title_area_qml, "YInputTextTitleArea.qml missing passwordMode property")
+    require("TextInput.Password" in title_area_qml, "YInputTextTitleArea.qml missing TextInput.Password echoMode")
+
+
+def check_cpp():
+    mod_cpp = (ROOT / "src/mod/Mod.cpp").read_text(encoding="utf-8")
+    require("INSTANCE(Toast);" in mod_cpp, "Mod.cpp does not register Toast")
+    require("INSTANCE(InputPageService);" in mod_cpp, "Mod.cpp does not register InputPageService")
+
+    toast_h = (ROOT / "src/helper/Toast.h").read_text(encoding="utf-8")
+    toast_cpp = (ROOT / "src/helper/Toast.cpp").read_text(encoding="utf-8")
+    for sym in ("void show(", "void info(", "void success(", "void warn(", "void error("):
+        require(sym in toast_h, f"Toast.h missing {sym}")
+    require('setContextProperty("toast"' in toast_cpp, "Toast.cpp does not register toast context property")
+
+    input_h = (ROOT / "src/tweaker/InputPageService.h").read_text(encoding="utf-8")
+    input_cpp = (ROOT / "src/tweaker/InputPageService.cpp").read_text(encoding="utf-8")
+    require("Q_PROPERTY(bool showing" in input_h, "InputPageService.h missing showing property")
+    require("bool open(" in input_h, "InputPageService.h missing open()")
+    require("void close(" in input_h, "InputPageService.h missing close()")
+    require('setContextProperty("inputPage"' in input_cpp, "InputPageService.cpp does not register inputPage")
+
+    grab_h = (ROOT / "src/system/input/ScreenGrabber.h").read_text(encoding="utf-8")
+    grab_cpp = (ROOT / "src/system/input/ScreenGrabber.cpp").read_text(encoding="utf-8")
+    require("Q_INVOKABLE QString grabNow(" in grab_h, "ScreenGrabber.h grabNow() not Q_INVOKABLE")
+    require("Q_INVOKABLE QString grab(" in grab_h, "ScreenGrabber.h missing Q_INVOKABLE grab()")
+    require("Q_INVOKABLE void grabAsync(" in grab_h, "ScreenGrabber.h missing Q_INVOKABLE grabAsync()")
+    require("Q_PROPERTY(QString lastError" in grab_h, "ScreenGrabber.h missing lastError property")
+    require('setContextProperty("screenGrabber"' in grab_cpp, "ScreenGrabber.cpp does not register screenGrabber")
+
+    audio_h = (ROOT / "src/system/sound/AudioDaemon.h").read_text(encoding="utf-8")
+    require("Q_PROPERTY(QString wakeLockDir" in audio_h, "AudioDaemon.h missing wakeLockDir property")
+    require("Q_INVOKABLE bool acquirePlayback(" in audio_h, "AudioDaemon.h missing acquirePlayback()")
+    require("Q_INVOKABLE bool releasePlayback(" in audio_h, "AudioDaemon.h missing releasePlayback()")
+    require("Q_INVOKABLE bool hasPlayback(" in audio_h, "AudioDaemon.h missing hasPlayback()")
+
+    media_cpp = (ROOT / "src/media/MediaSession.cpp").read_text(encoding="utf-8")
+    require("syncAudioWakeLock()" in media_cpp, "MediaSession.cpp missing syncAudioWakeLock()")
+    require("acquirePlayback(" in media_cpp and "releasePlayback(" in media_cpp,
+            "MediaSession.cpp does not manage AudioDaemon playback lock")
+
+
+def main():
+    check_qml()
+    check_cpp()
+    print("check_plugin_apis: OK (inputPage, toast, screenGrabber, audioDaemon, mediaSession)")
+
+
+if __name__ == "__main__":
+    main()

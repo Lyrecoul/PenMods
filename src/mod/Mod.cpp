@@ -298,6 +298,7 @@ PEN_HOOK(bool, license_verify) { return true; }
 #include "helper/FontCache.h"
 #include "helper/NetworkSettings.h"
 #include "helper/ServiceManager.h"
+#include "helper/Toast.h"
 #include "helper/ZramSwap.h"
 
 #include "locker/Locker.h"
@@ -321,6 +322,7 @@ PEN_HOOK(bool, license_verify) { return true; }
 #include "tweaker/AsrService.h"
 #include "tweaker/ColumnDBLimiter.h"
 #include "tweaker/DeepSeekOcrService.h"
+#include "tweaker/InputPageService.h"
 #include "tweaker/KeyBoard.h"
 #include "tweaker/LoggerMonitor.h"
 #include "tweaker/OcrBackend.h"
@@ -403,6 +405,7 @@ __attribute__((constructor)) static void BeforeMain() {
     INSTANCE(FontCache);
     INSTANCE(NetworkSettings);
     INSTANCE(ServiceManager);
+    INSTANCE(Toast);
     INSTANCE(ZramSwap);
 
     // locker
@@ -430,6 +433,7 @@ __attribute__((constructor)) static void BeforeMain() {
     INSTANCE(AsrService);
     INSTANCE(ColumnDBLimiter);
     INSTANCE(DeepSeekOcrService);
+    INSTANCE(InputPageService);
     INSTANCE(KeyBoard);
     INSTANCE(LoggerMonitor);
     INSTANCE(OcrBackend);

@@ -55,8 +55,69 @@ PenMods 插件是以目录形式安装在 `/userdisk/PenMods/plugins/` 下的扩
 | `icon` | string | 否 | 相对于插件目录的图标路径；缺省时 UI 显示默认图标 |
 | `main_qml` | string | 否 | QML 入口文件的相对路径 |
 | `main_so` | string | 否 | 共享库的相对路径；不含此字段则为纯 QML 插件 |
+| `min_api_level` | number | 否 | 要求的最低宿主插件 API 等级（整数），缺省 `1`；详见下文「宿主版本与 API 等级」 |
 
 `id` 是插件的唯一键，`togglePlugin` / `uninstallPlugin` 等 API 都以此为索引。保持它全局唯一且不随版本变化。
+
+---
+
+## 宿主版本与 API 等级
+
+插件判断宿主能力请用 **API 等级**，不要比较 `mod.version` 字符串：
+
+- `mod.version`（如 `"2.8.0"`）是发布版本号，同一个版本号可能覆盖接口不同的多个 build（例如 `2.8.0` 里既有带 Hook API v2 的构建，也有不带的）。
+- **插件 API 等级**是插件可见接口集合的整数版本，只在接口新增/变化时递增。
+
+| API 等级 | 包含的插件接口 |
+|---------|---------------|
+| `1` | 基线：`PluginHookAPI` v1、`PluginMediaAPI` v1 |
+| `2` | `PluginHookAPI` v2（`hookFunctionEx` / `unhookFunction` / `unhookByTarget`）、共享 `inputPage`、`toast` / `screenGrabber` / `audioDaemon`、`mod.pluginApiLevel`、`penmods_plugin_api_level()` |
+
+### 声明最低等级（`min_api_level`）
+
+用到等级 2 特有接口的插件应在 `metadata.json` 中声明：
+
+```json
+{
+    "id": "com.example.myplugin",
+    "min_api_level": 2
+}
+```
+
+宿主等级低于 `min_api_level` 时：
+
+- 不加载插件的 `.so`，**不会**走加载失败路径写 `.disabled`（用户开关偏好原样保留）；
+- 插件管理页显示「不可用：需要 PenMods 插件 API N（当前仅支持 API M）」并禁用开关；
+- 升级宿主后插件自动恢复，无需手动重新启用；
+- `pluginManager.getPluginInfo()` 返回 `incompatible=true`、`incompatibleReason`、`minApiLevel`。
+
+不写该字段等价于 `1`（任意宿主）。可选功能优先用下面的特性探测做降级，只有核心功能确实依赖新接口时才提高 `min_api_level`。
+
+### QML 侧判断
+
+```qml
+// 宿主 API 等级；旧宿主没有 mod.pluginApiLevel 属性，按 1 处理
+var hostLevel = (typeof mod !== "undefined" && mod.pluginApiLevel) ? mod.pluginApiLevel : 1;
+if (hostLevel >= 2) {
+    inputPage.open({ text: "初始文本" });
+}
+// 可选功能也可以直接特性探测
+if (typeof screenGrabber !== "undefined") { /* 截屏 */ }
+```
+
+### C / C++ 侧判断
+
+API 1 旧宿主的 `PluginHookAPI` 只有 16 字节（只有 v1 两个函数指针），**没有** `structSize` / `abiVersion` 字段，直接读取属于越界读。请使用 SDK 的探测函数：
+
+```c
+if (PENMODS_HOST_API_LEVEL() >= 2) {
+    uint64_t handle = PLUGIN_HOOK_EX(addr, detour, original);
+}
+```
+
+`PENMODS_HOST_API_LEVEL()` 通过 `dlsym` 查找宿主导出的 `penmods_plugin_api_level()`：找到返回宿主等级，找不到（旧宿主）返回 `1`，结果在当前进程内缓存。`dlsym` 引用是弱符号，插件没有链接 `-ldl` 时同样会退化为 `1` 而不会加载失败（仍建议加 `-ldl`）。
+
+SDK 的 `PLUGIN_HOOK_EX` / `PLUGIN_UNHOOK` / `PLUGIN_UNHOOK_TARGET` 宏已内置 `PENMODS_HOST_API_LEVEL() >= 2` 判断，可安全在旧宿主上调用（返回失败值）。
 
 ---
 
@@ -190,7 +251,7 @@ extern "C" void init_plugin_with_hook_api(PluginHookAPI* hook_api) {
 | `unhookFunction(handle)` | 按句柄撤销单个 Hook（v2） | `0` 成功，非 `0` 失败 |
 | `unhookByTarget(target, detour)` | 按 `(target, detour)` 撤销；`detour == NULL` 撤销当前插件在 `target` 上的全部 Hook（v2） | `0` 至少撤销了一条，非 `0` 未找到 |
 
-便利宏 `PLUGIN_SYM(sym)`、`PLUGIN_HOOK(target, detour, original)`、`PLUGIN_HOOK_EX(target, detour, original)`、`PLUGIN_UNHOOK(handle)`、`PLUGIN_UNHOOK_TARGET(target, detour)` 内部均检查 `g_hook_api`（v2 宏还会校验 `structSize` 和函数指针）。
+便利宏 `PLUGIN_SYM(sym)`、`PLUGIN_HOOK(target, detour, original)`、`PLUGIN_HOOK_EX(target, detour, original)`、`PLUGIN_UNHOOK(handle)`、`PLUGIN_UNHOOK_TARGET(target, detour)` 内部均检查 `g_hook_api`；v2 宏先校验 `PENMODS_HOST_API_LEVEL() >= 2`（避免在旧宿主上读越界的 v2 字段），再校验 `structSize` 和函数指针。
 
 `querySymbol` 接受 C++ mangled name。可以用 `nm -D YoudaoDictPen` 或 IDA Pro（`binary/YoudaoDictPen.i64`）查找目标符号。常用符号见 `doc/PLUGIN_HOOK_DEV_GUIDE.md`。
 
@@ -501,6 +562,7 @@ zig c++ \
 
 关键标志：
 - `-shared -fPIC`：输出共享库
+- `-ldl`：`PENMODS_HOST_API_LEVEL()` / `dlsym` 探测宿主 API 等级（不链接也能工作，会退化为 API 1）
 - `-Wl,--no-undefined`：检查未解析符号（推荐）
 - `-Wl,-z,defs`：同上，更严格
 
@@ -583,10 +645,13 @@ QML context property `pluginManager`（类型 `QmlPluginWrapper`）暴露以下�
 | `author` | string | 作者 |
 | `enabled` | bool | 是否已启用（用户偏好） |
 | `loaded` | bool | 是否实际在运行（`enabled && 加载成功`） |
+| `incompatible` | bool | 插件要求的 API 等级高于当前宿主（不加载、不写 `.disabled`） |
+| `incompatibleReason` | string | 不兼容原因（可直接展示给用户），兼容时为空串 |
+| `minApiLevel` | int | 插件在 `metadata.json` 声明的 `min_api_level`（缺省 `1`） |
 | `icon` | string | 图标路径或内置图标名 |
 | `mainQmlUrl` | string | QML 入口的 `file://` URL |
 
-`enabled` 与 `loaded` 的区别：`enabled=true, loaded=false` 表示插件已启用但加载失败（可在 UI 中显示警告）。
+`enabled` 与 `loaded` 的区别：`enabled=true, loaded=false` 表示插件已启用但加载失败或宿主不兼容（可在 UI 中显示警告）。`incompatible=true` 时 `loaded` 恒为 `false`，`enabled` 保留用户的开关偏好。
 
 信号 `pluginListUpdated()` 在插件列表变化时触发，UI 应监听此信号刷新列表。
 
@@ -605,6 +670,14 @@ SymDB 从主程序的 `.symtab` 解析符号。如果主程序以 strip 版本�
 **Q: 插件加载后主程序崩溃，重启后变成禁用状态。**
 
 触发了崩溃自愈机制。在 `init_plugin` 或全局对象构造函数中发生了崩溃。用 `adb logcat` 或 `/userdata/PenMods/penmod.log` 查看崩溃原因。修复后删除 `.disabled` 文件重新启用。
+
+**Q: 插件管理器里插件显示「不可用：需要 PenMods 插件 API N」，开关也点不动。**
+
+插件 `metadata.json` 的 `min_api_level` 高于当前宿主提供的 API 等级。升级 PenMods 到支持该等级的版本后插件会自动恢复，不需要手动改 `.disabled`。如果插件不应要求这么高，把 `min_api_level` 降到实际最低依赖，并对可选功能用 `mod.pluginApiLevel` / `typeof xxx !== "undefined"` 做降级。
+
+**Q: `init_plugin_with_hook_api` 里读 `hook_api->abiVersion` 或 `structSize` 在旧宿主上得到垃圾值/崩溃。**
+
+API 1 旧宿主注入的 `PluginHookAPI` 只有 16 字节，没有这两个字段，读取即越界。用 `PENMODS_HOST_API_LEVEL() >= 2` 判断宿主等级，或直接使用 SDK 已内置判断的 `PLUGIN_HOOK_EX` / `PLUGIN_UNHOOK*` 宏。
 
 **Q: Detour 函数中可以调用 Qt API 吗？**
 

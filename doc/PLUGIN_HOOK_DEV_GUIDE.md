@@ -115,7 +115,7 @@ typedef struct PluginHookAPI {
 } PluginHookAPI;
 ```
 
-- **向后兼容：** v1 的两个字段偏移保持不变；使用 v2 字段前建议校验 `hook_api->structSize >= sizeof(PluginHookAPI)`。
+- **向后兼容（宿主 API 等级）：** v1 的两个字段偏移保持不变。API 1 旧宿主注入的 `PluginHookAPI` 只有 16 字节，**没有** v2 字段，直接读 `structSize` / `abiVersion` 属于越界读；先用 `PENMODS_HOST_API_LEVEL() >= 2`（见 `PluginSDK.h`，经导出的 `penmods_plugin_api_level()` 探测，旧宿主返回 1）确认宿主等级。SDK 的 `PLUGIN_HOOK_EX` / `PLUGIN_UNHOOK` / `PLUGIN_UNHOOK_TARGET` 宏已内置该判断，在旧宿主上返回失败值而不是崩溃。用到 v2 接口的插件应在 `metadata.json` 声明 `"min_api_level": 2`。
 - **多插件链式 Hook：** 宿主在每个目标地址只安装一次底层 inline hook，并维护间接跳转调用链；撤销链头、链中或链尾的任意 Hook 都不会破坏其它插件的调用链。
 - **自动撤销与热重载：** 禁用或卸载插件时，`PluginManager` 会先调用 `destroy_plugin()`，再在 `dlclose` 前自动撤销该插件注册的所有 Hook；重新启用插件时可经由 `init_plugin_with_hook_api` 重新挂载。
 
@@ -206,7 +206,7 @@ void* addr = PLUGIN_SYM("_ZN11YSystemBase8ocrStartEv");
 
 ```cpp
 PLUGIN_HOOK(addr, detour_func, original_func);
-uint64_t handle = PLUGIN_HOOK_EX(addr, detour_func, original_func);
+uint64_t handle = PLUGIN_HOOK_EX(addr, detour_func, original_func);  // 需要宿主 API 等级 >= 2，否则返回 0
 ```
 
 ### PLUGIN_UNHOOK / PLUGIN_UNHOOK_TARGET - 撤销 Hook

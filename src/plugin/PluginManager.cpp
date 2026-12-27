@@ -8,6 +8,7 @@
 #include "system/sound/AudioDaemon.h"
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -69,6 +70,54 @@ int readMinApiLevel(const QJsonObject& obj) {
         return 1;
     }
     return level < 1 ? 1 : level;
+}
+
+bool looksLikeRelativeIconFile(const QString& value) {
+    if (value.startsWith(QLatin1String("./")) || value.startsWith(QLatin1String("../"))
+        || value == QLatin1String("..") || value.contains(QLatin1Char('\\'))) {
+        return true;
+    }
+    const QString lower = value.toLower();
+    return lower.endsWith(QLatin1String(".png")) || lower.endsWith(QLatin1String(".jpg"))
+        || lower.endsWith(QLatin1String(".jpeg")) || lower.endsWith(QLatin1String(".svg"))
+        || lower.endsWith(QLatin1String(".webp")) || lower.endsWith(QLatin1String(".gif"))
+        || lower.endsWith(QLatin1String(".bmp"));
+}
+
+// 解析 metadata.json 的 icon 字段：支持 qrc:/、file:/、image://、http(s)://、
+// 本地绝对路径、插件目录内相对路径，以及宿主内置图标名（如 "settings/plugin"）。
+QString resolvePluginIcon(const QString& pluginPath, const QString& rawIcon) {
+    const QString trimmed = rawIcon.trimmed();
+    if (trimmed.isEmpty()) return {};
+
+    if (trimmed.startsWith(QLatin1String("qrc:/")) || trimmed.startsWith(QLatin1String("file:/"))
+        || trimmed.startsWith(QLatin1String("image://")) || trimmed.startsWith(QLatin1String("http://"))
+        || trimmed.startsWith(QLatin1String("https://"))) {
+        return trimmed;
+    }
+
+    if (trimmed.startsWith(QLatin1Char('/'))) {
+        return QUrl::fromLocalFile(QDir::cleanPath(trimmed)).toString();
+    }
+
+    const QString pluginRoot = QDir::cleanPath(QDir(pluginPath).absolutePath());
+    const QString candidate  = QDir::cleanPath(QDir(pluginRoot).absoluteFilePath(trimmed));
+    const bool    insidePlugin = !pluginRoot.isEmpty() && candidate.startsWith(pluginRoot + QLatin1Char('/'));
+    if (!insidePlugin) {
+        spdlog::warn("Plugin icon path escapes plugin directory, ignoring: {}", trimmed.toStdString());
+        return {};
+    }
+
+    if (QFileInfo(candidate).isFile()) {
+        return QUrl::fromLocalFile(candidate).toString();
+    }
+
+    if (looksLikeRelativeIconFile(trimmed)) {
+        spdlog::warn("Plugin icon file not found in {}: {}", pluginRoot.toStdString(), trimmed.toStdString());
+        return {};
+    }
+
+    return trimmed;
 }
 
 } // namespace
@@ -253,7 +302,7 @@ bool PluginManager::parseMetadata(const QString& path, PluginInfo& info) {
     info.version     = obj["version"].toString();
     info.author      = obj["author"].toString();
     info.description = obj["description"].toString();
-    info.icon        = obj["icon"].toString();
+    info.icon        = resolvePluginIcon(path, obj["icon"].toString());
     info.mainQml     = path + "/" + obj["main_qml"].toString();
     info.mainSo      = obj["main_so"].toString();
     info.path        = path;

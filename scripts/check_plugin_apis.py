@@ -37,6 +37,13 @@ def check_api_level():
         require(field in info_h, f"PluginInfo.h missing {field}")
 
     mgr_cpp = (ROOT / "src/plugin/PluginManager.cpp").read_text(encoding="utf-8")
+    require("resolvePluginIcon(" in mgr_cpp, "PluginManager.cpp missing resolvePluginIcon helper")
+    require('info.icon        = resolvePluginIcon(path, obj["icon"].toString());' in mgr_cpp,
+            "PluginManager.cpp parseMetadata does not resolve plugin icon paths")
+    require("escapes plugin directory" in mgr_cpp,
+            "PluginManager.cpp does not reject icon paths escaping the plugin directory")
+    require("QUrl::fromLocalFile(candidate).toString()" in mgr_cpp,
+            "PluginManager.cpp does not convert relative icon files to file:// URLs")
     require("penmods_plugin_api_level()" in mgr_cpp, "PluginManager.cpp does not export penmods_plugin_api_level")
     require("readMinApiLevel" in mgr_cpp and '"min_api_level"' in mgr_cpp,
             "PluginManager.cpp does not read metadata min_api_level")
@@ -142,7 +149,7 @@ def main():
     check_qml()
     check_cpp()
     check_api_level()
-    print("check_plugin_apis: OK (inputPage, toast, screenGrabber, audioDaemon, mediaSession, api level)")
+    print("check_plugin_apis: OK (inputPage, toast, screenGrabber, audioDaemon, mediaSession, api level, icon path)")
 
 
 if __name__ == "__main__":

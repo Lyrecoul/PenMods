@@ -52,7 +52,7 @@ PenMods 插件是以目录形式安装在 `/userdisk/PenMods/plugins/` 下的扩
 | `version` | string | ✅ | 语义版本号 |
 | `author` | string | 否 | 作者名 |
 | `description` | string | 否 | 插件简介 |
-| `icon` | string | 否 | 相对于插件目录的图标路径；缺省时 UI 显示默认图标 |
+| `icon` | string | 否 | 图标路径或名称：支持插件目录内的相对路径（如 `"icon.png"`、`"assets/icon.svg"`）、`qrc:/`、`file://` 绝对 URL 或宿主内置图标名；缺省或文件不存在时 UI 显示默认图标 |
 | `main_qml` | string | 否 | QML 入口文件的相对路径 |
 | `main_so` | string | 否 | 共享库的相对路径；不含此字段则为纯 QML 插件 |
 | `min_api_level` | number | 否 | 要求的最低宿主插件 API 等级（整数），缺省 `1`；详见下文「宿主版本与 API 等级」 |

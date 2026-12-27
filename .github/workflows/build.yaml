@@ -124,6 +124,9 @@ jobs:
       - name: 校验聊天草稿、工具卡片和搜索开关
         run: python3 scripts/check_chatbot_qml.py
 
+      - name: 校验可选 zram 交换开关与开机脚本
+        run: python3 scripts/check_zram_swap.py
+
       - name: 校验聊天消息清洗与流式文本解析
         run: |
           python3 scripts/check_message_sanitizer.py

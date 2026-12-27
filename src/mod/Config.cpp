@@ -34,6 +34,12 @@ Config::Config() : Logger("Config") {
         {"column_db", {
              {"patch", true}
         }},
+        // 可选 zram 压缩交换：默认关闭；size_mb 为逻辑大小（压缩后只占部分内存），
+        // 修改后于下次启用/重启生效。
+        {"zram", {
+            {"enabled", false},
+            {"size_mb", 192}
+        }},
         {"dev", {
             {"offline_rm", true}
         }},

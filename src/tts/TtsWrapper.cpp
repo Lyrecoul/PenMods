@@ -83,6 +83,14 @@ void TtsWrapper::speakChinese(const QString& word) {
     speak(word, "zh-CHS", QString(), 0);
 }
 
+void TtsWrapper::speakJapanese(const QString& word) {
+    speak(word, "ja", QString(), 0);
+}
+
+void TtsWrapper::speakKorean(const QString& word) {
+    speak(word, "ko", QString(), 0);
+}
+
 void TtsWrapper::stop() {
     void* sc = soundCenter();
     if (!sc || !m_stopFn) return;

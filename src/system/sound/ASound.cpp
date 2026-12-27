@@ -9,11 +9,13 @@
 #include "common/Event.h"
 #include "common/Utils.h"
 
+#include <dlfcn.h>
+
 namespace mod {
 
 ASound::ASound() : Logger("ASound") {
 
-    mVoiceDb = {0.0, -50.0};
+    mVoiceDb = {-50.0, 0.0};
 
     connect(&Event::getInstance(), &Event::uiCompleted, this, &ASound::onUiCompleted);
 }
@@ -33,20 +35,61 @@ bool ASound::_resetConfig() {
                        .replace("{mindb}", QString::number(mVoiceDb.min, 'f', 1))
                        .replace("{maxdb}", QString::number(mVoiceDb.max, 'f', 1))
                        .toStdString();
-    std::ofstream ofile(cfg.mPath);
-    if (ofile.good()) {
+
+    auto writeConfig = [&content](const std::string& path) -> bool {
+        std::ofstream ofile(path);
+        if (!ofile.good()) {
+            return false;
+        }
         ofile << content;
-    } else {
+        ofile.flush();
+        return ofile.good();
+    };
+
+    bool ok = writeConfig(cfg.mPath);
+    if (!ok) {
+        exec("mount -o remount,rw /");
+        ok = writeConfig(cfg.mPath);
+    }
+    if (!ok) {
+        warn("ASound: failed to write {}", cfg.mPath);
         return false;
     }
-    ofile.close();
-    ofile.open("/etc/asound.conf");
-    if (ofile.good()) {
-        ofile << content;
-    } else {
-        return false;
+
+    if (cfg.mPath != "/etc/asound.conf") {
+        bool etcOk = writeConfig("/etc/asound.conf");
+        if (!etcOk) {
+            exec("mount -o remount,rw /");
+            etcOk = writeConfig("/etc/asound.conf");
+        }
+        if (!etcOk) {
+            warn("ASound: failed to write /etc/asound.conf");
+            return false;
+        }
     }
-    ofile.close();
+
+    // 设备端 libasound 1.1.5 的 snd_config_update_r() 只检查 /usr/share/alsa/alsa.conf
+    // 的时间戳，不会感知 /etc/asound.conf 被重写，导致同进程内的 FFmpegPlayer 继续使用
+    // 旧的 softvol dB 范围。这里主动释放进程内 ALSA 配置缓存，使下次 snd_pcm_open 生效。
+    int   rc     = -1;
+    void* handle = nullptr;
+    auto  fn     = reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "snd_config_update_free_global"));
+    if (!fn) {
+        handle = dlopen("libasound.so.2", RTLD_LAZY | RTLD_NOLOAD);
+        if (handle) {
+            fn = reinterpret_cast<int (*)()>(dlsym(handle, "snd_config_update_free_global"));
+        }
+    }
+    if (fn) {
+        rc = fn();
+    }
+    if (handle) {
+        dlclose(handle);
+    }
+    info("ASound: updated /etc/asound.conf (min_dB={:.1f}, max_dB={:.1f}), refreshed ALSA cache (rc={})",
+         mVoiceDb.min,
+         mVoiceDb.max,
+         rc);
     return true;
 }
 

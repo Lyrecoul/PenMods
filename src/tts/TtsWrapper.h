@@ -39,6 +39,8 @@ public:
     Q_INVOKABLE void speak(const QString& word, const QString& lang = "en", const QString& phonetic = QString(), int type = 0);
     Q_INVOKABLE void speakEnglish(const QString& word);
     Q_INVOKABLE void speakChinese(const QString& word);
+    Q_INVOKABLE void speakJapanese(const QString& word);
+    Q_INVOKABLE void speakKorean(const QString& word);
     Q_INVOKABLE void stop();
     Q_INVOKABLE bool isPlaying();
 

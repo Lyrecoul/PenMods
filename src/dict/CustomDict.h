@@ -12,6 +12,7 @@
 
 #include <map>
 #include <memory>
+#include <vector>
 
 namespace mod {
 
@@ -127,8 +128,12 @@ private:
     /// 取（或打开）某本词典的读取器；失败返回 nullptr
     Vendor* readerFor(const Entry& entry);
 
-    /// 在 word 命中的第一本词典里取原始记录（空 = 未命中）
-    bool rawRecordFor(const QString& word, Entry const** entry, QString* record);
+    /// 在所有命中的自造词典里取原始记录（空 = 未命中）
+    struct Hit {
+        Entry const* entry = nullptr;
+        QString      record;
+    };
+    std::vector<Hit> rawRecordsFor(const QString& word);
 
     /// 拆掉结果页返回的 "词\tJSON" 前缀
     static QString stripWordPrefix(const QString& raw);

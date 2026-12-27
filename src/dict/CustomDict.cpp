@@ -14,6 +14,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QQmlContext>
@@ -345,8 +346,9 @@ bool CustomDict::ensureOpen() {
     return true;
 }
 
-bool CustomDict::rawRecordFor(const QString& word, Entry const** entry, QString* record) {
+std::vector<CustomDict::Hit> CustomDict::rawRecordsFor(const QString& word) {
     rescanIfChanged(); // 用户刚丢进来的词典，下一次查询就能用，不必重启
+    std::vector<Hit> hits;
     for (const Entry& candidate : mEntries) {
         Vendor* vendor = readerFor(candidate);
         if (!vendor) {
@@ -356,43 +358,57 @@ bool CustomDict::rawRecordFor(const QString& word, Entry const** entry, QString*
         if (raw.isEmpty()) {
             continue;
         }
-        *entry  = &candidate;
-        *record = stripWordPrefix(raw);
-        return true;
+        const QString stripped = stripWordPrefix(raw);
+        if (stripped.isEmpty()) {
+            continue;
+        }
+        hits.push_back(Hit{&candidate, stripped});
     }
-    return false;
+    return hits;
 }
 
-/// 主查询（结果页）里的一段自造词典内容
+/// 主查询（结果页）里的自造词典内容
 ///
 /// 结果页按 dictType 选择渲染器，宿主没有"自定义词典"这个类型，所以这里用一个宿主不会派发的值，
 /// 由 PenMods 的 QML（dicts/YDictTypeDtPenMods.qml）渲染。内容是一个薄包装：
-/// {"name": 词典名, "word": 词, "record": 原始记录}（记录不是 JSON 时用 "raw": 文本）。
+/// 保留顶层首条字段兼容旧 QML，并用 "entries" 数组携带所有命中的词典：
+/// {"name": ..., "word": ..., "record"/"raw": ..., "entries": [{"name": ..., "word": ..., "record"/"raw": ...}, ...]}.
 QString CustomDict::payloadFor(const QString& word) {
     const QString key = word.trimmed();
-    if (key.isEmpty() || mEntries.empty()) {
+    if (key.isEmpty()) {
         return {};
     }
-    Entry const* entry = nullptr;
-    QString      record;
-    if (!rawRecordFor(key, &entry, &record) || !entry) {
+    const auto hits = rawRecordsFor(key);
+    if (hits.empty()) {
         debug("payloadFor: no custom dict has {}", key.toStdString());
         return {};
     }
-    debug("payloadFor: hit in {} ({} bytes)", entry->name.toStdString(), record.size());
+    debug("payloadFor: {} custom dict hit(s) for {}", hits.size(), key.toStdString());
 
-    QJsonObject wrapper{
-        {QStringLiteral("name"), entry->name},
-        {QStringLiteral("word"), key        },
-    };
-    QJsonParseError     error{};
-    const QJsonDocument document = QJsonDocument::fromJson(record.toUtf8(), &error);
-    if (error.error == QJsonParseError::NoError && document.isObject()) {
-        wrapper.insert(QStringLiteral("record"), document.object());
-    } else {
-        wrapper.insert(QStringLiteral("raw"), record);
+    QJsonArray entries;
+    for (const Hit& hit : hits) {
+        if (!hit.entry) {
+            continue;
+        }
+        QJsonObject item{
+            {QStringLiteral("name"), hit.entry->name},
+            {QStringLiteral("word"), key            },
+        };
+        QJsonParseError     error{};
+        const QJsonDocument document = QJsonDocument::fromJson(hit.record.toUtf8(), &error);
+        if (error.error == QJsonParseError::NoError && document.isObject()) {
+            item.insert(QStringLiteral("record"), document.object());
+        } else {
+            item.insert(QStringLiteral("raw"), hit.record);
+        }
+        entries.append(item);
+    }
+    if (entries.isEmpty()) {
+        return {};
     }
 
+    QJsonObject wrapper = entries.first().toObject();
+    wrapper.insert(QStringLiteral("entries"), entries);
     return QString::fromUtf8(QJsonDocument(wrapper).toJson(QJsonDocument::Compact));
 }
 

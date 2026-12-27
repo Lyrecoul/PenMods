@@ -294,8 +294,11 @@ void ZramSwap::scheduleApply(bool enable, bool rollback) {
                 // Put the persisted preference back to what is still in effect.
                 mCfg["enabled"] = !enable;
                 WRITE_CFG;
-                if (enable) removeInitScript();
-                else installInitScript();
+                if (enable) {
+                    removeInitScript();
+                } else {
+                    installInitScript();
+                }
                 emit stateChanged();
                 showToast(QStringLiteral("ZRAM 切换失败：%1").arg(error).toStdString(), "#E9900C");
             },

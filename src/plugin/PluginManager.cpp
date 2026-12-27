@@ -17,6 +17,12 @@
 #include <QUrl>
 #include <dlfcn.h>
 
+// 供外部插件用 dlsym(RTLD_DEFAULT, "penmods_plugin_api_level") 探测宿主 API 等级。
+// API 1 的旧宿主没有这个符号；SDK 的 PENMODS_HOST_API_LEVEL() 依赖它，见 PluginSDK.h。
+extern "C" __attribute__((visibility("default"))) int penmods_plugin_api_level() {
+    return PENMODS_PLUGIN_API_LEVEL;
+}
+
 namespace mod {
 
 namespace {
@@ -46,6 +52,23 @@ std::string resolvePluginIdForAddr(void* addr) {
         }
     }
     return t_activePluginId;
+}
+
+// metadata.json 的 min_api_level：缺省 1；非正数或无法识别的值一律按 1（不限制）
+int readMinApiLevel(const QJsonObject& obj) {
+    const QJsonValue value = obj.value("min_api_level");
+    int     level = 1;
+    if (value.isDouble()) {
+        level = value.toInt(1);
+    } else if (value.isString()) {
+        bool      ok    = false;
+        const int parsed = value.toString().toInt(&ok);
+        if (ok) level = parsed;
+    } else if (!value.isUndefined() && !value.isNull()) {
+        spdlog::warn("metadata.json: min_api_level is not a number, treated as 1");
+        return 1;
+    }
+    return level < 1 ? 1 : level;
 }
 
 } // namespace
@@ -161,14 +184,28 @@ void PluginManager::scanAndLoadAll() {
             info.isLocked = lockedFlag.exists();
 
             spdlog::info(
-                "Found plugin: {} (ID: {}, Enabled: {}, Locked: {})",
+                "Found plugin: {} (ID: {}, Enabled: {}, Locked: {}, MinAPI: {})",
                 info.name.toStdString(),
                 info.id.toStdString(),
                 info.isEnabled,
-                info.isLocked
+                info.isLocked,
+                info.minApiLevel
             );
 
-            if (info.isEnabled && !info.mainSo.isEmpty()) {
+            if (info.minApiLevel > PENMODS_PLUGIN_API_LEVEL) {
+                // 插件要求更高的插件 API：不加载 SO，也不写 .disabled —— 否则升级宿主后
+                // 插件仍会保持禁用（loadSo 失败路径的行为）。用户开关偏好原样保留，UI 显示原因。
+                info.incompatible = true;
+                info.incompatibleReason = QStringLiteral("需要 PenMods 插件 API %1（当前仅支持 API %2）")
+                                              .arg(info.minApiLevel)
+                                              .arg(PENMODS_PLUGIN_API_LEVEL);
+                spdlog::warn(
+                    "Plugin {} requires plugin API {}, host provides {}; skipped without disabling",
+                    info.id.toStdString(),
+                    info.minApiLevel,
+                    PENMODS_PLUGIN_API_LEVEL
+                );
+            } else if (info.isEnabled && !info.mainSo.isEmpty()) {
                 if (previouslyLoadedIds.contains(info.id)) {
                     spdlog::info("Plugin SO already loaded, skipping reload: {}", info.id.toStdString());
                     info.isLoaded = true;
@@ -220,6 +257,7 @@ bool PluginManager::parseMetadata(const QString& path, PluginInfo& info) {
     info.mainQml     = path + "/" + obj["main_qml"].toString();
     info.mainSo      = obj["main_so"].toString();
     info.path        = path;
+    info.minApiLevel = readMinApiLevel(obj);
 
     return !info.id.isEmpty();
 }
@@ -360,6 +398,14 @@ void PluginManager::unloadSo(const QString& pluginId) {
 bool PluginManager::togglePlugin(QString pluginId, bool enable) {
     for (auto& plugin : m_plugins) {
         if (plugin.id == pluginId) {
+            if (plugin.incompatible && enable) {
+                spdlog::warn(
+                    "Plugin {} cannot be enabled: {}",
+                    plugin.id.toStdString(),
+                    plugin.incompatibleReason.toStdString()
+                );
+                return false;
+            }
             if (plugin.isEnabled == enable) {
                 spdlog::info(
                     "Plugin {} is already {}. No action needed.",
@@ -488,6 +534,8 @@ int PluginManager::verifyPluginPassword(const QString& pluginId, const QString& 
 QString PluginManager::getPluginMainQml(const QString& pluginId) {
     const PluginInfo* plugin = findPlugin(pluginId);
     if (!plugin) return QString();
+    // 不兼容宿主 API 等级的插件从未加载，入口也不允许打开。
+    if (plugin->incompatible) return QString();
     // 创建失败、取消或关闭页面后，再次获取入口仍需重新校验密码。
     if (plugin->isLocked && !m_pluginOpenGrants.remove(plugin->id)) return QString();
     // 必须返回 file:// URL 而不是本地绝对路径：QML 里 YDynamicPageStack.show() 会把以 "/"

@@ -19,6 +19,7 @@ class Mod : public QObject, public Singleton<Mod> {
 
     Q_PROPERTY(bool trustedDevice READ isTrustedDevice);
     Q_PROPERTY(QString version READ getVersionStr NOTIFY versionChanged);
+    Q_PROPERTY(int pluginApiLevel READ getPluginApiLevel CONSTANT)
     Q_PROPERTY(int cachedSymCount READ getCachedSymCount NOTIFY cachedSymCountChanged);
     Q_PROPERTY(QString buildInfo READ getBuildInfoStr NOTIFY buildInfoChanged)
     Q_PROPERTY(bool voiceChatEnabled READ getVoiceChatEnabled WRITE setVoiceChatEnabled NOTIFY voiceChatEnabledChanged)
@@ -41,6 +42,9 @@ public:
     [[nodiscard]] bool isTrustedDevice() const;
 
     [[nodiscard]] QString getVersionStr() const;
+
+    /// 宿主插件 API 等级（PENMODS_PLUGIN_API_LEVEL，见 PluginSDK.h）；QML 插件用它判断可用接口
+    [[nodiscard]] int getPluginApiLevel() const;
 
     [[nodiscard]] int getCachedSymCount() const;
 

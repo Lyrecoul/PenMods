@@ -30,6 +30,10 @@ QJsonObject QmlPluginWrapper::getPluginInfo(int index) {
     obj["loaded"]  = plugin.isLoaded;
     obj["locked"]  = plugin.isLocked;
     obj["icon"]    = plugin.icon.isEmpty() ? "settings/plugin" : plugin.icon;
+    // 插件 API 等级协商结果：incompatible=true 时不加载 SO、保留 enabled 偏好，UI 应显示原因并禁用开关
+    obj["minApiLevel"]        = plugin.minApiLevel;
+    obj["incompatible"]       = plugin.incompatible;
+    obj["incompatibleReason"] = plugin.incompatibleReason;
 
     // 已上锁的插件通过密码校验后，用 getPluginMainQml() 单独获取入口。
     if (plugin.isLocked)

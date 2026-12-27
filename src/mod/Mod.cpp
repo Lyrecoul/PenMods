@@ -9,6 +9,7 @@
 #include "chatbot/Backend.h"
 
 #include "mod/Config.h"
+#include "plugin/PluginSDK.h"
 #include "wallpaper/WallpaperManager.h"
 
 #include "base/YPointer.h"
@@ -92,6 +93,8 @@ Mod::Mod() {
 bool Mod::isTrustedDevice() const { return true; }
 
 QString Mod::getVersionStr() const { return VERSION_STRING; }
+
+int Mod::getPluginApiLevel() const { return PENMODS_PLUGIN_API_LEVEL; }
 
 int Mod::getCachedSymCount() const { return static_cast<int>(SymDB::getInstance().count()); }
 

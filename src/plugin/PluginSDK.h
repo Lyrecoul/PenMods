@@ -32,6 +32,75 @@
 
 #include <cstdint>
 
+// ==================== 宿主插件 API 等级 ====================
+
+/**
+ * @brief 当前 PenMods 提供的插件 API 等级
+ *
+ * 版本号字符串（mod.version）每次发布都会变，且与插件接口集合不一一对应，
+ * 插件判断宿主能力请以 API 等级为准。等级只在插件可见接口变化时递增：
+ *   1 — 基线：PluginHookAPI v1、PluginMediaAPI v1
+ *   2 — PluginHookAPI v2（hookFunctionEx / unhookFunction / unhookByTarget）、
+ *       共享 inputPage、toast / screenGrabber / audioDaemon、
+ *       mod.pluginApiLevel 与 penmods_plugin_api_level()
+ *
+ * 插件在 metadata.json 中用 min_api_level 声明要求的最低等级；
+ * 宿主等级不足时插件不会被加载（也不会被写 .disabled 永久禁用）。
+ */
+#define PENMODS_PLUGIN_API_LEVEL 2
+
+/**
+ * @brief 宿主导出的等级查询符号（C 链接：int penmods_plugin_api_level(void)）
+ * API 1 的旧宿主没有这个符号。
+ */
+#define PENMODS_HOST_API_LEVEL_SYMBOL "penmods_plugin_api_level"
+
+#if defined(__linux__) || defined(__ANDROID__) || defined(__unix__)
+#include <dlfcn.h>
+// 插件未链接 -ldl 时退化为弱引用，探测失败按 API 1 处理，而不是让插件加载失败
+#if defined(__GNUC__)
+#pragma weak dlopen
+#pragma weak dlsym
+#pragma weak dlclose
+#endif
+
+/**
+ * @brief 探测当前宿主实际提供的插件 API 等级（可在 API 1 旧宿主上安全调用）
+ *
+ * API 1 宿主没有该符号，PluginHookAPI 也只有 16 字节（没有 v2 字段），
+ * 直接读 abiVersion / structSize 属于越界读。因此 v2 特性必须先用本函数确认；
+ * SDK 的 PLUGIN_HOOK_EX / PLUGIN_UNHOOK* 宏已内置这一判断。
+ */
+static inline int penmods_host_api_level(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+
+    int level = 1;
+    if (dlsym) {
+        typedef int (*LevelFn)(void);
+        LevelFn fn = (LevelFn)dlsym(RTLD_DEFAULT, PENMODS_HOST_API_LEVEL_SYMBOL);
+        if (!fn && dlopen) {
+            // 宿主也可能以 RTLD_LOCAL 加载，取已加载句柄再查一次
+            void* handle = dlopen("libPenMods.so", RTLD_LAZY | RTLD_NOLOAD);
+            if (handle) {
+                fn = (LevelFn)dlsym(handle, PENMODS_HOST_API_LEVEL_SYMBOL);
+                if (dlclose) dlclose(handle);
+            }
+        }
+        if (fn) {
+            const int v = fn();
+            if (v > 0) level = v;
+        }
+    }
+    cached = level;
+    return cached;
+}
+
+#define PENMODS_HOST_API_LEVEL() (penmods_host_api_level())
+#else
+#define PENMODS_HOST_API_LEVEL() (1)
+#endif
+
 /**
  * @brief Hook API ABI 版本，宿主填入 PluginHookAPI::abiVersion
  */
@@ -288,17 +357,21 @@ extern PluginMediaAPI* g_media_api;
 #define PLUGIN_HOOK(target, detour, original) \
     (g_hook_api ? g_hook_api->hookFunction(target, (void*)(detour), (void**)&(original)) : -1)
 
+// v2 字段只存在于 API 2 宿主；先查等级再读 structSize，旧宿主上不会越界读
 #define PLUGIN_HOOK_EX(target, detour, original)                                                                       \
-    ((g_hook_api && g_hook_api->structSize >= sizeof(PluginHookAPI) && g_hook_api->hookFunctionEx)                     \
+    ((PENMODS_HOST_API_LEVEL() >= 2 && g_hook_api && g_hook_api->structSize >= sizeof(PluginHookAPI) &&                \
+      g_hook_api->hookFunctionEx)                                                                                      \
          ? g_hook_api->hookFunctionEx(target, (void*)(detour), (void**)&(original))                                    \
          : 0u)
 
 #define PLUGIN_UNHOOK(handle)                                                                                          \
-    ((g_hook_api && g_hook_api->structSize >= sizeof(PluginHookAPI) && g_hook_api->unhookFunction)                     \
+    ((PENMODS_HOST_API_LEVEL() >= 2 && g_hook_api && g_hook_api->structSize >= sizeof(PluginHookAPI) &&                \
+      g_hook_api->unhookFunction)                                                                                      \
          ? g_hook_api->unhookFunction(handle)                                                                          \
          : -1)
 
 #define PLUGIN_UNHOOK_TARGET(target, detour)                                                                           \
-    ((g_hook_api && g_hook_api->structSize >= sizeof(PluginHookAPI) && g_hook_api->unhookByTarget)                     \
+    ((PENMODS_HOST_API_LEVEL() >= 2 && g_hook_api && g_hook_api->structSize >= sizeof(PluginHookAPI) &&                \
+      g_hook_api->unhookByTarget)                                                                                      \
          ? g_hook_api->unhookByTarget(target, (void*)(detour))                                                         \
          : -1)

@@ -17,6 +17,58 @@ def require(condition, message):
         raise SystemExit("check_plugin_apis: " + message)
 
 
+def check_api_level():
+    """Plugin API level negotiation (PluginSDK.h / PluginManager / Mod / QML page)."""
+    sdk = (ROOT / "src/plugin/PluginSDK.h").read_text(encoding="utf-8")
+    require("#define PENMODS_PLUGIN_API_LEVEL 2" in sdk, "PluginSDK.h missing PENMODS_PLUGIN_API_LEVEL 2")
+    require("PENMODS_HOST_API_LEVEL_SYMBOL" in sdk, "PluginSDK.h missing exported symbol name")
+    require("penmods_plugin_api_level" in sdk and "PENMODS_HOST_API_LEVEL()" in sdk,
+            "PluginSDK.h missing host API level probe")
+    for macro in ("PLUGIN_HOOK_EX", "PLUGIN_UNHOOK", "PLUGIN_UNHOOK_TARGET"):
+        marker = "#define " + macro + "("
+        require(marker in sdk, f"PluginSDK.h missing {macro}")
+        body = sdk[sdk.index(marker):sdk.index(marker) + 500]
+        # v2 fields must be gated on the host API level; API 1 hosts have a 16-byte struct
+        require("PENMODS_HOST_API_LEVEL() >= 2" in body,
+                f"{macro} must check PENMODS_HOST_API_LEVEL() before reading structSize")
+
+    info_h = (ROOT / "src/plugin/PluginInfo.h").read_text(encoding="utf-8")
+    for field in ("minApiLevel", "incompatible", "incompatibleReason"):
+        require(field in info_h, f"PluginInfo.h missing {field}")
+
+    mgr_cpp = (ROOT / "src/plugin/PluginManager.cpp").read_text(encoding="utf-8")
+    require("penmods_plugin_api_level()" in mgr_cpp, "PluginManager.cpp does not export penmods_plugin_api_level")
+    require("readMinApiLevel" in mgr_cpp and '"min_api_level"' in mgr_cpp,
+            "PluginManager.cpp does not read metadata min_api_level")
+    require("incompatible = true" in mgr_cpp and "incompatibleReason" in mgr_cpp,
+            "PluginManager.cpp missing incompatible state handling")
+    # incompatible plugins must not be auto-disabled (load-failure path writes .disabled)
+    require("skipped without disabling" in mgr_cpp, "PluginManager.cpp does not keep incompatible plugins un-disabled")
+
+    wrapper = (ROOT / "src/plugin/QmlPluginWrapper.cpp").read_text(encoding="utf-8")
+    for field in ('"minApiLevel"', '"incompatible"', '"incompatibleReason"'):
+        require(field in wrapper, f"QmlPluginWrapper.cpp missing {field} in getPluginInfo")
+
+    mod_h = (ROOT / "src/mod/Mod.h").read_text(encoding="utf-8")
+    mod_cpp = (ROOT / "src/mod/Mod.cpp").read_text(encoding="utf-8")
+    require("Q_PROPERTY(int pluginApiLevel READ getPluginApiLevel CONSTANT)" in mod_h,
+            "Mod.h missing pluginApiLevel property")
+    require("Mod::getPluginApiLevel() const { return PENMODS_PLUGIN_API_LEVEL; }" in mod_cpp,
+            "Mod.cpp getPluginApiLevel does not return PENMODS_PLUGIN_API_LEVEL")
+
+    resources = {
+        path: data.decode("utf-8")
+        for path, data, _ in extract(QRC.read_text(encoding="utf-8"))
+        if path.endswith(".qml")
+    }
+    page = resources.get("qml/PluginManager.qml")
+    require(page is not None, "qml/PluginManager.qml missing from qrc_qml.h")
+    require("model.incompatible" in page and "incompatibleReason" in page,
+            "PluginManager.qml does not surface incompatible plugins")
+    require("enabled: model.incompatible !== true" in page,
+            "PluginManager.qml does not disable the switch for incompatible plugins")
+
+
 def check_qml():
     resources = {
         path: data.decode("utf-8")
@@ -89,7 +141,8 @@ def check_cpp():
 def main():
     check_qml()
     check_cpp()
-    print("check_plugin_apis: OK (inputPage, toast, screenGrabber, audioDaemon, mediaSession)")
+    check_api_level()
+    print("check_plugin_apis: OK (inputPage, toast, screenGrabber, audioDaemon, mediaSession, api level)")
 
 
 if __name__ == "__main__":

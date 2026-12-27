@@ -438,6 +438,14 @@ Package `com.github.penuniverse` (1.0). Context properties registered in Engine.
 
 Plugins live in `/userdisk/PenMods/plugins/<id>/` with `metadata.json` and optional `.so`. The `.so` must export `init_plugin()` and optionally `init_plugin_with_hook_api(PluginHookAPI*)` or `init_plugin_with_media_api(PluginMediaAPI*)`. `PluginSDK.h` defines the public C ABI. Disabled via `.disabled` marker file.
 
+- Plugin API level (`PENMODS_PLUGIN_API_LEVEL` in `PluginSDK.h`, currently `2`) is the single source of truth for
+  host/plugin interface compatibility; bump it when a plugin-visible interface is added/removed and update the table in
+  `doc/PLUGIN_DEV_GUIDE.md`. The host exports `penmods_plugin_api_level()` (`PluginManager.cpp`); C plugins probe it
+  with `PENMODS_HOST_API_LEVEL()` — never read `structSize`/`abiVersion` without that check first (an API 1 host passes
+  a 16-byte `PluginHookAPI` and reading v2 fields is out of bounds). `metadata.json` `min_api_level` above the host
+  level marks the plugin `incompatible`: no SO load, `incompatible=true` + `incompatibleReason`, and **never** write
+  `.disabled` on this path (the plugin must recover automatically after a host upgrade). `mod.pluginApiLevel` exposes
+  the level to QML; `scripts/check_plugin_apis.py` asserts the wiring.
 - `.so` files are loaded eagerly at startup (`PluginManager` constructor) and the `init_plugin*` entry points run inside
   `BeforeMain`, i.e. before any `QCoreApplication`/UI exists; a plugin's `attach_engine` runs later at
   `beforeUiInitialization`. Plugin QML (`main_qml`) is only loaded on demand by the plugin manager page.

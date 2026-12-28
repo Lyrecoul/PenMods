@@ -1,9 +1,18 @@
 --- a/libavcodec/rkmppdec.c
 +++ b/libavcodec/rkmppdec.c
-@@ -1,5 +1,6 @@
+@@ -30,6 +30,7 @@
+ #include "codec_internal.h"
+ #include "decode.h"
+ #include "hwconfig.h"
++#include "internal.h"
+ #include "libavutil/buffer.h"
+ #include "libavutil/common.h"
+ #include "libavutil/frame.h"
+@@ -561,6 +562,7 @@
      ret = decoder->mpi->reset(decoder->ctx);
      if (ret == MPP_OK) {
          decoder->first_packet = 1;
 +        decoder->eos_reached = 0;
      } else
          av_log(avctx, AV_LOG_ERROR, "Failed to reset MPI (code = %d)\n", ret);
+ }

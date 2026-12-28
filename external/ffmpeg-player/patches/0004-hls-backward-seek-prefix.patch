@@ -1,0 +1,286 @@
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -161,6 +161,8 @@
+ 
+     int64_t seek_timestamp;
+     int seek_flags;
++    int64_t seek_seq_no;
++    int reopen_mov;
+     int seek_stream_index; /* into subdemuxer stream array */
+ 
+     /* Renditions associated with this playlist, if any.
+@@ -2031,6 +2033,48 @@
+     return 0;
+ }
+ 
++/* Initial open and fMP4 seeks must use the same custom IO and segment options. */
++static int open_playlist_input(struct playlist *pls, AVFormatContext **ctx,
++                               const AVInputFormat *in_fmt)
++{
++    AVFormatContext *s = pls->parent;
++    HLSContext *c = s->priv_data;
++    struct segment *seg = current_segment(pls);
++    AVDictionary *options = NULL;
++    int ret;
++
++    (*ctx)->pb       = &pls->pb.pub;
++    (*ctx)->io_open  = nested_io_open;
++    (*ctx)->flags   |= s->flags & ~AVFMT_FLAG_CUSTOM_IO;
++    if ((ret = ff_copy_whiteblacklists(*ctx, s)) < 0)
++        goto fail;
++
++    if (seg && seg->key_type == KEY_SAMPLE_AES) {
++        if (strstr(in_fmt->name, "mov")) {
++            char key[33];
++            ff_data_to_hex(key, pls->key, sizeof(pls->key), 0);
++            av_dict_set(&options, "decryption_key", key, 0);
++        } else if (!c->crypto_ctx.aes_ctx) {
++            c->crypto_ctx.aes_ctx = av_aes_alloc();
++            if (!c->crypto_ctx.aes_ctx) {
++                ret = AVERROR(ENOMEM);
++                goto fail;
++            }
++        }
++    }
++    if ((ret = av_dict_copy(&options, c->seg_format_opts, 0)) < 0)
++        goto fail;
++    ret = avformat_open_input(ctx, pls->segments[0]->url, in_fmt, &options);
++    av_dict_free(&options);
++    return ret;
++
++fail:
++    av_dict_free(&options);
++    avformat_free_context(*ctx);
++    *ctx = NULL;
++    return ret;
++}
++
+ static int hls_read_header(AVFormatContext *s)
+ {
+     HLSContext *c = s->priv_data;
+@@ -2146,7 +2190,6 @@
+         struct playlist *pls = c->playlists[i];
+         const AVInputFormat *in_fmt = NULL;
+         char *url;
+-        AVDictionary *options = NULL;
+         struct segment *seg = NULL;
+ 
+         if (!(pls->ctx = avformat_alloc_context()))
+@@ -2251,33 +2294,7 @@
+             av_free(url);
+         }
+ 
+-        seg = current_segment(pls);
+-        if (seg && seg->key_type == KEY_SAMPLE_AES) {
+-            if (strstr(in_fmt->name, "mov")) {
+-                char key[33];
+-                ff_data_to_hex(key, pls->key, sizeof(pls->key), 0);
+-                av_dict_set(&options, "decryption_key", key, 0);
+-            } else if (!c->crypto_ctx.aes_ctx) {
+-                c->crypto_ctx.aes_ctx = av_aes_alloc();
+-                if (!c->crypto_ctx.aes_ctx) {
+-                    avformat_free_context(pls->ctx);
+-                    pls->ctx = NULL;
+-                    return AVERROR(ENOMEM);
+-                }
+-            }
+-        }
+-
+-        pls->ctx->pb       = &pls->pb.pub;
+-        pls->ctx->io_open  = nested_io_open;
+-        pls->ctx->flags   |= s->flags & ~AVFMT_FLAG_CUSTOM_IO;
+-
+-        if ((ret = ff_copy_whiteblacklists(pls->ctx, s)) < 0)
+-            return ret;
+-
+-        av_dict_copy(&options, c->seg_format_opts, 0);
+-
+-        ret = avformat_open_input(&pls->ctx, pls->segments[0]->url, in_fmt, &options);
+-        av_dict_free(&options);
++        ret = open_playlist_input(pls, &pls->ctx, in_fmt);
+         if (ret < 0)
+             return ret;
+ 
+@@ -2416,6 +2433,56 @@
+     return av_compare_mod(scaled_ts_a, scaled_ts_b, 1LL << 33);
+ }
+ 
++static void reset_seek_reader(struct playlist *pls)
++{
++    AVIOContext *const pb = &pls->pb.pub;
++    ff_format_io_close(pls->parent, &pls->input);
++    pls->input_read_done = 0;
++    ff_format_io_close(pls->parent, &pls->input_next);
++    pls->input_next_requested = 0;
++    av_packet_unref(pls->pkt);
++    pls->cur_seg_offset = 0;
++    /* A deliberate rewind is not a stalled or wrapped live playlist. */
++    pls->last_seq_no = -1;
++    pls->m3u8_hold_counters = 0;
++    pb->error = 0;
++    pb->eof_reached = 0;
++    pb->buf_end = pb->buf_ptr = pb->buffer;
++    pb->buf_ptr_max = pb->buffer;
++    pb->checksum_ptr = NULL;
++    pb->pos = 0;
++    ff_read_frame_flush(pls->ctx);
++    /* MOV caches fragment offsets and sample cursors beyond the packet queue.
++     * Reparse EXT-X-MAP only for playlists that are actually read after seek. */
++    pls->reopen_mov = pls->n_init_sections && pls->ctx->iformat &&
++                      av_match_name("mov", pls->ctx->iformat->name);
++    if (pls->reopen_mov && pls->cur_init_section)
++        pls->init_sec_buf_read_offset = 0;
++    else
++        pls->cur_init_section = NULL;
++}
++
++static int reopen_mov_after_seek(struct playlist *pls)
++{
++    AVFormatContext *next = avformat_alloc_context();
++    int ret;
++
++    if (!next)
++        return AVERROR(ENOMEM);
++    next->probesize = pls->ctx->probesize;
++    next->max_analyze_duration = pls->ctx->max_analyze_duration;
++    next->interrupt_callback = pls->ctx->interrupt_callback;
++    ret = open_playlist_input(pls, &next, pls->ctx->iformat);
++    if (ret < 0)
++        return ret;
++    /* The playlist owns the shared AVIOContext and the parent stream indices. */
++    pls->ctx->pb = NULL;
++    avformat_close_input(&pls->ctx);
++    pls->ctx = next;
++    pls->reopen_mov = 0;
++    return 0;
++}
++
+ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+ {
+     HLSContext *c = s->priv_data;
+@@ -2433,10 +2500,20 @@
+                 int64_t ts_diff;
+                 AVRational tb;
+                 struct segment *seg = NULL;
++                if (pls->reopen_mov && (ret = reopen_mov_after_seek(pls)) < 0)
++                    return ret;
+                 ret = av_read_frame(pls->ctx, pls->pkt);
+                 if (ret < 0) {
+                     if (!avio_feof(&pls->pb.pub) && ret != AVERROR_EOF)
+                         return ret;
++                    if (pls->seek_timestamp != AV_NOPTS_VALUE &&
++                        (pls->seek_flags & AVSEEK_FLAG_BACKWARD) &&
++                        !(pls->seek_flags & AVSEEK_FLAG_ANY) &&
++                        pls->seek_seq_no > pls->start_seq_no) {
++                        pls->cur_seq_no = --pls->seek_seq_no;
++                        reset_seek_reader(pls);
++                        continue;
++                    }
+                     break;
+                 } else {
+                     /* stream_index check prevents matching picture attachments etc. */
+@@ -2471,9 +2548,27 @@
+                     }
+ 
+                     tb = get_timebase(pls);
+-                    ts_diff = av_rescale_rnd(pls->pkt->dts, AV_TIME_BASE,
+-                                            tb.den, AV_ROUND_DOWN) -
++                    ts_diff = av_rescale_q_rnd(pls->pkt->dts, tb,
++                                              AV_TIME_BASE_Q, AV_ROUND_DOWN) -
+                             pls->seek_timestamp;
++                    /* Backward seeks return a decode prefix, not the first
++                     * keyframe after the target. PTS (rather than reordered
++                     * DTS) determines whether that prefix starts too late. */
++                    if ((pls->seek_flags & AVSEEK_FLAG_BACKWARD) &&
++                        (pls->seek_flags & AVSEEK_FLAG_ANY ||
++                         pls->pkt->flags & AV_PKT_FLAG_KEY)) {
++                        int64_t pts = pls->pkt->pts == AV_NOPTS_VALUE ?
++                                      pls->pkt->dts : pls->pkt->pts;
++                        if (!(pls->seek_flags & AVSEEK_FLAG_ANY) &&
++                            av_compare_ts(pts, tb, pls->seek_timestamp, AV_TIME_BASE_Q) > 0 &&
++                            pls->seek_seq_no > pls->start_seq_no) {
++                            pls->cur_seq_no = --pls->seek_seq_no;
++                            reset_seek_reader(pls);
++                            continue;
++                        }
++                        pls->seek_timestamp = AV_NOPTS_VALUE;
++                        break;
++                    }
+                     if (ts_diff >= 0 && (pls->seek_flags  & AVSEEK_FLAG_ANY ||
+                                         pls->pkt->flags & AV_PKT_FLAG_KEY)) {
+                         pls->seek_timestamp = AV_NOPTS_VALUE;
+@@ -2569,7 +2664,7 @@
+     int i, j;
+     int stream_subdemuxer_index;
+     int64_t first_timestamp, seek_timestamp, duration;
+-    int64_t seq_no, seg_start_ts;
++    int64_t seq_no;
+ 
+     if ((flags & AVSEEK_FLAG_BYTE) || (c->ctx->ctx_flags & AVFMTCTX_UNSEEKABLE))
+         return AVERROR(ENOSYS);
+@@ -2577,9 +2672,11 @@
+     first_timestamp = c->first_timestamp == AV_NOPTS_VALUE ?
+                       0 : c->first_timestamp;
+ 
+-    seek_timestamp = av_rescale_rnd(timestamp, AV_TIME_BASE,
+-                                    s->streams[stream_index]->time_base.den,
+-                                    AV_ROUND_DOWN);
++    seek_timestamp = av_rescale_q_rnd(timestamp, s->streams[stream_index]->time_base,
++                                      AV_TIME_BASE_Q, AV_ROUND_DOWN);
++    /* Audio priming may put the presentation origin before the first video DTS. */
++    if (flags & AVSEEK_FLAG_BACKWARD)
++        seek_timestamp = FFMAX(seek_timestamp, first_timestamp);
+ 
+     duration = s->duration == AV_NOPTS_VALUE ?
+                0 : s->duration;
+@@ -2600,16 +2697,9 @@
+     }
+     /* check if the timestamp is valid for the playlist with the
+      * specified stream index */
+-    if (!seek_pls || !find_timestamp_in_playlist(c, seek_pls, seek_timestamp, &seq_no, &seg_start_ts))
++    if (!seek_pls || !find_timestamp_in_playlist(c, seek_pls, seek_timestamp, &seq_no, NULL))
+         return AVERROR(EIO);
+ 
+-    if (s->streams[stream_index]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+-        flags & AVSEEK_FLAG_BACKWARD && !(flags & AVSEEK_FLAG_ANY)) {
+-        /* Seeking to start of segment ensures we seek to a keyframe located
+-         * before the given timestamp. */
+-        seek_timestamp = seg_start_ts;
+-    }
+-
+     /* set segment now so we do not need to search again below */
+     seek_pls->cur_seq_no = seq_no;
+     seek_pls->seek_stream_index = stream_subdemuxer_index;
+@@ -2617,29 +2707,16 @@
+     for (i = 0; i < c->n_playlists; i++) {
+         /* Reset reading */
+         struct playlist *pls = c->playlists[i];
+-        AVIOContext *const pb = &pls->pb.pub;
+-        ff_format_io_close(pls->parent, &pls->input);
+-        pls->input_read_done = 0;
+-        ff_format_io_close(pls->parent, &pls->input_next);
+-        pls->input_next_requested = 0;
+-        av_packet_unref(pls->pkt);
+-        pb->eof_reached = 0;
+-        /* Clear any buffered data */
+-        pb->buf_end = pb->buf_ptr = pb->buffer;
+-        /* Reset the pos, to let the mpegts demuxer know we've seeked. */
+-        pb->pos = 0;
+-        /* Flush the packet queue of the subdemuxer. */
+-        ff_read_frame_flush(pls->ctx);
+-
+-        /* Reset the init segment so it's re-fetched and served appropiately */
+-        pls->cur_init_section = NULL;
++        reset_seek_reader(pls);
+ 
+         pls->seek_timestamp = seek_timestamp;
+         pls->seek_flags = flags;
++        pls->seek_seq_no = pls->cur_seq_no;
+ 
+         if (pls != seek_pls) {
+             /* set closest segment seq_no for playlists not handled above */
+             find_timestamp_in_playlist(c, pls, seek_timestamp, &pls->cur_seq_no, NULL);
++            pls->seek_seq_no = pls->cur_seq_no;
+             /* seek the playlist to the given position without taking
+              * keyframes into account since this playlist does not have the
+              * specified stream where we should look for the keyframes */

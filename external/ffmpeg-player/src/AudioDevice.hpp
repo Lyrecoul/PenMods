@@ -192,8 +192,70 @@ private:
   uint64_t underruns_ = 0, dropped_frames_ = 0, flushes_ = 0;
   std::function<bool()> pause_requested_;
   std::function<void(bool, double)> pause_confirmed_;
+  class TailRing {
+  public:
+    void Reserve(size_t cap) {
+      buf_.resize(cap);
+      head_ = count_ = 0;
+    }
+    void Clear() { head_ = count_ = 0; }
+    size_t Size() const { return count_; }
+    bool Empty() const { return count_ == 0; }
+    size_t Capacity() const { return buf_.size(); }
+
+    void Append(const uint8_t *data, size_t len) {
+      if (len == 0 || buf_.empty()) return;
+      const size_t cap = buf_.size();
+      if (len >= cap) {
+        data += len - cap;
+        len = cap;
+        head_ = count_ = 0;
+      } else if (count_ + len > cap) {
+        const size_t drop = count_ + len - cap;
+        head_ = (head_ + drop) % cap;
+        count_ -= drop;
+      }
+      const size_t tail = (head_ + count_) % cap;
+      const size_t first = std::min(len, cap - tail);
+      std::memcpy(buf_.data() + tail, data, first);
+      if (len > first)
+        std::memcpy(buf_.data(), data + first, len - first);
+      count_ += len;
+    }
+
+    void KeepLast(size_t keep) {
+      if (keep >= count_) return;
+      const size_t drop = count_ - keep;
+      head_ = (head_ + drop) % buf_.size();
+      count_ = keep;
+    }
+
+    void PopTailPrependTo(std::vector<uint8_t> &out, size_t bytes) {
+      bytes = std::min(bytes, count_);
+      if (bytes == 0) return;
+      const size_t cap = buf_.size();
+      const size_t start = (head_ + count_ - bytes) % cap;
+      const size_t first = std::min(bytes, cap - start);
+      const size_t old_size = out.size();
+      out.resize(old_size + bytes);
+      if (old_size > 0)
+        std::memmove(out.data() + bytes, out.data(), old_size);
+      std::memcpy(out.data(), buf_.data() + start, first);
+      if (bytes > first)
+        std::memcpy(out.data() + first, buf_.data(), bytes - first);
+      count_ -= bytes;
+    }
+
+  private:
+    std::vector<uint8_t> buf_;
+    size_t head_ = 0;
+    size_t count_ = 0;
+  };
+
   bool pause_applied_ = false, hardware_paused_ = false;
-  std::vector<uint8_t> submitted_, replay_;
+  TailRing submitted_;
+  std::vector<uint8_t> replay_;
+  size_t replay_offset_ = 0;
 
   // 64 KiB 可缓冲约 0.34 秒的 48 kHz 立体声 S16 音频。
   const size_t RING_BUFFER_SIZE = 64 * 1024;
@@ -223,7 +285,7 @@ public:
     }
 
     const size_t retained = (buffer_size_frames_ + period_size_frames_) * bytes_per_frame;
-    submitted_.reserve(retained);
+    submitted_.Reserve(retained);
     replay_.reserve(retained);
     running_ = true;
     audio_thread_ = std::thread(&AudioDevice::AudioLoop, this);
@@ -359,8 +421,9 @@ public:
     ring_buffer_->Reset();
     fed_frames_.store(0, std::memory_order_relaxed);
     released_frames_ = 0;
-    submitted_.clear();
+    submitted_.Clear();
     replay_.clear();
+    replay_offset_ = 0;
     pause_applied_ = hardware_paused_ = false;
     snd_pcm_prepare(pcm_handle);
 
@@ -398,6 +461,17 @@ public:
   double GetCurrentLatencySeconds() { return GetPlaybackStats().latency; }
 
 private:
+  bool ReplayEmpty() const { return replay_offset_ >= replay_.size(); }
+  size_t ReplaySize() const { return replay_.size() - replay_offset_; }
+  const uint8_t *ReplayData() const { return replay_.data() + replay_offset_; }
+  void ConsumeReplay(size_t bytes) {
+    replay_offset_ += bytes;
+    if (replay_offset_ >= replay_.size()) {
+      replay_.clear();
+      replay_offset_ = 0;
+    }
+  }
+
   void TrimSubmitted() {
     snd_pcm_sframes_t delay = 0;
     // On a failed query retain the bounded copy: failure is not evidence that
@@ -406,9 +480,9 @@ private:
       if (snd_pcm_state(pcm_handle) != SND_PCM_STATE_XRUN) return;
       delay = 0;
     }
-    const size_t keep = std::min(submitted_.size(),
+    const size_t keep = std::min(submitted_.Size(),
         static_cast<size_t>(std::max<snd_pcm_sframes_t>(0, delay)) * bytes_per_frame);
-    submitted_.erase(submitted_.begin(), submitted_.end() - keep);
+    submitted_.KeepLast(keep);
   }
 
   void ApplyPause() {
@@ -423,19 +497,22 @@ private:
         // Withdraw the safe tail atomically at the ALSA application pointer.
         // A delay snapshot followed by drop alone races device consumption.
         const auto safe = snd_pcm_rewindable(pcm_handle);
-        const auto wanted = std::min<size_t>(submitted_.size() / bytes_per_frame,
+        const auto wanted = std::min<size_t>(submitted_.Size() / bytes_per_frame,
             std::max<snd_pcm_sframes_t>(0, safe));
         const auto rewound = wanted ? snd_pcm_rewind(pcm_handle, wanted) : 0;
         if (rewound > 0) {
-          const size_t bytes = std::min<size_t>(rewound * bytes_per_frame, submitted_.size());
-          replay_.insert(replay_.begin(), submitted_.end() - bytes, submitted_.end());
+          const size_t bytes = std::min<size_t>(rewound * bytes_per_frame, submitted_.Size());
+          if (replay_offset_ > 0) {
+            replay_.erase(replay_.begin(), replay_.begin() + replay_offset_);
+            replay_offset_ = 0;
+          }
+          submitted_.PopTailPrependTo(replay_, bytes);
           released_frames_ -= bytes / bytes_per_frame;
-          submitted_.resize(submitted_.size() - bytes);
         }
         TrimSubmitted();
         // Some plugins cannot rewind their downstream hardware. Let that
         // bounded residual finish; never guess which of those samples played.
-        if (!submitted_.empty()) return;
+        if (!submitted_.Empty()) return;
         snd_pcm_drop(pcm_handle);
         snd_pcm_prepare(pcm_handle);
       }
@@ -452,11 +529,11 @@ private:
   // one period, regardless of playback duration.
   snd_pcm_sframes_t Write(const uint8_t *data, size_t frames) {
     TrimSubmitted();
-    const size_t limit = (buffer_size_frames_ + period_size_frames_) * bytes_per_frame;
-    frames = std::min(frames, (limit - submitted_.size()) / bytes_per_frame);
+    const size_t limit = submitted_.Capacity();
+    frames = std::min(frames, (limit - submitted_.Size()) / bytes_per_frame);
     if (!frames) return -EAGAIN;
     const auto written = snd_pcm_writei(pcm_handle, data, frames);
-    if (written > 0) submitted_.insert(submitted_.end(), data, data + written * bytes_per_frame);
+    if (written > 0) submitted_.Append(data, static_cast<size_t>(written) * bytes_per_frame);
     return written;
   }
 
@@ -480,18 +557,19 @@ private:
   }
 
   void AudioLoop() {
-    // 1. 提升线程优先级为实时调度（最高优先级）
+    // 1. 提升线程优先级为中等实时调度（高于普通 UI/解码线程，但不抢占内核 IRQ/看门狗）
     struct sched_param param;
-    param.sched_priority = 99; // 最高实时优先级
+    param.sched_priority = 50;
     pthread_setschedparam(pthread_self(), SCHED_RR, &param);
 
-    // 2. 绑核：把音频输出锁在 CPU 3 上（最后一个核）
+    // 2. 绑核：允许在 CPU 2/3 上运行，避免单核被 IRQ 占用时阻塞音频
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
+    CPU_SET(2, &cpuset);
     CPU_SET(3, &cpuset);
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
 
-    LOG(INFO) << "AudioLoop: priority=99, bound to CPU 3";
+    LOG(INFO) << "AudioLoop: priority=50, bound to CPU 2/3";
 
     // 每次读取一个 period 的量
     size_t chunk_bytes = period_size_frames_ * bytes_per_frame;
@@ -506,15 +584,15 @@ private:
 
       {
         std::unique_lock<std::mutex> lock(pcm_mutex_);
-        if (!replay_.empty()) {
-          const auto written = Write(replay_.data(),
-              std::min<size_t>(period_size_frames_, replay_.size() / bytes_per_frame));
+        if (!ReplayEmpty()) {
+          const auto written = Write(ReplayData(),
+              std::min<size_t>(period_size_frames_, ReplaySize() / bytes_per_frame));
           if (written > 0) {
             released_frames_ += written;
-            replay_.erase(replay_.begin(), replay_.begin() + written * bytes_per_frame);
+            ConsumeReplay(static_cast<size_t>(written) * bytes_per_frame);
           } else if (written < 0 && written != -EAGAIN) Recover(static_cast<int>(written));
           lock.unlock();
-          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
           continue;
         }
       }
@@ -560,17 +638,25 @@ private:
           if (!running_ || is_flushing_ || generation != generation_.load()) break;
         }
 #endif
-        const bool replaying = !replay_.empty();
+        const bool replaying = !ReplayEmpty();
         snd_pcm_sframes_t written = replaying
-            ? Write(replay_.data(), std::min<size_t>(period_size_frames_, replay_.size() / bytes_per_frame))
+            ? Write(ReplayData(), std::min<size_t>(period_size_frames_, ReplaySize() / bytes_per_frame))
             : Write(ptr, frames_to_write);
 
         if (written < 0) {
           if (written == -EAGAIN) {
             // Waiting with pcm_mutex_ held starves latency/clock updates on
             // the lower-priority feeder thread. No PCM call runs unlocked.
+            // Estimate time to next period availability while holding lock.
+            int wait_ms = 5;
+            const snd_pcm_sframes_t avail = snd_pcm_avail_update(pcm_handle);
+            if (avail >= 0 && static_cast<snd_pcm_uframes_t>(avail) < period_size_frames_ &&
+                actual_sample_rate > 0) {
+              const snd_pcm_uframes_t missing = period_size_frames_ - static_cast<snd_pcm_uframes_t>(avail);
+              wait_ms = std::clamp(static_cast<int>(missing * 1000 / actual_sample_rate), 2, 8);
+            }
             lock.unlock();
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
             continue;
           }
           if (Recover((int)written))
@@ -583,12 +669,12 @@ private:
         }
         if (written == 0) {
           lock.unlock();
-          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
           continue;
         }
         released_frames_ += static_cast<uint64_t>(written);
         if (replaying) {
-          replay_.erase(replay_.begin(), replay_.begin() + written * bytes_per_frame);
+          ConsumeReplay(static_cast<size_t>(written) * bytes_per_frame);
           continue;
         }
         ptr += written * bytes_per_frame;

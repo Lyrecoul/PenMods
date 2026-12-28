@@ -30,6 +30,16 @@ public:
   // 入队（带超时）
   // timeout_ms: 超时时间（毫秒），-1 表示无限等待
   inline bool Push(AVFrame *frame, int timeout_ms, int serial = 0, uint64_t generation = 0) {
+    return PushImpl(frame, timeout_ms, serial, generation, false);
+  }
+
+  // 入队并转移引用所有权（成功时 frame 变空，免去 av_frame_ref 与解码端多余 unref）
+  inline bool PushMove(AVFrame *frame, int timeout_ms, int serial = 0, uint64_t generation = 0) {
+    return PushImpl(frame, timeout_ms, serial, generation, true);
+  }
+
+private:
+  inline bool PushImpl(AVFrame *frame, int timeout_ms, int serial, uint64_t generation, bool move_ref) {
     std::unique_lock<std::mutex> lock(mtx);
 
     if (timeout_ms < 0) {
@@ -45,11 +55,12 @@ public:
     if (abort_request)
       return false;
 
-    // 复制帧数据以确保安全
     AVFrame *copy_frame = av_frame_alloc();
     if (!copy_frame) return false;
 
-    if (av_frame_ref(copy_frame, frame) < 0) {
+    if (move_ref) {
+      av_frame_move_ref(copy_frame, frame);
+    } else if (av_frame_ref(copy_frame, frame) < 0) {
       av_frame_free(&copy_frame);
       return false;
     }
@@ -57,6 +68,8 @@ public:
     cond.notify_one();
     return true;
   }
+
+public:
 
   // 出队
   // block: 是否阻塞等待

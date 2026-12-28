@@ -26,7 +26,6 @@
 // ============================================================
 
 #include "AudioDevice.hpp"
-#include "AudioResampler.hpp"
 #include "AudioTempo.hpp"
 #include "BufferingStats.hpp"
 #include "Clock.hpp"
@@ -173,11 +172,11 @@ public:
     subtitle_overlay_ = new subtitles::Overlay(this);
     subtitle_overlay_->reportError = [this](const QString& error) { setSubtitleError(error); };
     subtitle_timer_ = new QTimer(this);
-    subtitle_timer_->setInterval(33);
-    subtitle_timer_->setTimerType(Qt::PreciseTimer);
-    connect(subtitle_timer_, &QTimer::timeout, this, &VideoPlayer::syncSubtitles);
+    subtitle_timer_->setInterval(100);
+    subtitle_timer_->setTimerType(Qt::CoarseTimer);
+    connect(subtitle_timer_, &QTimer::timeout, this, &VideoPlayer::syncSubtitleTime);
     connect(this, &VideoPlayer::playbackStateChanged, this, &VideoPlayer::syncSubtitles);
-    connect(this, &VideoPlayer::positionChanged, this, &VideoPlayer::syncSubtitles);
+    connect(this, &VideoPlayer::positionChanged, this, &VideoPlayer::syncSubtitleTime);
     connect(this, &VideoPlayer::seekingChanged, this, &VideoPlayer::syncSubtitles);
     connect(this, &VideoPlayer::videoSizeChanged, this, &VideoPlayer::syncSubtitles);
     connect(this, &VideoPlayer::fillModeChanged, this, &VideoPlayer::syncSubtitles);
@@ -590,6 +589,7 @@ public slots:
       return;
     seconds = std::max(0.0, duration_ > 0 ? std::min(seconds, duration_) : seconds);
     const bool notify = playback->seek(seconds);
+    if (buffer_timer_->interval() != 100) buffer_timer_->setInterval(100);
     last_reported_pos_ = seconds;
     starvation_since_ = 0;
     buffer_progress_ = buffered_duration_ = 0;
@@ -718,11 +718,17 @@ private:
 
   void releaseBufferHold() {
     if (!playback_) return;
-    std::lock_guard<std::mutex> lock(playback_->clock_update_mutex_);
-    if (playback_->buffer_hold_.exchange(false, std::memory_order_acq_rel)) {
-      playback_->packet_cache_.AcknowledgeCapacity();
-      playback_->audio_clock_.SetPaused(playback_->playback_controller_.IsPaused() || seeking());
+    bool released = false;
+    {
+      std::lock_guard<std::mutex> lock(playback_->clock_update_mutex_);
+      if (playback_->buffer_hold_.exchange(false, std::memory_order_acq_rel)) {
+        playback_->packet_cache_.AcknowledgeCapacity();
+        playback_->audio_clock_.SetPaused(playback_->playback_controller_.IsPaused() || seeking());
+        released = true;
+      }
     }
+    if (released)
+      playback_->playback_controller_.Notify();
   }
 
   void updateDownloadSpeed() {
@@ -805,6 +811,15 @@ private:
     setBuffering(loading() || seeking() || (state_ == PlayingState && (playback_->buffer_hold_.load() || starved)));
     // QML 信号处理器可以停止或更换媒体，后续通知不能泄漏到新会话。
     if (!guard || session != session_id_.load()) return;
+    // 本地播放稳态（无缓冲保持且非 seek）降频至 250ms，减少锁竞争与唤醒。
+    if (playback_ && buffer_timer_) {
+      const int desired_interval =
+          (!playback_->active_cache_config_.network && !playback_->buffer_hold_.load() && !seeking())
+              ? 250
+              : 100;
+      if (buffer_timer_->interval() != desired_interval)
+        buffer_timer_->setInterval(desired_interval);
+    }
     if (statsChanged) emit bufferStatsChanged();
   }
 
@@ -866,6 +881,11 @@ private:
     subtitle_error_ = error;
     emit subtitleErrorChanged();
   }
+  void syncSubtitleTime() {
+    if (!subtitle_overlay_ || !subtitle_overlay_->isVisible()) return;
+    subtitle_overlay_->setTime(qint64(std::llround((position() - subtitle_delay_) * 1000)),
+                               QSize(video_width_, video_height_));
+  }
   void syncSubtitles() {
     if (!subtitle_overlay_) return;
     const bool active = subtitles_enabled_ && subtitle_document_ && isVisible() && window() &&
@@ -883,6 +903,10 @@ private:
                               QSize(video_width_, video_height_));
     subtitle_overlay_->setVisible(active && !seeking());
     if (active && state_ == PlayingState) {
+      // 有视频输出时由 frameReady 与视频帧同周期驱动，timer 仅作 100ms 兜底（应对极低帧率/静态画面）；
+      // 无视频输出时使用 50ms 粗粒度定时器。
+      const int interval = (has_video_ && video_output_enabled_) ? 100 : 50;
+      if (subtitle_timer_->interval() != interval) subtitle_timer_->setInterval(interval);
       if (!subtitle_timer_->isActive()) subtitle_timer_->start();
     } else {
       subtitle_timer_->stop();
@@ -1130,6 +1154,7 @@ private:
       if (id != session_id_.load() || !playback_) return;
       playback_->update_posted_.store(false, std::memory_order_release);
       if (!video_output_enabled_ && has_audio_) return;
+      syncSubtitleTime();
       update();
     };
     callbacks.error = [this, id](const QString &message) {
@@ -1177,8 +1202,17 @@ private:
     if (!guard || playback != playback_) return;
     setBuffering(true);
     if (!guard || playback != playback_) return;
+    buffer_timer_->setInterval(100);
     buffer_timer_->start();
-    download_speed_timer_->start();
+    if (config.network) {
+      download_speed_timer_->start();
+    } else {
+      download_speed_timer_->stop();
+      if (download_speed_ != 0) {
+        download_speed_ = 0;
+        emit downloadSpeedChanged();
+      }
+    }
   }
 
   void finishStartPlayback() {

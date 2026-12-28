@@ -21,6 +21,7 @@
 #include "DrmPrime.hpp"
 #include "Logger.hpp"
 #include "PlaybackLifecycle.hpp"
+#include "RgaScaler.hpp"
 #include "ShutdownTrace.hpp"
 
 #include <QImage>
@@ -36,7 +37,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iomanip>
+#include <locale>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 #include <chrono>
@@ -222,21 +226,44 @@ private:
     }
 
     const bool same_size = dst_w == frame->width && dst_h == frame->height;
+    SwsContext *prev_sws = sws_;
     sws_ = sws_getCachedContext(sws_, frame->width, frame->height, src_fmt,
                                 dst_w, dst_h, dst_fmt,
                                 same_size ? SWS_POINT : SWS_FAST_BILINEAR,
                                 nullptr, nullptr, nullptr);
     if (!sws_)
       return false;
-    // swscale 默认按 BT.601 处理；每帧更新，避免缓存上下文沿用旧颜色信息。
-    const int* coefficients = sws_getCoefficients(IsBt709(frame) ? SWS_CS_ITU709 : SWS_CS_ITU601);
+    // swscale 默认按 BT.601 处理；仅在上下文/几何/格式/色彩参数变化时重设查找表。
+    const bool bt709 = IsBt709(frame);
     const int full = IsFullRange(frame) ? 1 : 0;
-    sws_setColorspaceDetails(sws_, coefficients, full, coefficients,
-                            dst_fmt == AV_PIX_FMT_RGBA ? 1 : full, 0, 1 << 16, 1 << 16);
+    if (sws_ != prev_sws || !colorspace_set_ ||
+        frame->width != last_src_w_ || frame->height != last_src_h_ ||
+        src_fmt != last_src_fmt_ || dst_w != last_dst_w_ || dst_h != last_dst_h_ ||
+        dst_fmt != last_dst_fmt_ || bt709 != last_bt709_ || full != last_full_) {
+      const int *coefficients = sws_getCoefficients(bt709 ? SWS_CS_ITU709 : SWS_CS_ITU601);
+      sws_setColorspaceDetails(sws_, coefficients, full, coefficients,
+                               dst_fmt == AV_PIX_FMT_RGBA ? 1 : full, 0, 1 << 16, 1 << 16);
+      colorspace_set_ = true;
+      last_src_w_ = frame->width;
+      last_src_h_ = frame->height;
+      last_src_fmt_ = src_fmt;
+      last_dst_w_ = dst_w;
+      last_dst_h_ = dst_h;
+      last_dst_fmt_ = dst_fmt;
+      last_bt709_ = bt709;
+      last_full_ = full;
+    }
     return sws_scale(sws_, src, src_linesize, 0, frame->height, dst, dst_linesize) == dst_h;
   }
 
   SwsContext *sws_ = nullptr;
+  bool colorspace_set_ = false;
+  int last_src_w_ = 0, last_src_h_ = 0;
+  AVPixelFormat last_src_fmt_ = AV_PIX_FMT_NONE;
+  int last_dst_w_ = 0, last_dst_h_ = 0;
+  AVPixelFormat last_dst_fmt_ = AV_PIX_FMT_NONE;
+  bool last_bt709_ = false;
+  int last_full_ = -1;
 };
 
 #if FFPLAYER_GL_RENDER
@@ -263,34 +290,33 @@ public:
   }
 
   void *Create(const drm::Nv12Layout &l, const AVFrame *frame) {
-    std::vector<int32_t> attrs = {
-        kWidth,         l.width,
-        kHeight,        l.height,
-        kDrmFourcc,     static_cast<int32_t>(drm::kFourccNV12),
-        kPlane0Fd,      l.fd[0],
-        kPlane0Offset,  static_cast<int32_t>(l.offset[0]),
-        kPlane0Pitch,   static_cast<int32_t>(l.pitch[0]),
-        kPlane1Fd,      l.fd[1],
-        kPlane1Offset,  static_cast<int32_t>(l.offset[1]),
-        kPlane1Pitch,   static_cast<int32_t>(l.pitch[1]),
+    int32_t attrs[25];
+    size_t n = 0;
+    auto push = [&](int32_t k, int32_t v) {
+      attrs[n++] = k;
+      attrs[n++] = v;
     };
-    const size_t base_size = attrs.size();
+    push(kWidth, l.width);
+    push(kHeight, l.height);
+    push(kDrmFourcc, static_cast<int32_t>(drm::kFourccNV12));
+    push(kPlane0Fd, l.fd[0]);
+    push(kPlane0Offset, static_cast<int32_t>(l.offset[0]));
+    push(kPlane0Pitch, static_cast<int32_t>(l.pitch[0]));
+    push(kPlane1Fd, l.fd[1]);
+    push(kPlane1Offset, static_cast<int32_t>(l.offset[1]));
+    push(kPlane1Pitch, static_cast<int32_t>(l.pitch[1]));
+    const size_t base_size = n;
     if (use_hints_) {
-      attrs.insert(attrs.end(),
-                   {kColorSpaceHint, IsBt709(frame) ? kRec709 : kRec601,
-                    kSampleRangeHint,
-                    IsFullRange(frame) ? kFullRange : kNarrowRange});
+      push(kColorSpaceHint, IsBt709(frame) ? kRec709 : kRec601);
+      push(kSampleRangeHint, IsFullRange(frame) ? kFullRange : kNarrowRange);
     }
-    attrs.push_back(kNone);
+    attrs[n] = kNone;
 
-    void *image = create_image_(display_, nullptr, kLinuxDmaBuf, nullptr,
-                                attrs.data());
+    void *image = create_image_(display_, nullptr, kLinuxDmaBuf, nullptr, attrs);
     if (!image && use_hints_) {
       // 部分驱动不认 YUV hint，去掉后重试
-      attrs.resize(base_size);
-      attrs.push_back(kNone);
-      image = create_image_(display_, nullptr, kLinuxDmaBuf, nullptr,
-                            attrs.data());
+      attrs[base_size] = kNone;
+      image = create_image_(display_, nullptr, kLinuxDmaBuf, nullptr, attrs);
       if (image)
         use_hints_ = false;
     }
@@ -411,6 +437,19 @@ inline int MaxTapsForMode(GlVideoMode mode) {
     return 5;
   }
 }
+
+// 色度平面分辨率为亮度的一半：对 GL_LINEAR (ceil(M/2) -> ceil(M/4)) 与
+// GL_NEAREST (ceil(M) -> ceil(M/2))，色度抽样数恒等于 (luma + 1) / 2。
+inline int ChromaTaps(int luma_taps) {
+  return std::max(1, (luma_taps + 1) / 2);
+}
+
+inline std::string FormatGlFloat(double value) {
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << std::fixed << std::setprecision(9) << value;
+  return oss.str();
+}
 // ── PENMODS PATCH end ──────────────────────────────────────────────────
 
 class GlVideoMaterial : public QSGMaterial {
@@ -432,9 +471,9 @@ public:
   GLuint textures[3] = {0, 0, 0};
   QVector2D crop[3] = {QVector2D(1, 1), QVector2D(1, 1), QVector2D(1, 1)};
   QMatrix4x4 color_matrix;
-  // PENMODS PATCH: 缩小时的多点抽样参数（taps=1 表示不缩小，行为同上游）
+  // PENMODS PATCH: 缩小时的多点抽样步长（色度独立步长）
   QVector2D tap_step = QVector2D(0, 0);
-  float taps = 1.0f;
+  QVector2D chroma_tap_step = QVector2D(0, 0);
 
 private:
   GlVideoMode mode_;
@@ -445,7 +484,8 @@ private:
 class GlVideoShader : public QSGMaterialShader {
 public:
   explicit GlVideoShader(GlVideoMode mode, bool multisampling, int samples)
-      : mode_(mode), multisampling_(multisampling), samples_(samples), source_(BuildFragmentShader()) {}
+      : mode_(mode), multisampling_(multisampling), samples_(samples),
+        chroma_samples_(ChromaTaps(samples)), source_(BuildFragmentShader()) {}
 
   char const *const *attributeNames() const override {
     static const char *const names[] = {"a_position", "a_texcoord", nullptr};
@@ -465,22 +505,20 @@ public:
     const GLenum target =
         mode_ == GlVideoMode::External ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
     const int planes = PlaneCount();
-    // 逆序绑定，结束时活动单元停在 0（Qt 默认假设）
+    // 逆序绑定，结束时活动单元停在 0（Qt 默认假设）；过滤模式由 GlVideoNode 按需设置
     for (int i = planes - 1; i >= 0; --i) {
       f->glActiveTexture(GL_TEXTURE0 + i);
       f->glBindTexture(target, m->textures[i]);
-      const GLint filter = m->smooth ? GL_LINEAR : GL_NEAREST;
-      f->glTexParameteri(target, GL_TEXTURE_MIN_FILTER, filter);
-      f->glTexParameteri(target, GL_TEXTURE_MAG_FILTER, filter);
       p->setUniformValue(tex_loc_[i], i);
       p->setUniformValue(crop_loc_[i], m->crop[i]);
     }
     if (mode_ != GlVideoMode::External)
       p->setUniformValue(color_loc_, m->color_matrix);
-    // PENMODS PATCH: 缩小时的抽样参数
+    // PENMODS PATCH: 缩小时的抽样步长
     if (multisampling_) {
       p->setUniformValue(tap_step_loc_, m->tap_step);
-      p->setUniformValue(taps_loc_, m->taps);
+      if (chroma_tap_step_loc_ >= 0)
+        p->setUniformValue(chroma_tap_step_loc_, m->chroma_tap_step);
     }
   }
 
@@ -501,10 +539,11 @@ protected:
     return source_.c_str();
   }
 
-  // PENMODS PATCH: 单次采样 vs 缩小时的 N×N 平均
-  std::string PlaneTapFunction(const char *ret, const char *name,
+  // PENMODS PATCH: 单次采样 vs 缩小时的 N×N 增量平均（坐标外提 + mediump 累加 + 常量倒数）
+  static std::string PlaneTapFunction(const char *ret, const char *name,
                                       const char *sampler, const char *swizzle,
-                                      const char *zero) const {
+                                      const char *zero, int tap_count,
+                                      const char *step_uniform) {
     std::string s;
     s += ret;
     s += " ";
@@ -512,20 +551,24 @@ protected:
     s += "(";
     s += sampler;
     s += " t, highp vec2 uv, highp vec2 cs) {\n";
-    if (!multisampling_) {
+    if (tap_count <= 1) {
       s += std::string("  return texture2D(t, uv * cs)") + swizzle + ";\n}\n";
       return s;
     }
+    const std::string half = FormatGlFloat((tap_count - 1) * 0.5);
+    const std::string inv_count = FormatGlFloat(1.0 / static_cast<double>(tap_count * tap_count));
+    s += std::string("  highp vec2 step_uv = ") + step_uniform + " * cs;\n";
+    s += "  highp vec2 p = uv * cs - step_uv * " + half + ";\n";
     s += std::string("  ") + ret + " acc = " + zero + ";\n";
-    s += "  highp float cnt = 0.0;\n";
-    s += "  for (int y = 0; y < MAXTAPS; ++y) {\n";
-    s += "    for (int x = 0; x < MAXTAPS; ++x) {\n";
-    s += "      highp vec2 off = (vec2(float(x), float(y)) - (taps - 1.0) * 0.5) * tap_step;\n";
-    s += std::string("      acc += texture2D(t, (uv + off) * cs)") + swizzle + ";\n";
-    s += "      cnt += 1.0;\n";
+    s += "  for (int y = 0; y < " + std::to_string(tap_count) + "; ++y) {\n";
+    s += "    highp vec2 q = p;\n";
+    s += "    for (int x = 0; x < " + std::to_string(tap_count) + "; ++x) {\n";
+    s += std::string("      acc += texture2D(t, q)") + swizzle + ";\n";
+    s += "      q.x += step_uv.x;\n";
     s += "    }\n";
+    s += "    p.y += step_uv.y;\n";
     s += "  }\n";
-    s += "  return acc / cnt;\n";
+    s += "  return acc * " + inv_count + ";\n";
     s += "}\n";
     return s;
   }
@@ -533,40 +576,48 @@ protected:
   std::string BuildFragmentShader() const {
     const bool external = (mode_ == GlVideoMode::External);
     const char *sampler = external ? "samplerExternalOES" : "sampler2D";
+    const int luma_taps = multisampling_ ? samples_ : 1;
+    const int chroma_taps = multisampling_ ? chroma_samples_ : 1;
     std::string s;
     if (external)
       s += "#extension GL_OES_EGL_image_external : require\n";
     s += "#ifdef GL_ES\nprecision highp float;\n#endif\n";
     s += "varying highp vec2 v_texcoord;\n";
     s += "uniform lowp float opacity;\n";
-    if (multisampling_) {
+    if (luma_taps > 1)
       s += "uniform highp vec2 tap_step;\n";
-      s += "uniform highp float taps;\n";
-      s += "#define MAXTAPS " + std::to_string(samples_) + "\n";
-    }
+    if (!external && chroma_taps > 1)
+      s += "uniform highp vec2 chroma_tap_step;\n";
     for (int i = 0; i < PlaneCount(); ++i)
       s += std::string("uniform ") + sampler + " tex" + std::to_string(i) + ";\n";
     for (int i = 0; i < PlaneCount(); ++i)
       s += "uniform highp vec2 crop" + std::to_string(i) + ";\n";
     if (!external)
-      s += "uniform highp mat4 color_matrix;\n";
-    s += PlaneTapFunction("highp float", "planeTap1", "sampler2D", ".r", "0.0");
+      s += "uniform mediump mat4 color_matrix;\n";
+    if (!external)
+      s += PlaneTapFunction("mediump float", "planeTap1", "sampler2D", ".r", "0.0",
+                            luma_taps, "tap_step");
+    if (mode_ == GlVideoMode::I420)
+      s += PlaneTapFunction("mediump float", "planeTap1Chroma", "sampler2D", ".r", "0.0",
+                            chroma_taps, "chroma_tap_step");
     if (mode_ == GlVideoMode::NV12)
-      s += PlaneTapFunction("highp vec2", "planeTap2", "sampler2D", ".ra", "vec2(0.0)");
+      s += PlaneTapFunction("mediump vec2", "planeTap2", "sampler2D", ".ra", "vec2(0.0)",
+                            chroma_taps, "chroma_tap_step");
     if (external)
-      s += PlaneTapFunction("highp vec3", "planeTap3", sampler, ".rgb", "vec3(0.0)");
+      s += PlaneTapFunction("mediump vec3", "planeTap3", sampler, ".rgb", "vec3(0.0)",
+                            luma_taps, "tap_step");
     s += "void main() {\n";
     switch (mode_) {
     case GlVideoMode::I420:
-      s += "  highp vec4 yuv = vec4(planeTap1(tex0, v_texcoord, crop0),\n"
-           "                        planeTap1(tex1, v_texcoord, crop1),\n"
-           "                        planeTap1(tex2, v_texcoord, crop2),\n"
-           "                        1.0);\n";
+      s += "  mediump vec4 yuv = vec4(planeTap1(tex0, v_texcoord, crop0),\n"
+           "                          planeTap1Chroma(tex1, v_texcoord, crop1),\n"
+           "                          planeTap1Chroma(tex2, v_texcoord, crop2),\n"
+           "                          1.0);\n";
       break;
     case GlVideoMode::NV12:
-      s += "  highp vec4 yuv = vec4(planeTap1(tex0, v_texcoord, crop0),\n"
-           "                        planeTap2(tex1, v_texcoord, crop1),\n"
-           "                        1.0);\n";
+      s += "  mediump vec4 yuv = vec4(planeTap1(tex0, v_texcoord, crop0),\n"
+           "                          planeTap2(tex1, v_texcoord, crop1),\n"
+           "                          1.0);\n";
       break;
     case GlVideoMode::External:
       s += "  gl_FragColor = vec4(planeTap3(tex0, v_texcoord, crop0), 1.0) * opacity;\n";
@@ -586,7 +637,7 @@ protected:
     opacity_loc_ = p->uniformLocation("opacity");
     color_loc_ = p->uniformLocation("color_matrix");
     tap_step_loc_ = p->uniformLocation("tap_step");
-    taps_loc_ = p->uniformLocation("taps");
+    chroma_tap_step_loc_ = p->uniformLocation("chroma_tap_step");
     for (int i = 0; i < PlaneCount(); ++i) {
       tex_loc_[i] = p->uniformLocation(tex_names[i]);
       crop_loc_[i] = p->uniformLocation(crop_names[i]);
@@ -601,6 +652,7 @@ private:
   GlVideoMode mode_;
   bool multisampling_;
   int samples_;
+  int chroma_samples_;
   const std::string source_;
   int matrix_loc_ = -1;
   int opacity_loc_ = -1;
@@ -609,7 +661,7 @@ private:
   int crop_loc_[3] = {-1, -1, -1};
   // PENMODS PATCH
   int tap_step_loc_ = -1;
-  int taps_loc_ = -1;
+  int chroma_tap_step_loc_ = -1;
 };
 
 inline QSGMaterialShader *GlVideoMaterial::createShader() const {
@@ -640,18 +692,38 @@ public:
     }
     trace.Step("gl-textures-deleted");
     ReleaseHeld(0, true);
+    RetireFrame(rga_held_);
     trace.Step("egl-images-retired");
     RetireFrame(scratch_);
   }
 
+  // Called only on the spare slot, before changing its layout or sampling.
+  // Keep the last EGL frame through the first NV12 upload. On the next
+  // reuse this slot has already stopped displaying the external texture.
+  void PrepareForReuse() {
+    if (!held_.empty() && material_ && material_->mode() != GlVideoMode::External) {
+      if (auto *ctx = QOpenGLContext::currentContext()) {
+        // The OES texture also keeps a reference to its bound dma-buf.
+        if (oes_texture_) {
+          ctx->functions()->glDeleteTextures(1, &oes_texture_);
+          oes_texture_ = 0;
+          oes_verified_ = false;
+        }
+        ReleaseHeld(0);
+      }
+    }
+    RetireFrame(rga_held_);
+  }
+
   // 接管 frame 所有权；返回是否成功更新了画面
   bool SetFrame(AVFrame *frame) {
-    // PENMODS PATCH: 记录纹理尺寸并按当前 rect 更新抽样参数
-    const int tw = frame->width, th = frame->height;
+    // 记录实际上传纹理尺寸（RGA2 预缩放后最多为两倍显示尺寸）。
+    uploaded_w_ = frame->width;
+    uploaded_h_ = frame->height;
     const bool ok = UploadFrame(frame);
     if (ok) {
-      tex_w_ = tw;
-      tex_h_ = th;
+      tex_w_ = uploaded_w_;
+      tex_h_ = uploaded_h_;
       UpdateTapParams();
     }
     return ok;
@@ -662,12 +734,17 @@ public:
     // Texture filtering is independent of multi-tap downsampling.
     if (multisampling_ == multisampling && smooth_ == smooth)
       return;
+    const bool filter_changed = (smooth_ != smooth);
     multisampling_ = multisampling;
     smooth_ = smooth;
-    if (material_) {
-      EnsureMaterial(material_->mode());
-      UpdateTapParams();
+    if (filter_changed) {
+      if (QOpenGLContext *ctx = QOpenGLContext::currentContext())
+        SyncTextureFilters(ctx->functions());
     }
+    if (ReuploadHeldRgaIfNeeded())
+      return;
+    if (material_)
+      UpdateTapParams();
   }
 
   // PENMODS PATCH: rect / dpr 变化时重算抽样参数（devicePixel 下的显示尺寸）
@@ -677,17 +754,38 @@ public:
     }
     rect_ = rect;
     dpr_ = dpr;
-    UpdateTapParams();
+    if (!ReuploadHeldRgaIfNeeded())
+      UpdateTapParams();
     QSGGeometry::updateTexturedRectGeometry(&geometry_, rect,
                                             QRectF(0, 0, 1, 1));
     markDirty(QSGNode::DirtyGeometry);
   }
 
 private:
+  bool ReuploadHeldRgaIfNeeded() {
+    if (!rga_held_ || !QOpenGLContext::currentContext())
+      return false;
+    const int disp_w = static_cast<int>(std::lround(std::max<qreal>(1.0, rect_.width() * dpr_)));
+    const int disp_h = static_cast<int>(std::lround(std::max<qreal>(1.0, rect_.height() * dpr_)));
+    const int want_w = std::min(rga_held_->width, disp_w * 2);
+    const int want_h = std::min(rga_held_->height, disp_h * 2);
+    const bool need_full = !multisampling_ || !smooth_;
+    const bool grew = (want_w > tex_w_ + 4 && tex_w_ < rga_held_->width) ||
+                      (want_h > tex_h_ + 4 && tex_h_ < rga_held_->height);
+    if (!need_full && !grew)
+      return false;
+    AVFrame *src = rga_held_;
+    rga_held_ = nullptr;
+    return SetFrame(src);
+  }
+
   bool UploadFrame(AVFrame *frame) {
     QOpenGLContext *ctx = QOpenGLContext::currentContext();
     if (!ctx) {
-      av_frame_free(&frame);
+      if (frame->format == AV_PIX_FMT_DRM_PRIME)
+        RetireFrame(frame);
+      else
+        av_frame_free(&frame);
       return false;
     }
     QOpenGLFunctions *f = ctx->functions();
@@ -695,18 +793,45 @@ private:
     if (frame->format == AV_PIX_FMT_DRM_PRIME) {
       drm::Nv12Layout layout;
       if (!drm::GetNv12Layout(frame, layout)) {
-        av_frame_free(&frame);
+        RetireFrame(frame);
         return false;
       }
+      // 缩小时优先走 RGA2 硬件 NV12->NV12 预缩放到 2× 显示尺寸（仅缩率 > 2.2× 时启用）：
+      //   1. NV12 的 UV 色度平面保持在 1× 显示分辨率（等效 4:4:4 满色度），避免 1× 预缩放砍半色度发糊；
+      //   2. 传给 GL 的缩率严格 <= 2.0×，着色器仍走 1×1 单次 GL_LINEAR 采样，兼具硬件 2×2 抗混叠与零二次模糊；
+      //   3. 每个渲染槽保留 1 帧原图供暂停缩放或窗口变大时无损还原。
+      if (multisampling_ && smooth_ && rga_.Available()) {
+        const qreal disp_wf = rect_.width() * dpr_;
+        const qreal disp_hf = rect_.height() * dpr_;
+        if (disp_wf >= 2.0 && disp_hf >= 2.0) {
+          const double minify = std::max(static_cast<double>(layout.width) / disp_wf,
+                                         static_cast<double>(layout.height) / disp_hf);
+          const int target_w = std::max(2, static_cast<int>(std::floor(disp_wf * 2.0)) & ~1);
+          const int target_h = std::max(2, static_cast<int>(std::floor(disp_hf * 2.0)) & ~1);
+          RgaScaler::Output scaled;
+          if (minify > 2.2 && rga_.ScaleDmaBufNv12(layout, target_w, target_h, scaled)) {
+            if (UploadNv12Sized(f, frame, scaled.width, scaled.height,
+                                scaled.data, scaled.linesize)) {
+              uploaded_w_ = scaled.width;
+              uploaded_h_ = scaled.height;
+              rga_held_ = frame;
+              return true;
+            }
+          }
+        }
+      }
+      RetireFrame(rga_held_);
       if (importer_.Available(ctx) && UploadExternal(f, frame, layout))
         return true; // frame 已由 held_ 持有
 
       drm::Nv12Mapping mapping(layout);
       const bool ok = mapping.ok() &&
                       UploadNv12(f, frame, mapping.data, mapping.linesize);
-      av_frame_free(&frame);
+      RetireFrame(frame);
       return ok;
     }
+
+    RetireFrame(rga_held_);
 
     bool ok = false;
     switch (frame->format) {
@@ -731,35 +856,41 @@ private:
   }
 
   // PENMODS PATCH: 由纹理尺寸 / 显示尺寸（devicePixel）算出缩小的 N×N 抽样参数。
-  // tap_step 是相邻抽样在 UV 上的间距：每输出像素覆盖 1/w 的 UV，N 个抽样铺满它。
+  // 当 smooth_(GL_LINEAR) 启用时，硬件双线性滤波单次即可覆盖 2×2 纹素，仅需 ceil(minify/2) 次抽样；
+  // 色度平面分辨率减半，仅需 ChromaTaps(samples) = (samples + 1) / 2 次抽样。
   void UpdateTapParams() {
     if (!material_)
       return;
     const qreal w = std::max<qreal>(1.0, rect_.width() * dpr_);
     const qreal h = std::max<qreal>(1.0, rect_.height() * dpr_);
-    float taps = 1.0f;
+    int samples = 1;
     if (multisampling_ && tex_w_ > 0 && tex_h_ > 0) {
       const double minify =
           std::max(static_cast<double>(tex_w_) / w, static_cast<double>(tex_h_) / h);
-      if (minify > 1.02) {
-        taps = static_cast<float>(std::min<double>(
-            MaxTapsForMode(material_->mode()), std::ceil(minify)));
+      const double threshold = smooth_ ? 2.02 : 1.02;
+      if (minify > threshold) {
+        const double needed = smooth_ ? std::ceil(minify * 0.5) : std::ceil(minify);
+        samples = std::clamp(static_cast<int>(needed), 1, MaxTapsForMode(material_->mode()));
       }
     }
-    sample_count_ = static_cast<int>(taps);
+    const int chroma_samples = ChromaTaps(samples);
+    sample_count_ = samples;
     EnsureMaterial(material_->mode());
-    material_->taps = taps;
     material_->tap_step =
-        QVector2D(static_cast<float>(1.0 / (w * taps)),
-                  static_cast<float>(1.0 / (h * taps)));
+        QVector2D(static_cast<float>(1.0 / (w * samples)),
+                  static_cast<float>(1.0 / (h * samples)));
+    material_->chroma_tap_step =
+        QVector2D(static_cast<float>(1.0 / (w * chroma_samples)),
+                  static_cast<float>(1.0 / (h * chroma_samples)));
     // PENMODS PATCH: 参数变化时打一行日志，便于在设备上确认自适应抽样
     const int dw = static_cast<int>(std::lround(w));
     const int dh = static_cast<int>(std::lround(h));
-    if (taps != logged_taps_ || tex_w_ != logged_src_w_ || dw != logged_dst_w_) {
-      logged_taps_ = taps;
+    if (samples != logged_taps_ || tex_w_ != logged_src_w_ || dw != logged_dst_w_) {
+      logged_taps_ = samples;
       logged_src_w_ = tex_w_;
       logged_dst_w_ = dw;
-      LOG(INFO) << "Video downsample: taps=" << taps << "x" << taps
+      LOG(INFO) << "Video downsample: taps=" << samples << "x" << samples
+                << " chroma=" << chroma_samples << "x" << chroma_samples
                 << " source=" << tex_w_ << "x" << tex_h_ << " display=" << dw
                 << "x" << dh;
     }
@@ -772,6 +903,7 @@ private:
     int width = 0;
     int height = 0;
     GLenum format = 0;
+    bool smooth = true;
   };
 
   struct HeldFrame {
@@ -780,9 +912,13 @@ private:
   };
 
   GlVideoMaterial *EnsureMaterial(GlVideoMode mode) {
-    if (!material_ || material_->mode() != mode || material_->multisampling() != multisampling_ ||
-        material_->samples() != sample_count_) {
-      auto *replacement = new GlVideoMaterial(mode, multisampling_, sample_count_);
+    const int effective_samples =
+        multisampling_ ? std::clamp(sample_count_, 1, MaxTapsForMode(mode)) : 1;
+    const bool effective_multi = effective_samples > 1;
+    if (!material_ || material_->mode() != mode ||
+        material_->multisampling() != effective_multi ||
+        material_->samples() != effective_samples) {
+      auto *replacement = new GlVideoMaterial(mode, effective_multi, effective_samples);
       if (material_ && material_->mode() == mode) {
         // A paused frame has no upload to repopulate these after a shader switch.
         std::copy(std::begin(material_->textures), std::end(material_->textures), replacement->textures);
@@ -797,13 +933,32 @@ private:
     return material_;
   }
 
-  static void InitTexture(QOpenGLFunctions *f, GLenum target, GLuint &id) {
+  static void InitTexture(QOpenGLFunctions *f, GLenum target, GLuint &id, bool smooth) {
     f->glGenTextures(1, &id);
     f->glBindTexture(target, id);
-    f->glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    f->glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    const GLint filter = smooth ? GL_LINEAR : GL_NEAREST;
+    f->glTexParameteri(target, GL_TEXTURE_MIN_FILTER, filter);
+    f->glTexParameteri(target, GL_TEXTURE_MAG_FILTER, filter);
     f->glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     f->glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  }
+
+  void SyncTextureFilters(QOpenGLFunctions *f) {
+    const GLint filter = smooth_ ? GL_LINEAR : GL_NEAREST;
+    for (Plane &p : planes_) {
+      if (p.id && p.smooth != smooth_) {
+        f->glBindTexture(GL_TEXTURE_2D, p.id);
+        f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        p.smooth = smooth_;
+      }
+    }
+    if (oes_texture_ && oes_smooth_ != smooth_) {
+      f->glBindTexture(GL_TEXTURE_EXTERNAL_OES, oes_texture_);
+      f->glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, filter);
+      f->glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, filter);
+      oes_smooth_ = smooth_;
+    }
   }
 
   // 按 linesize 整行上传（纹理宽度 = stride），用 crop 裁掉对齐填充，
@@ -811,15 +966,23 @@ private:
   static QVector2D UploadPlane(QOpenGLFunctions *f, Plane &plane,
                                GLenum format, int bytes_per_texel,
                                const uint8_t *data, int linesize, int width,
-                               int height) {
+                               int height, bool smooth) {
     const bool whole = linesize >= width * bytes_per_texel &&
                        linesize % bytes_per_texel == 0;
     const int tex_w = whole ? linesize / bytes_per_texel : width;
 
-    if (!plane.id)
-      InitTexture(f, GL_TEXTURE_2D, plane.id);
-    else
+    if (!plane.id) {
+      InitTexture(f, GL_TEXTURE_2D, plane.id, smooth);
+      plane.smooth = smooth;
+    } else {
       f->glBindTexture(GL_TEXTURE_2D, plane.id);
+      if (plane.smooth != smooth) {
+        const GLint filter = smooth ? GL_LINEAR : GL_NEAREST;
+        f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        plane.smooth = smooth;
+      }
+    }
 
     f->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     const bool realloc = plane.width != tex_w || plane.height != height ||
@@ -857,11 +1020,11 @@ private:
     const int cw = (w + 1) / 2, ch = (h + 1) / 2;
     GlVideoMaterial *m = EnsureMaterial(GlVideoMode::I420);
     m->crop[0] = UploadPlane(f, planes_[0], GL_LUMINANCE, 1, frame->data[0],
-                             frame->linesize[0], w, h);
+                             frame->linesize[0], w, h, smooth_);
     m->crop[1] = UploadPlane(f, planes_[1], GL_LUMINANCE, 1, frame->data[1],
-                             frame->linesize[1], cw, ch);
+                             frame->linesize[1], cw, ch, smooth_);
     m->crop[2] = UploadPlane(f, planes_[2], GL_LUMINANCE, 1, frame->data[2],
-                             frame->linesize[2], cw, ch);
+                             frame->linesize[2], cw, ch, smooth_);
     for (int i = 0; i < 3; ++i)
       m->textures[i] = planes_[i].id;
     m->color_matrix = YuvToRgbMatrix(frame);
@@ -871,14 +1034,18 @@ private:
 
   bool UploadNv12(QOpenGLFunctions *f, const AVFrame *frame,
                   const uint8_t *const data[2], const int linesize[2]) {
-    if (linesize[0] <= 0 || linesize[1] <= 0)
+    return UploadNv12Sized(f, frame, frame->width, frame->height, data, linesize);
+  }
+
+  bool UploadNv12Sized(QOpenGLFunctions *f, const AVFrame *frame, int w, int h,
+                       const uint8_t *const data[2], const int linesize[2]) {
+    if (linesize[0] <= 0 || linesize[1] <= 0 || w <= 0 || h <= 0)
       return false;
-    const int w = frame->width, h = frame->height;
     GlVideoMaterial *m = EnsureMaterial(GlVideoMode::NV12);
     m->crop[0] = UploadPlane(f, planes_[0], GL_LUMINANCE, 1, data[0],
-                             linesize[0], w, h);
+                             linesize[0], w, h, smooth_);
     m->crop[1] = UploadPlane(f, planes_[1], GL_LUMINANCE_ALPHA, 2, data[1],
-                             linesize[1], (w + 1) / 2, (h + 1) / 2);
+                             linesize[1], (w + 1) / 2, (h + 1) / 2, smooth_);
     m->textures[0] = planes_[0].id;
     m->textures[1] = planes_[1].id;
     m->color_matrix = YuvToRgbMatrix(frame);
@@ -891,22 +1058,46 @@ private:
                       const drm::Nv12Layout &layout) {
     void *image = importer_.Create(layout, frame);
     if (!image) {
+      oes_verified_ = false;
       importer_.Disable();
       return false;
     }
 
-    if (!oes_texture_)
-      InitTexture(f, GL_TEXTURE_EXTERNAL_OES, oes_texture_);
-    else
+    if (!oes_texture_) {
+      InitTexture(f, GL_TEXTURE_EXTERNAL_OES, oes_texture_, smooth_);
+      oes_smooth_ = smooth_;
+    } else {
       f->glBindTexture(GL_TEXTURE_EXTERNAL_OES, oes_texture_);
-
-    for (int i = 0; i < 8 && f->glGetError() != GL_NO_ERROR; ++i) {
+      if (oes_smooth_ != smooth_) {
+        const GLint filter = smooth_ ? GL_LINEAR : GL_NEAREST;
+        f->glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, filter);
+        f->glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, filter);
+        oes_smooth_ = smooth_;
+      }
     }
-    importer_.BindToBoundTexture(image);
-    if (f->glGetError() != GL_NO_ERROR) {
-      importer_.Destroy(image);
-      importer_.Disable();
-      return false;
+
+    const bool layout_changed =
+        layout.width != oes_w_ || layout.height != oes_h_ ||
+        layout.pitch[0] != oes_pitch0_ || layout.pitch[1] != oes_pitch1_ ||
+        layout.offset[1] != oes_offset1_;
+    if (!oes_verified_ || layout_changed) {
+      for (int i = 0; i < 8 && f->glGetError() != GL_NO_ERROR; ++i) {
+      }
+      importer_.BindToBoundTexture(image);
+      if (f->glGetError() != GL_NO_ERROR) {
+        oes_verified_ = false;
+        importer_.Destroy(image);
+        importer_.Disable();
+        return false;
+      }
+      oes_verified_ = true;
+      oes_w_ = layout.width;
+      oes_h_ = layout.height;
+      oes_pitch0_ = layout.pitch[0];
+      oes_pitch1_ = layout.pitch[1];
+      oes_offset1_ = layout.offset[1];
+    } else {
+      importer_.BindToBoundTexture(image);
     }
 
     GlVideoMaterial *m = EnsureMaterial(GlVideoMode::External);
@@ -927,8 +1118,8 @@ private:
         ShutdownTrace trace("egl-image-destroy", h.image, retiring);
         importer_.Destroy(h.image);
       }
-      if (retiring) RetireFrame(h.frame);
-      else av_frame_free(&h.frame);
+      // 始终将 DRM_PRIME 帧交由后台线程释放，避免 MPP buffer 归还阻塞 GUI 同步期。
+      RetireFrame(h.frame);
     }
   }
 
@@ -941,12 +1132,23 @@ private:
   int tex_w_ = 0;
   int tex_h_ = 0;
   int sample_count_ = 1;
-  float logged_taps_ = -1.0f;
+  int logged_taps_ = -1;
   int logged_src_w_ = -1;
   int logged_dst_w_ = -1;
   Plane planes_[3];
   GLuint oes_texture_ = 0;
+  bool oes_smooth_ = true;
+  bool oes_verified_ = false;
+  int oes_w_ = 0;
+  int oes_h_ = 0;
+  ptrdiff_t oes_pitch0_ = 0;
+  ptrdiff_t oes_pitch1_ = 0;
+  ptrdiff_t oes_offset1_ = 0;
   EglDmaBufImporter importer_;
+  RgaScaler rga_;
+  AVFrame *rga_held_ = nullptr;
+  int uploaded_w_ = 0;
+  int uploaded_h_ = 0;
   std::deque<HeldFrame> held_;
   SwsConverter converter_;
   AVFrame *scratch_ = nullptr;
@@ -993,14 +1195,24 @@ public:
     }
   }
 
+  void PrepareForReuse() {
+#if FFPLAYER_GL_RENDER
+    if (gl_node_)
+      gl_node_->PrepareForReuse();
+#endif
+  }
+
   // 接管 frame 所有权
   void SetFrame(AVFrame *frame, const QRectF &rect, int rotation, qreal dpr) {
     dpr_ = dpr;
     has_content_ = false;
 #if FFPLAYER_GL_RENDER
     if (gl_node_) {
+      const Placement p = ComputePlacement(rect, rotation);
+      gl_node_->SetRect(p.tex_rect, dpr_);
       if (gl_node_->SetFrame(frame))
         has_content_ = true;
+      setMatrix(p.matrix);
       return;
     }
 #endif
@@ -1085,6 +1297,7 @@ public:
   void Prepare(AVFrame *frame, const QRectF &rect, int rotation, qreal dpr,
                bool downsampling, bool smooth) {
     if (!spare_) spare_ = new VideoRootNode(window_);
+    spare_->PrepareForReuse();
     spare_->SetSampling(downsampling, smooth);
     spare_->SetFrame(frame, rect, rotation, dpr);
     spare_->UpdateLayout(rect, rotation, dpr);

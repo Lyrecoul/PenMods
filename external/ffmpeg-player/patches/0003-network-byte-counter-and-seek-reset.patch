@@ -1,0 +1,103 @@
+--- a/libavformat/url.h
++++ b/libavformat/url.h
+@@ -47,6 +47,8 @@
+     int64_t rw_timeout;         /**< maximum time to wait for (network) read/write operation completion, in mcs */
+     const char *protocol_whitelist;
+     const char *protocol_blacklist;
++    struct URLContext *parent;
++    int64_t network_bytes_read;
+     int min_packet_size;        /**< if non zero, the stream is packetized with this min packet size */
+ } URLContext;
+ 
+--- a/libavformat/avio.h
++++ b/libavformat/avio.h
+@@ -314,6 +314,7 @@
+      * Read-only statistic of bytes read for this AVIOContext.
+      */
+     int64_t bytes_read;
++    int64_t network_bytes_read;
+ 
+     /**
+      * Read-only statistic of bytes written for this AVIOContext.
+--- a/libavformat/avio_internal.h
++++ b/libavformat/avio_internal.h
+@@ -49,6 +49,7 @@
+      * Bytes read statistic
+      */
+     int64_t bytes_read;
++    int64_t network_bytes_seen;
+ 
+     /**
+      * Bytes written statistic
+--- a/libavformat/avio.c
++++ b/libavformat/avio.c
+@@ -307,6 +307,7 @@
+     int ret = ffurl_alloc(puc, filename, flags, int_cb);
+     if (ret < 0)
+         return ret;
++    (*puc)->parent = parent;
+     if (parent) {
+         ret = av_opt_copy(*puc, parent);
+         if (ret < 0)
+@@ -362,6 +363,12 @@
+             return AVERROR_EXIT;
+         ret = read ? h->prot->url_read (h, buf + len, size - len):
+                      h->prot->url_write(h, cbuf + len, size - len);
++        if (ret > 0 && read && (h->flags & AVIO_FLAG_READ) &&
++            av_strstart(h->prot->name, "http", NULL)) {
++            URLContext *parent;
++            for (parent = h; parent; parent = parent->parent)
++                parent->network_bytes_read += ret;
++        }
+         if (ret == AVERROR(EINTR))
+             continue;
+         if (h->flags & AVIO_FLAG_NONBLOCK)
+--- a/libavformat/aviobuf.c
++++ b/libavformat/aviobuf.c
+@@ -554,6 +554,15 @@
+     if (!s->read_packet)
+         return AVERROR(EINVAL);
+     ret = s->read_packet(s->opaque, buf, size);
++    if (s->read_packet == ffurl_read2 && s->opaque) {
++        URLContext *h = s->opaque;
++        FFIOContext *ctx = ffiocontext(s);
++        const int64_t total = h->network_bytes_read;
++        if (total > ctx->network_bytes_seen) {
++            s->network_bytes_read += total - ctx->network_bytes_seen;
++            ctx->network_bytes_seen = total;
++        }
++    }
+     av_assert2(ret || s->max_packet_size);
+     return ret;
+ }
+@@ -1034,6 +1043,8 @@
+         if (h->prot->url_read_seek)
+             (*s)->seekable |= AVIO_SEEKABLE_TIME;
+     }
++    ((FFIOContext*)(*s))->network_bytes_seen = h->network_bytes_read;
++    (*s)->network_bytes_read = 0;
+     ((FFIOContext*)(*s))->short_seek_get = ffurl_get_short_seek;
+     (*s)->av_class = &ff_avio_class;
+     return 0;
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -2321,10 +2321,19 @@
+ 
+     // single fragment mode
+     if (pls->n_fragments == 1) {
++        AVIOContext *pb = pls->ctx->pb;
+         pls->cur_timestamp = 0;
+         pls->cur_seg_offset = 0;
+         if (dry_run)
+             return 0;
++        pls->is_restart_needed = 0;
++        if (pb) {
++            pb->error = 0;
++            pb->eof_reached = 0;
++            pb->buf_ptr = pb->buf_end = pb->buffer;
++            pb->buf_ptr_max = pb->buffer;
++            pb->checksum_ptr = NULL;
++        }
+         ff_read_frame_flush(pls->ctx);
+         return av_seek_frame(pls->ctx, -1, seek_pos_msec * 1000, flags);
+     }

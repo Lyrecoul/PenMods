@@ -118,6 +118,7 @@ public:
     ShutdownTrace trace("session-retire", session.get());
     session->ui_.Disconnect();
     session->is_running_.store(false, std::memory_order_release);
+    session->playback_controller_.Notify();
     PlaybackCleanup::Instance().Enqueue([session = std::move(session)] {
       session->finishStop();
     });
@@ -212,6 +213,7 @@ private:
     if (stop_finished_) return;
     ShutdownTrace trace("session-cleanup", this);
     is_running_.store(false, std::memory_order_release);
+    playback_controller_.Notify();
     packet_cache_.Abort();
     ready_frames_.Abort();
     joinAllThreads();
@@ -264,6 +266,7 @@ private:
       video_waiting_.store(false, std::memory_order_release);
     }
     packet_cache_.Wake();
+    playback_controller_.Notify();
   }
 
   double position() const {
@@ -499,7 +502,7 @@ private:
       if (seek_serial_.load(std::memory_order_acquire) != serial || generation != video_generation_.load() ||
           playback_controller_.IsSeekRequested())
         return false;
-      if (ready_frames_.Push(frame, 10, serial, generation))
+      if (ready_frames_.PushMove(frame, 10, serial, generation))
         return true;
     }
     return false;
@@ -682,13 +685,19 @@ private:
         }
       }
 
-      // 暂停时休眠（但仍响应 seek）
+      // 暂停时条件变量等待（立即响应恢复/seek/退出）
       if (playback_controller_.IsPaused() &&
           !seeking_.load() && !playback_controller_.IsSeekRequested()) {
         late_since = 0;
         video_lag = 0;
         video_recovering_.store(false);
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        playback_controller_.WaitFor(std::chrono::milliseconds(200), [this] {
+          return !is_running_.load(std::memory_order_acquire) ||
+                 !playback_controller_.IsPaused() ||
+                 seeking_.load() ||
+                 playback_controller_.IsSeekRequested() ||
+                 (has_audio_ && !video_output_enabled_.load(std::memory_order_acquire));
+        });
         continue;
       }
 
@@ -861,7 +870,7 @@ private:
   }
 
   void audioThreadFunc() {
-    detail::SetThreadAffinityMulti({2, 3}, 95);
+    detail::SetThreadAffinityMulti({2, 3}, 45);
 
     AVCodecContext *ctx = audio_decoder_->GetContext();
     if (!ctx)
@@ -906,12 +915,16 @@ private:
       audio_output_serial_.store(last_seek_serial, std::memory_order_release);
       audio_waiting_.store(false, std::memory_order_release);
       while (buffer_hold_.load(std::memory_order_acquire) && !cancelled())
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        playback_controller_.WaitFor(std::chrono::milliseconds(50), [&] {
+          return !buffer_hold_.load(std::memory_order_acquire) || cancelled();
+        });
       if ((!has_video_ || !video_output_enabled_.load(std::memory_order_acquire)) && !cancelled())
         completeSeek(last_seek_serial);
       while (playback_controller_.IsPaused() && !cancelled()) {
         audio_out.Pause(true);
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        playback_controller_.WaitFor(std::chrono::milliseconds(200), [&] {
+          return !playback_controller_.IsPaused() || cancelled();
+        });
       }
       if (cancelled())
         return false;
@@ -975,26 +988,36 @@ private:
           std::max(0.0, std::ceil((target - pts) * frame->sample_rate))));
       if (skip >= frame->nb_samples)
         return true;
-      AVFrame *trimmed = av_frame_clone(frame);
-      if (!trimmed)
-        return false;
-      const auto fmt = static_cast<AVSampleFormat>(frame->format);
-      const bool planar = av_sample_fmt_is_planar(fmt);
-      const int planes = planar ? frame->channels : 1;
-      const int offset = skip * av_get_bytes_per_sample(fmt) * (planar ? 1 : frame->channels);
-      for (int i = 0; i < planes; ++i) {
-        trimmed->extended_data[i] += offset;
-        if (i < AV_NUM_DATA_POINTERS)
-          trimmed->data[i] = trimmed->extended_data[i];
+      AVFrame *trimmed = nullptr;
+      AVFrame *input_frame = frame;
+      if (skip > 0) {
+        trimmed = av_frame_clone(frame);
+        if (!trimmed)
+          return false;
+        const auto fmt = static_cast<AVSampleFormat>(frame->format);
+        const bool planar = av_sample_fmt_is_planar(fmt);
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
+        const int nb_channels = frame->ch_layout.nb_channels;
+#else
+        const int nb_channels = frame->channels;
+#endif
+        const int planes = planar ? nb_channels : 1;
+        const int offset = skip * av_get_bytes_per_sample(fmt) * (planar ? 1 : nb_channels);
+        for (int i = 0; i < planes; ++i) {
+          trimmed->extended_data[i] += offset;
+          if (i < AV_NUM_DATA_POINTERS)
+            trimmed->data[i] = trimmed->extended_data[i];
+        }
+        trimmed->nb_samples -= skip;
+        input_frame = trimmed;
       }
-      trimmed->nb_samples -= skip;
       // 滤镜以样本时间为基准，输出时钟由原始媒体 PTS 锚定。
-      trimmed->pts = (raw_pts == AV_NOPTS_VALUE ? static_cast<int64_t>(std::llround(pts * frame->sample_rate))
+      input_frame->pts = (raw_pts == AV_NOPTS_VALUE ? static_cast<int64_t>(std::llround(pts * frame->sample_rate))
           : av_rescale_q(raw_pts, a_time_base_, AVRational{1, frame->sample_rate})) + skip;
       const double requested_rate = playbackRate();
       if (!tempo_ready) {
         rate = requested_rate;
-        tempo_ready = tempo.Init(trimmed, audio_out.GetActualSampleRate(),
+        tempo_ready = tempo.Init(input_frame, audio_out.GetActualSampleRate(),
                                  audio_out.GetActualChannels(), rate);
         output_pts = pts + static_cast<double>(skip) / frame->sample_rate;
         if (!tempo_ready) {
@@ -1013,8 +1036,8 @@ private:
         rate = requested_rate;
       }
       source_timeline.Append(pts + static_cast<double>(skip) / frame->sample_rate,
-                             static_cast<double>(trimmed->nb_samples) / frame->sample_rate);
-      const int ret = tempo.Process(trimmed, output);
+                             static_cast<double>(input_frame->nb_samples) / frame->sample_rate);
+      const int ret = tempo.Process(input_frame, output);
       av_frame_free(&trimmed);
       if (ret < 0)
         postPlaybackError(QStringLiteral("Audio tempo processing failed"));
@@ -1024,13 +1047,20 @@ private:
     while (is_running_.load(std::memory_order_acquire)) {
       if (playback_controller_.IsSeekRequested()) {
         audio_out.Flush();
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        playback_controller_.WaitFor(std::chrono::milliseconds(50), [this] {
+          return !is_running_.load(std::memory_order_acquire) || !playback_controller_.IsSeekRequested();
+        });
         continue;
       }
       const bool paused = playback_controller_.IsPaused();
       audio_out.Pause(paused);
       if (paused && !seeking_.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        playback_controller_.WaitFor(std::chrono::milliseconds(200), [this] {
+          return !is_running_.load(std::memory_order_acquire) ||
+                 !playback_controller_.IsPaused() ||
+                 seeking_.load() ||
+                 playback_controller_.IsSeekRequested();
+        });
         continue;
       }
       AVPacket *pkt = nullptr;
@@ -1087,10 +1117,15 @@ private:
     double trace_time = 0;
 
     while (is_running_.load(std::memory_order_acquire)) {
-      // 暂停时休眠（但响应 seek）
+      // 暂停时条件变量等待（立即响应恢复/seek/退出）
       if (playback_controller_.IsPaused() &&
           !seeking_.load() && !playback_controller_.IsSeekRequested()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        playback_controller_.WaitFor(std::chrono::milliseconds(200), [this] {
+          return !is_running_.load(std::memory_order_acquire) ||
+                 !playback_controller_.IsPaused() ||
+                 seeking_.load() ||
+                 playback_controller_.IsSeekRequested();
+        });
         continue;
       }
 
@@ -1133,7 +1168,12 @@ private:
                  seek_serial_.load(std::memory_order_acquire) == eof_serial &&
                  eof_reached_.load(std::memory_order_relaxed) &&
                  !playback_controller_.IsSeekRequested()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            playback_controller_.WaitFor(std::chrono::milliseconds(200), [this, eof_serial] {
+              return !is_running_.load(std::memory_order_relaxed) ||
+                     seek_serial_.load(std::memory_order_acquire) != eof_serial ||
+                     !eof_reached_.load(std::memory_order_relaxed) ||
+                     playback_controller_.IsSeekRequested();
+            });
           }
         }
         continue;
@@ -1151,8 +1191,13 @@ private:
       video_output_serial_.store(frame_serial, std::memory_order_release);
       while (buffer_hold_.load(std::memory_order_acquire) && is_running_.load() &&
              frame_generation == video_generation_.load() &&
-             frame_serial == seek_serial_.load() && !playback_controller_.IsSeekRequested())
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+             frame_serial == seek_serial_.load() && !playback_controller_.IsSeekRequested()) {
+        playback_controller_.WaitFor(std::chrono::milliseconds(50), [&] {
+          return !buffer_hold_.load(std::memory_order_acquire) || !is_running_.load() ||
+                 frame_generation != video_generation_.load() ||
+                 frame_serial != seek_serial_.load() || playback_controller_.IsSeekRequested();
+        });
+      }
       if (!is_running_.load() || frame_generation != video_generation_.load() || playback_controller_.IsSeekRequested() ||
           frame_serial != seek_serial_.load()) {
         av_frame_free(&frame);
@@ -1189,8 +1234,28 @@ private:
                  frame_generation == video_generation_.load() &&
                  frame_serial == seek_serial_.load() && !seeking_.load() &&
                  !playback_controller_.IsSeekRequested()) {
-            std::this_thread::sleep_for(std::chrono::duration<double>(
-                std::min((diff - 0.002) / playbackRate(), 0.010)));
+            if (playback_controller_.IsPaused()) {
+              playback_controller_.WaitFor(std::chrono::milliseconds(200), [&] {
+                return !playback_controller_.IsPaused() ||
+                       !is_running_.load(std::memory_order_relaxed) ||
+                       frame_generation != video_generation_.load() ||
+                       frame_serial != seek_serial_.load() ||
+                       seeking_.load() ||
+                       playback_controller_.IsSeekRequested();
+              });
+              diff = pts - audio_clock_.GetClock();
+              continue;
+            }
+            const auto sleep_us = std::chrono::microseconds(static_cast<int64_t>(
+                std::min((diff - 0.002) / playbackRate(), 0.015) * 1000000.0));
+            playback_controller_.WaitFor(sleep_us, [&] {
+              return !is_running_.load(std::memory_order_relaxed) ||
+                     frame_generation != video_generation_.load() ||
+                     frame_serial != seek_serial_.load() ||
+                     seeking_.load() ||
+                     playback_controller_.IsSeekRequested() ||
+                     playback_controller_.IsPaused();
+            });
             diff = pts - audio_clock_.GetClock();
           }
           if (!is_running_.load(std::memory_order_relaxed) ||
@@ -1205,8 +1270,12 @@ private:
       const int h = frame->height;
       // pause/seek 可能在等待同步时发生，最后交帧前再次检查。
       while (playback_controller_.IsPaused() && !seeking_.load() &&
-             is_running_.load() && !playback_controller_.IsSeekRequested())
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+             is_running_.load() && !playback_controller_.IsSeekRequested()) {
+        playback_controller_.WaitFor(std::chrono::milliseconds(200), [this] {
+          return !playback_controller_.IsPaused() || seeking_.load() ||
+                 !is_running_.load() || playback_controller_.IsSeekRequested();
+        });
+      }
       if (!is_running_.load() || frame_generation != video_generation_.load() || playback_controller_.IsSeekRequested() ||
           frame_serial != seek_serial_.load()) {
         av_frame_free(&frame);

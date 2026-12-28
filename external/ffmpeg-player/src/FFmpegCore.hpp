@@ -41,11 +41,16 @@ public:
   static void Init() {
     static std::once_flag initialized;
     std::call_once(initialized, [] {
-      // FFmpeg 3.4.8 仍需要这些注册函数
-      // 4.0 以后这些被弃用，直接自动注册
+      // FFmpeg 4.0+ 自动注册编解码器/封装/滤镜
+#if LIBAVFORMAT_VERSION_INT < AV_VERSION_INT(58, 9, 100)
       av_register_all();
+#endif
+#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(58, 9, 100)
       avcodec_register_all();
+#endif
+#if LIBAVFILTER_VERSION_INT < AV_VERSION_INT(7, 14, 100)
       avfilter_register_all();
+#endif
       avformat_network_init();
       av_log_set_callback(FFmpegLogCallback);
       LOG(INFO) << "FFmpeg Core Initialized (Version: " << LIBAVFORMAT_IDENT

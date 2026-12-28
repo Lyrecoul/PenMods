@@ -33,7 +33,7 @@ public:
                   QSize frame, QSize storage, qint64 timestamp) {
         Bitmap output;
         if (!document || frame.isEmpty()) return output;
-        if (font.isEmpty() || !QFileInfo(font).isReadable()) {
+        if (font.isEmpty() || (font != font_ && !QFileInfo(font).isReadable())) {
             font_.clear(); // 叠加层会清掉旧纹理，恢复字体时必须重新输出像素。
             output.error = "No readable subtitle font; set subtitleFontFile";
             return output;
@@ -85,25 +85,47 @@ public:
         output.image = QImage(bounds.size(), QImage::Format_ARGB32_Premultiplied);
         if (output.image.isNull()) { output.error = "Cannot allocate subtitle bitmap"; return output; }
         output.image.fill(Qt::transparent);
+        // 精确替代 (x + 127) / 255，对所有 x ∈ [0, 65025] 逐比特一致，避免 Cortex-A35 整数除法。
+        constexpr auto div255 = [](unsigned x) -> unsigned {
+            const unsigned t = x + 128u;
+            return (t + (t >> 8)) >> 8;
+        };
         for (auto* part = images; part; part = part->next) {
             if (!part->bitmap || part->w <= 0 || part->h <= 0) continue;
+            const unsigned opacity = 255u - (part->color & 255u);
+            if (!opacity) continue;
             const QRect clipped = QRect(part->dst_x, part->dst_y, part->w, part->h).intersected(bounds);
+            if (clipped.isEmpty()) continue;
             const unsigned r = part->color >> 24;
-            const unsigned g = (part->color >> 16) & 255;
-            const unsigned b = (part->color >> 8) & 255;
-            const unsigned opacity = 255 - (part->color & 255);
+            const unsigned g = (part->color >> 16) & 255u;
+            const unsigned b = (part->color >> 8) & 255u;
+            const QRgb opaquePixel = qRgba(r, g, b, 255u);
+            const int x0 = clipped.left();
+            const int width = clipped.width();
+            const int src_x0 = x0 - part->dst_x;
+            const int dst_x0 = x0 - bounds.left();
             for (int y = clipped.top(); y <= clipped.bottom(); ++y) {
-                const auto* mask = part->bitmap + (y - part->dst_y) * part->stride;
-                auto* dest = reinterpret_cast<QRgb*>(output.image.scanLine(y - bounds.top()));
-                for (int x = clipped.left(); x <= clipped.right(); ++x) {
-                    const unsigned a = (mask[x - part->dst_x] * opacity + 127) / 255;
+                const auto* mask = part->bitmap + (y - part->dst_y) * part->stride + src_x0;
+                auto* dest = reinterpret_cast<QRgb*>(output.image.scanLine(y - bounds.top())) + dst_x0;
+                for (int i = 0; i < width; ++i) {
+                    const unsigned m = mask[i];
+                    if (!m) continue;
+                    const unsigned a = div255(m * opacity);
                     if (!a) continue;
-                    QRgb& pixel = dest[x - bounds.left()];
-                    const unsigned inv = 255 - a;
-                    pixel = qRgba((r * a + qRed(pixel) * inv + 127) / 255,
-                                  (g * a + qGreen(pixel) * inv + 127) / 255,
-                                  (b * a + qBlue(pixel) * inv + 127) / 255,
-                                  a + (qAlpha(pixel) * inv + 127) / 255);
+                    if (a == 255u) {
+                        dest[i] = opaquePixel;
+                        continue;
+                    }
+                    QRgb& pixel = dest[i];
+                    if (!pixel) {
+                        pixel = qRgba(div255(r * a), div255(g * a), div255(b * a), a);
+                        continue;
+                    }
+                    const unsigned inv = 255u - a;
+                    pixel = qRgba(div255(r * a + qRed(pixel) * inv),
+                                  div255(g * a + qGreen(pixel) * inv),
+                                  div255(b * a + qBlue(pixel) * inv),
+                                  a + div255(qAlpha(pixel) * inv));
                 }
             }
         }

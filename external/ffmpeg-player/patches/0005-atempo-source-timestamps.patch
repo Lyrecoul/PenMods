@@ -1,6 +1,6 @@
 --- a/libavfilter/af_atempo.c
 +++ b/libavfilter/af_atempo.c
-@@ -43,6 +43,7 @@
+@@ -42,6 +42,7 @@
  #include "libavutil/avassert.h"
  #include "libavutil/avstring.h"
  #include "libavutil/channel_layout.h"
@@ -8,25 +8,25 @@
  #include "libavutil/eval.h"
  #include "libavutil/opt.h"
  #include "libavutil/samplefmt.h"
-@@ -147,6 +148,7 @@
+@@ -153,6 +154,7 @@
      uint8_t *dst_end;
      uint64_t nsamples_in;
      uint64_t nsamples_out;
 +    int source_timestamps;
  } ATempoContext;
  
- #define OFFSET(x) offsetof(ATempoContext, x)
-@@ -155,6 +157,9 @@
-     { "tempo", "set tempo scale factor",
-       OFFSET(tempo), AV_OPT_TYPE_DOUBLE, { .dbl = 1.0 }, 0.5, 2.0,
-       AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_FILTERING_PARAM },
+ #define YAE_ATEMPO_MIN 0.5
+@@ -166,6 +168,9 @@
+       YAE_ATEMPO_MIN,
+       YAE_ATEMPO_MAX,
+       AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_RUNTIME_PARAM },
 +    { "source_timestamps", "export source sample progress without changing output PTS",
 +      OFFSET(source_timestamps), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 1,
 +      AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_FILTERING_PARAM },
      { NULL }
  };
  
-@@ -1068,6 +1073,19 @@
+@@ -1039,6 +1044,19 @@
                       (AVRational){ 1, outlink->sample_rate },
                       outlink->time_base);
  

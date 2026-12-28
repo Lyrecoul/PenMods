@@ -67,6 +67,7 @@ public:
     position_ = position;
     accountPositionLocked(true);
     trimLocked(false);
+    trimPoolLocked();
     changed_.notify_all();
   }
   void End() {
@@ -115,8 +116,9 @@ public:
         refilling_[streamIndex] = false;
     }
     if (refill_needed_) return false;
-    const int64_t cost = packetCost(packet);
-    const int64_t limit = config_.enabled ? cacheLimit() : (1LL << 20);
+    const bool use_index = indexed();
+    const int64_t cost = packetCost(packet, use_index);
+    const int64_t limit = storageLimit();
     const bool transient = cost > (config_.enabled ? config_.forward : limit);
     trimLocked(false);
     if (!config_.enabled && unreadCount(stream) >= (video ? 20u : 80u)) {
@@ -145,9 +147,21 @@ public:
       }
       return false;
     }
-    stream.entries.emplace_back();
-    if (stream.read == stream.entries.end()) stream.read = std::prev(stream.entries.end());
+    if (!pool_.empty()) {
+      stream.entries.splice(stream.entries.end(), pool_, pool_.begin());
+      stream.entries.back().reset();
+    } else {
+      stream.entries.emplace_back();
+    }
     auto &entry = stream.entries.back();
+    if (!entry.packet) {
+      entry.packet = av_packet_alloc();
+      if (!entry.packet) {
+        stream.entries.pop_back();
+        return false;
+      }
+    }
+    if (stream.read == stream.entries.end()) stream.read = std::prev(stream.entries.end());
     entry.id = stream.next++;
     entry.cost = transient ? 0 : cost;
     entry.transientCost = transient ? cost : 0;
@@ -168,30 +182,33 @@ public:
         decodeTime - stream.lastDts > stream.lastDuration + std::max(0.002, stream.lastDuration * 0.1))
       ++stream.run;
     entry.run = stream.run;
-    stream.ids.emplace(entry.id, std::prev(stream.entries.end()));
-    stream.ends.emplace(std::make_pair(entry.end, entry.id), &entry);
-    if (entry.reliable && !transient) {
-      auto &run = stream.runs[entry.run];
-      run.starts.emplace(std::make_pair(entry.start, entry.id), &entry);
-      run.ends.emplace(std::make_pair(entry.end, entry.id), &entry);
-      if (entry.key) run.keys.emplace(std::make_pair(entry.start, entry.id), &entry);
-      auto next = run.coverage.lower_bound(entry.start);
-      if (next != run.coverage.begin() && std::prev(next)->second + 0.002 >= entry.start) --next;
-      double start = entry.start, end = entry.end;
-      while (next != run.coverage.end() && next->first <= end + 0.002) {
-        start = std::min(start, next->first);
-        end = std::max(end, next->second);
-        next = run.coverage.erase(next);
+    if (use_index) {
+      stream.ids.emplace(entry.id, std::prev(stream.entries.end()));
+      stream.ends.emplace(std::make_pair(entry.end, entry.id), &entry);
+      if (entry.reliable && !transient) {
+        auto &run = stream.runs[entry.run];
+        run.starts.emplace(std::make_pair(entry.start, entry.id), &entry);
+        run.ends.emplace(std::make_pair(entry.end, entry.id), &entry);
+        if (entry.key) run.keys.emplace(std::make_pair(entry.start, entry.id), &entry);
+        auto next = run.coverage.lower_bound(entry.start);
+        if (next != run.coverage.begin() && std::prev(next)->second + 0.002 >= entry.start) --next;
+        double start = entry.start, end = entry.end;
+        while (next != run.coverage.end() && next->first <= end + 0.002) {
+          start = std::min(start, next->first);
+          end = std::max(end, next->second);
+          next = run.coverage.erase(next);
+        }
+        run.coverage.emplace(start, end);
       }
-      run.coverage.emplace(start, end);
     }
     stream.reliable = entry.reliable && !transient;
     stream.lastDts = decodeTime;
     stream.lastDuration = length;
-    av_packet_move_ref(&entry.packet, packet);
+    av_packet_move_ref(entry.packet, packet);
     used_ += entry.cost;
     entry.behind = entry.end <= position_;
     if (entry.behind) backward_bytes_ += entry.cost;
+    trimPoolLocked();
     auto &range = stream.buffered;
     if (entry.reliable && !transient) {
       if (range.valid && range.run == entry.run) {
@@ -218,13 +235,20 @@ public:
     if (aborted_ || cancel()) return false;
     if (stream.read != stream.entries.end()) {
       const auto it = stream.read;
-      packet = av_packet_clone(&it->packet);
-      if (!packet) return false;
+      const bool evict = !config_.enabled || !config_.network || it->transient;
+      if (evict) {
+        packet = av_packet_alloc();
+        if (!packet) return false;
+        av_packet_move_ref(packet, it->packet);
+      } else {
+        packet = av_packet_clone(it->packet);
+        if (!packet) return false;
+      }
       ++stream.read;
       stream.lastPopped = it->id;
       stream.cursor = it->id + 1;
       serial = serial_;
-      if (!config_.enabled || !config_.network || it->transient) eraseLocked(stream, it);
+      if (evict) eraseLocked(stream, it);
       changed_.notify_all();
       return true;
     }
@@ -243,7 +267,7 @@ public:
   bool Seek(double target, int serial) {
     std::lock_guard<std::mutex> lock(mutex_);
     uint64_t video = 0, audio = 0;
-    if (!config_.enabled ||
+    if (!indexed() ||
         (timed_video_ && !findStart(streams_[0], target, true, video)) ||
         (streams_[1].active && !findStart(streams_[1], target, false, audio)))
       return false;
@@ -310,6 +334,7 @@ public:
       refill_needed_ = true;
       eof_ = false;
     }
+    trimPoolLocked();
     changed_.notify_all();
     return true;
   }
@@ -340,6 +365,7 @@ public:
   // Rewind the video cursor to a retained keyframe instead of storing another GOP.
   bool ReplayVideo(int serial) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!indexed() || serial != serial_) return false;
     auto &stream = streams_[0];
     uint64_t key = 0, run = 0;
     for (const auto &entry : stream.entries) {
@@ -348,7 +374,7 @@ public:
       run = entry.run;
       if (entry.key && !entry.transient) key = entry.id;
     }
-    if (!key || serial != serial_ || !config_.enabled) return false;
+    if (!key) return false;
     setCursorLocked(stream, key);
     stream.flushed = false;
     changed_.notify_all();
@@ -435,13 +461,20 @@ public:
 
 private:
   struct Entry {
-    AVPacket packet;
+    AVPacket *packet = nullptr;
     uint64_t id = 0, run = 0;
     int64_t cost = 0, transientCost = 0;
     double start = 0, end = 0, dts = 0, duration = 0;
     bool key = false, reliable = false, transient = false, behind = false;
-    Entry() { av_init_packet(&packet); packet.data = nullptr; packet.size = 0; }
-    ~Entry() { av_packet_unref(&packet); }
+    Entry() : packet(av_packet_alloc()) {}
+    ~Entry() { av_packet_free(&packet); }
+    void reset() {
+      if (packet) av_packet_unref(packet);
+      id = run = 0;
+      cost = transientCost = 0;
+      start = end = dts = duration = 0;
+      key = reliable = transient = behind = false;
+    }
     Entry(const Entry &) = delete;
     Entry &operator=(const Entry &) = delete;
   };
@@ -461,13 +494,36 @@ private:
     Stream() : read(entries.end()) {}
   };
 
-  static int64_t packetCost(const AVPacket *packet) {
-    // Includes the list links, embedded time/key/run index, AVBuffer metadata,
-    // padding and conservative allocator overhead for every owned allocation.
-    int64_t cost = sizeof(Entry) + 2 * sizeof(void *) + 32;
-    // Five tree nodes plus a worst-case single-entry run and allocator headers.
-    cost += 6 * (sizeof(std::pair<double, uint64_t>) + 5 * sizeof(void *) + 32)
-        + sizeof(Run) + 6 * sizeof(void *) + 32;
+  bool indexed() const { return config_.enabled && config_.network; }
+
+  // A list node and its separately allocated AVPacket survive av_packet_unref.
+  // Charge both allocations even when the node is idle in the reuse pool.
+  static constexpr int64_t nodeCost() {
+    return sizeof(Entry) + 2 * sizeof(void *) + 32 + sizeof(AVPacket) + 32;
+  }
+  int64_t poolBytes() const {
+    return static_cast<int64_t>(pool_.size()) * nodeCost();
+  }
+  int64_t storageLimit() const {
+    return config_.enabled ? cacheLimit() : (1LL << 20);
+  }
+  // Admission and seek use live packet costs only. Reclaim spare nodes before
+  // publishing the new window, so the pool can never block a real packet.
+  void trimPoolLocked() {
+    if (pool_.empty()) return;
+    int64_t spare = storageLimit() - used_;
+    if (config_.enabled)
+      spare = std::min(spare, config_.forward - (used_ - backward_bytes_));
+    while (!pool_.empty() && poolBytes() > spare) pool_.pop_back();
+  }
+
+  static int64_t packetCost(const AVPacket *packet, bool indexed) {
+    int64_t cost = nodeCost();
+    if (indexed) {
+      // Five tree nodes plus a worst-case single-entry run and allocator headers.
+      cost += 6 * (sizeof(std::pair<double, uint64_t>) + 5 * sizeof(void *) + 32)
+          + sizeof(Run) + 6 * sizeof(void *) + 32;
+    }
     cost += packet->buf ? packet->buf->size : static_cast<int64_t>(packet->size) + AV_INPUT_BUFFER_PADDING_SIZE;
     cost += sizeof(AVBufferRef) + 64 + 32;
     cost += packet->side_data_elems * (sizeof(AVPacketSideData) + 32);
@@ -484,32 +540,40 @@ private:
     if (it->transient) transient_ = false;
     transient_bytes_ -= it->transientCost;
     if (stream.read == it) ++stream.read;
-    stream.ids.erase(it->id);
-    stream.ends.erase({it->end, it->id});
-    auto run = stream.runs.find(it->run);
-    if (run != stream.runs.end()) {
-      run->second.starts.erase({it->start, it->id});
-      run->second.ends.erase({it->end, it->id});
-      run->second.keys.erase({it->start, it->id});
-      if (run->second.starts.empty()) stream.runs.erase(run);
-      else {
-        // Retention removes complete decode prefixes. Clip their presentation
-        // coverage to the earliest remaining PTS (including reordered B frames).
-        auto &coverage = run->second.coverage;
-        const double start = run->second.starts.begin()->first.first;
-        while (!coverage.empty() && coverage.begin()->second <= start) coverage.erase(coverage.begin());
-        if (!coverage.empty() && coverage.begin()->first < start) {
-          const double end = coverage.begin()->second;
-          coverage.erase(coverage.begin());
-          coverage.emplace(start, end);
+    if (indexed()) {
+      stream.ids.erase(it->id);
+      stream.ends.erase({it->end, it->id});
+      auto run = stream.runs.find(it->run);
+      if (run != stream.runs.end()) {
+        run->second.starts.erase({it->start, it->id});
+        run->second.ends.erase({it->end, it->id});
+        run->second.keys.erase({it->start, it->id});
+        if (run->second.starts.empty()) stream.runs.erase(run);
+        else {
+          // Retention removes complete decode prefixes. Clip their presentation
+          // coverage to the earliest remaining PTS (including reordered B frames).
+          auto &coverage = run->second.coverage;
+          const double start = run->second.starts.begin()->first.first;
+          while (!coverage.empty() && coverage.begin()->second <= start) coverage.erase(coverage.begin());
+          if (!coverage.empty() && coverage.begin()->first < start) {
+            const double end = coverage.begin()->second;
+            coverage.erase(coverage.begin());
+            coverage.emplace(start, end);
+          }
+          const double end = run->second.ends.rbegin()->first.first;
+          auto beyond = coverage.lower_bound(end);
+          coverage.erase(beyond, coverage.end());
+          if (!coverage.empty() && coverage.rbegin()->second > end) coverage.rbegin()->second = end;
         }
-        const double end = run->second.ends.rbegin()->first.first;
-        auto beyond = coverage.lower_bound(end);
-        coverage.erase(beyond, coverage.end());
-        if (!coverage.empty() && coverage.rbegin()->second > end) coverage.rbegin()->second = end;
       }
     }
-    stream.entries.erase(it);
+    if (it->packet) av_packet_unref(it->packet);
+    if (pool_.size() < 128) {
+      pool_.splice(pool_.end(), stream.entries, it);
+      trimPoolLocked();
+    } else {
+      stream.entries.erase(it);
+    }
   }
   static void setCursorLocked(Stream &stream, uint64_t id) {
     stream.cursor = id;
@@ -517,6 +581,16 @@ private:
     stream.read = found == stream.ids.end() ? stream.entries.end() : found->second;
   }
   void accountMovementLocked(double next) {
+    if (!indexed()) {
+      for (auto &stream : streams_) {
+        for (auto &entry : stream.entries) {
+          const bool behind = entry.end <= next;
+          if (entry.behind != behind) backward_bytes_ += behind ? entry.cost : -entry.cost;
+          entry.behind = behind;
+        }
+      }
+      return;
+    }
     for (auto &stream : streams_) {
       auto it = stream.ends.upper_bound({std::min(position_, next), UINT64_MAX});
       const auto end = stream.ends.upper_bound({std::max(position_, next), UINT64_MAX});
@@ -538,12 +612,12 @@ private:
         entry.behind = entry.end <= position_;
         if (entry.behind) backward_bytes_ += entry.cost;
       }
-      if (!preserveLocalRange || config_.network)
+      if (indexed())
         stream.buffered = rangeAt(stream, position_, false);
     }
   }
   Range currentRange(const Stream &stream, double position) const {
-    Range range = config_.network ? rangeAt(stream, position, false) : stream.buffered;
+    Range range = indexed() ? rangeAt(stream, position, false) : stream.buffered;
     if (!range.valid || range.start > position + 0.1 || range.end < position - 0.000001)
       return {};
     return range;
@@ -557,7 +631,8 @@ private:
         ++it;
       }
     }
-    stream.buffered = rangeAt(stream, position_, false);
+    if (indexed())
+      stream.buffered = rangeAt(stream, position_, false);
   }
   bool trimLocked(bool pressure) {
     int64_t history = backward_bytes_;
@@ -591,7 +666,7 @@ private:
         if (pressure || history <= budget) break;
       }
     } while (!pressure && step && history > budget);
-    if (removed)
+    if (removed && indexed())
       for (auto &stream : streams_) stream.buffered = rangeAt(stream, position_, false);
     return removed;
   }
@@ -635,12 +710,12 @@ private:
   }
   Snapshot snapshotLocked(double position) const {
     Snapshot out;
-    out.bytes = used_;
+    out.bytes = used_ + poolBytes();
     out.transientBytes = transient_bytes_;
     out.capacity = capacity_;
     out.eof = eof_;
     out.backwardBytes = backward_bytes_;
-    out.forwardBytes = used_ - backward_bytes_;
+    out.forwardBytes = out.bytes - backward_bytes_;
     const auto video = currentRange(streams_[0], position);
     const auto audio = currentRange(streams_[1], position);
     out.videoValid = timed_video_ && video.valid;
@@ -652,7 +727,7 @@ private:
             : timed_video_ ? video.end : streams_[1].active ? audio.end : position;
     out.end = std::max(position, out.end);
     out.seconds = out.end - position;
-    if (config_.enabled) {
+    if (indexed()) {
       const auto seekVideo = rangeAt(streams_[0], position, true);
       if ((!timed_video_ || seekVideo.valid) && (!streams_[1].active || audio.valid)) {
         out.seekStart = timed_video_ ? std::max(0.0, seekVideo.start) : 0;
@@ -677,6 +752,7 @@ private:
       stream.flushed = stream.reliable = false;
       stream.buffered = {};
     }
+    pool_.clear();
     used_ = 0;
     transient_bytes_ = 0;
     backward_bytes_ = 0;
@@ -692,6 +768,7 @@ private:
   mutable std::mutex mutex_;
   std::condition_variable changed_;
   Stream streams_[2];
+  std::list<Entry> pool_;
   Config config_;
   double refill_from_[2] = {0, 0};
   bool refill_needed_ = false;

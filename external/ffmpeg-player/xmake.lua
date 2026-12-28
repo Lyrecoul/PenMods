@@ -12,7 +12,7 @@
 -- ============================================================================
 
 -- 本子工程默认**不参与**工程解析：它带来一整套从源码编译的依赖
--- （FFmpeg 3.4.8 / OpenSSL3 / libxml2 / libass + freetype/harfbuzz/fribidi，
+-- （FFmpeg 6.1.7 / OpenSSL3 / libxml2 / libass + freetype/harfbuzz/fribidi，
 --   其中 harfbuzz 经 meson 还会拉 xmake-repo 的 python），首次配置约 40 分钟，
 -- 而且需要 unzip（openssl3 是 zip 包）与 perl。CI、以及只想编 libPenMods.so 的人
 -- 没必要为此买单，所以：
@@ -121,22 +121,23 @@ package_end()
 
 package("ffmpeg")
     set_homepage("https://www.ffmpeg.org")
-    set_description("FFmpeg 3.4.8")
+    set_description("FFmpeg 6.1.7 LTS")
     set_license("GPL-3.0")
     -- 依赖名称或配置变化后不能复用旧安装记录，否则会遗漏 OpenSSL 等静态链接依赖。
     set_policy("package.librarydeps.strict_compatibility", true)
 
+    add_urls("https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n$(version).tar.gz", {alias = "github"})
     add_urls("https://ffmpeg.org/releases/ffmpeg-$(version).tar.bz2", {alias = "home"})
 
-    add_versions("home:3.4.8", "904ddc5276ab605dd430c2981da55a2ceb67087eb186ce1bf47336a1a42719b4")
-    -- OpenSSL 3 使用 Apache-2.0，与本项目 GPLv3 兼容；0003 更新旧版检测。
+    add_versions("github:6.1.7", "c04e4d8bce99c05fa039355ec2789eeb7a4dbf2f9ba37669081df6b16412889b")
+    -- OpenSSL 3 使用 Apache-2.0，与本项目 GPLv3 兼容（FFmpeg 6.1 原生支持 --enable-version3）。
     -- OpenSSL 配方通过 make CFLAGS 覆盖上游优化参数，必须显式指定发布优化。
     -- Zig 未优化构建会默认插入 UBSan 检查，静态链接后产生大量代码和重定位数据。
     local release_cflags = {"-Os", "-fno-sanitize=all", "-ffunction-sections", "-fdata-sections"}
     add_deps("ffplayer-openssl3 3.5.6", {configs = {shared = false, pic = true, cxflags = release_cflags}})
     add_deps("libxml2 v2.13.4", {configs = {shared = false, pic = true, cxflags = release_cflags}})
 
-    add_links("avfilter", "avdevice", "avformat", "avcodec", "swscale", "swresample", "avutil","postproc")
+    add_links("avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil")
     if is_plat("linux") then add_syslinks("dl", "pthread", "m") end
 
     -- Rockchip MPP 硬解（h264/hevc/vp8_rkmpp；RK3326 的 VPU 不支持 VP9）
@@ -145,28 +146,27 @@ package("ffmpeg")
     --   external/rkmpp/pkgconfig    rockchip_mpp.pc / libdrm.pc（相对路径）
     --   external/dictpen            从设备上拉取的 .so（librockchip_mpp.so.1、libdrm.so.2 …）
     -- 设备库缺失时自动退回纯软解构建，播放器运行时同样会走软解。
-    -- 需要较新的 MPP（已移除 MPP_DEC_GET_FREE_PACKET_SLOT_COUNT），见 patches/0002。
     add_configs("rkmpp", {description = "Enable Rockchip MPP hardware decoders.", default = false, type = "boolean"})
-    add_configs("network_revision", {description = "Patched FFmpeg recipe revision (invalidates old builds).", default = 10, type = "number"})
+    add_configs("network_revision", {description = "Patched FFmpeg recipe revision (invalidates old builds).", default = 13, type = "number"})
 
     on_install("linux", "macosx", "android", "iphoneos", function (package)
         import("package.tools.autoconf")
         local envs = autoconf.buildenvs(package)
-        
-        -- 按文件名顺序应用所有补丁（0001 binutils 兼容，0002 rkmppdec 适配新版 MPP，
-        -- 0008-0011 覆盖网络/HLS/变速/seek 修复，见 UPSTREAM.md）
+
+        -- 按文件名顺序应用所有补丁（0001 TLS 校验/系统信任，0002 rkmpp EOS 复位，
+        -- 0003 网络字节计数与 seek 复位，0004 HLS 回退前缀与 fMP4 复位，0005 atempo 源时间戳）
         local patches = os.files(path.join(FFPLAYER_DIR, "patches", "*.patch"))
         table.sort(patches)
         for _, patchfile in ipairs(patches) do
             os.runv("patch", {"-p1", "-i", patchfile})
         end
 
-        -- 1. 修复现代 glibc 缺失 sys/sysctl.h 问题
+        -- 修复 zig glibc 头文件缺失 sys/sysctl.h 问题
         if os.isfile("libavutil/cpu.c") then
             io.replace("libavutil/cpu.c", "#include <sys/sysctl.h>", "// #include <sys/sysctl.h>", {plain = true})
         end
 
-        -- 2. 编译器环境准备 (Zig/AArch64)
+        -- 1. 编译器环境准备 (Zig/AArch64)
         local cc = package:build_envs().CC or package:tool("cc")
         local cxx = package:build_envs().CXX or package:tool("cxx")
         local strip = "strip"
@@ -181,7 +181,7 @@ package("ffmpeg")
             end
         end
 
-        -- 3. rkmpp：由 add_requires 根据 external/ 中的设备库是否齐全决定
+        -- 2. rkmpp：由 add_requires 根据 external/ 中的设备库是否齐全决定
         local rkmpp_pcdir = nil
         if package:config("rkmpp") and package:is_plat("linux") and package:is_arch("arm64", "arm64-v8a", "aarch64") then
             rkmpp_pcdir = path.join(FFPLAYER_DIR, "external", "rkmpp", "pkgconfig")
@@ -189,12 +189,12 @@ package("ffmpeg")
             cprint("${color.warning}rkmpp disabled (needs linux/arm64 and external/dictpen/librockchip_mpp.so.1 + libdrm.so.2), building software-only FFmpeg")
         end
 
-        local decoders = "h264,hevc,vp8,vp9,mpeg4,mpeg2video,mpeg1video,vc1,wmv3,rv40,mjpeg,aac,mp3,opus,flac,vorbis,ac3,eac3,dca,ass,mov_text,srt,webvtt,pgssub"
+        local decoders = "h264,hevc,vp8,vp9,mpeg4,mpeg2video,mpeg1video,vc1,wmv3,rv40,mjpeg,aac,mp3,opus,flac,vorbis,ac3,eac3,dca,ass,movtext,srt,webvtt,pgssub"
         if rkmpp_pcdir then
             decoders = decoders .. ",h264_rkmpp,hevc_rkmpp,vp8_rkmpp"
         end
 
-        -- 4. 构建配置参数
+        -- 3. 构建配置参数（按播放器实际需求裁剪：不编译 muxer / avdevice / postproc / 未用视频滤镜）
         local configs = {
             "--prefix=" .. package:installdir(),
             "--enable-version3",
@@ -202,6 +202,8 @@ package("ffmpeg")
             "--disable-debug",
             "--disable-everything",
             "--disable-programs",
+            "--disable-avdevice",
+            "--disable-postproc",
             "--disable-shared",
             "--enable-static",
             "--enable-pic",
@@ -211,21 +213,19 @@ package("ffmpeg")
             "--enable-libxml2",
             "--enable-asm",
             "--enable-neon",
-            "--enable-postproc",
             -- 解码器/格式支持
             "--enable-decoder=" .. decoders,
             "--enable-demuxer=mov,dash,hls,matroska,flv,mpegts,mpegps,avi,asf,rm,mp3,ogg,wav,aac,flac,mjpeg,mpegvideo,h264,hevc,image2",
-            "--enable-muxer=mp4,mov,matroska,flv,mpegts,mpegps,avi,asf,mp3,ogg,wav,image2",
-            "--enable-parser=h264,hevc,vp8,vp9,mpeg4video,mpeg1video,mpeg2video,vc1,aac,opus,flac,vorbis,ac3,dca,mpegaudio",
+            "--enable-parser=h264,hevc,vp8,vp9,mpeg4video,mpegvideo,vc1,aac,opus,flac,vorbis,ac3,dca,mpegaudio",
             -- rkmpp 需要 Annex-B 码流（decoder 内部自动挂 bsf）
             "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb",
-            "--enable-protocol=file,http,https,tls_openssl,tcp,udp,rtp,rtmp,rtmps,concat,crypto,data,pipe",
-            "--enable-filter=scale,overlay,pad,crop,yadif,setpts,atempo,abuffer,abuffersink,aformat,aresample,fps,format,transpose",
+            "--enable-protocol=file,http,https,tls,tcp,udp,rtp,rtmp,rtmps,concat,crypto,data,pipe",
+            "--enable-filter=atempo,abuffer,abuffersink,aformat,aresample",
         }
 
-        -- 如果是 AArch64，最好指定 CPU 类型以优化汇编
-        if package:arch():match("aarch64") then
-            table.insert(configs, "--cpu=generic") -- 或者特定的 cortex-a72 等
+        -- AArch64 针对 RK3326 (Cortex-A35) 调度与指令优化（zig cc 使用下划线命名 cortex_a35）
+        if package:is_arch("arm64", "arm64-v8a", "aarch64") then
+            table.insert(configs, cc:match("zig") and "--cpu=cortex_a35" or "--cpu=cortex-a35")
         end
 
         -- strip：优先 PATH，其次 ~/build/zig-toolchain 包装器，都没有就跳过 strip
@@ -237,7 +237,7 @@ package("ffmpeg")
             table.insert(configs, "--disable-stripping")
         end
 
-        -- 5. 交叉编译处理（如果你有 sysroot，可追加 --sysroot=）
+        -- 4. 交叉编译处理
         if package:is_cross() then
             table.insert(configs, "--enable-cross-compile")
             local arch = package:targetarch()
@@ -246,7 +246,7 @@ package("ffmpeg")
             table.insert(configs, "--target-os=linux")
         end
 
-        -- 6. 编译器路径注入
+        -- 5. 编译器路径注入
         if target_str ~= "" then
             table.insert(configs, "--cc=" .. cc .. " -target " .. target_str)
             table.insert(configs, "--cxx=" .. cxx .. " -target " .. target_str)
@@ -255,8 +255,8 @@ package("ffmpeg")
             table.insert(configs, "--cxx=" .. cxx)
         end
 
-        -- 7. 注入容错参数
-        local cflags = "-Wno-incompatible-function-pointer-types -fno-sanitize=all -ffunction-sections -fdata-sections"
+        -- 6. 注入优化与瘦身参数（纯 C 静态库关闭 unwind 表，节省 ~850 KB .eh_frame）
+        local cflags = "-Wno-incompatible-function-pointer-types -fno-sanitize=all -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables"
         local ldflags = "-Wl,--undefined-version -Wl,-z,defs"
         local dependency_pcdirs = {}
         for _, name in ipairs({"ffplayer-openssl3", "libxml2"}) do
@@ -270,7 +270,7 @@ package("ffmpeg")
             ldflags = ldflags .. " -target " .. target_str
         end
 
-        -- 8. rkmpp 依赖：pkg-config 只在 external/rkmpp 内查找，避免误用宿主机的 libdrm
+        -- 7. rkmpp 依赖：pkg-config 只在 external/rkmpp 内查找，避免误用宿主机的 libdrm
         if rkmpp_pcdir then
             table.insert(configs, "--enable-libdrm")
             table.insert(configs, "--enable-rkmpp")
@@ -282,10 +282,19 @@ package("ffmpeg")
         table.insert(configs, "--extra-cflags=" .. cflags)
         table.insert(configs, "--extra-ldflags=" .. ldflags)
 
-        -- 9. 执行安装
+        -- 8. 执行安装
         os.vrunv("./configure", configs, {envs = envs})
         local enabled = io.readfile("config.h")
-        for _, feature in ipairs({"HTTPS_PROTOCOL", "TLS_OPENSSL_PROTOCOL", "DASH_DEMUXER", "HLS_DEMUXER", "CRYPTO_PROTOCOL", "ATEMPO_FILTER", "AFORMAT_FILTER", "ARESAMPLE_FILTER"}) do
+        if os.isfile("config_components.h") then
+            enabled = enabled .. "\n" .. io.readfile("config_components.h")
+        end
+        local required_features = {"HTTPS_PROTOCOL", "TLS_PROTOCOL", "OPENSSL", "DASH_DEMUXER", "HLS_DEMUXER", "CRYPTO_PROTOCOL", "ATEMPO_FILTER", "AFORMAT_FILTER", "ARESAMPLE_FILTER"}
+        if rkmpp_pcdir then
+            table.insert(required_features, "RKMPP")
+            table.insert(required_features, "H264_RKMPP_DECODER")
+            table.insert(required_features, "HEVC_RKMPP_DECODER")
+        end
+        for _, feature in ipairs(required_features) do
             assert(enabled:find("#define CONFIG_" .. feature .. " 1", 1, true), "FFmpeg feature missing: " .. feature)
         end
         os.vrunv("make", {"-j" .. os.default_njob()})
@@ -293,7 +302,7 @@ package("ffmpeg")
     end)
 package_end()
 
-add_requires("ffmpeg        3.4.8", {
+add_requires("ffmpeg        6.1.7", {
     configs = {
         shared = false,
         pic = true,
@@ -301,7 +310,7 @@ add_requires("ffmpeg        3.4.8", {
         -- 不要把 has_device_libs() 的返回值直接喂给 rkmpp：本机出现过同一份工程
         -- 解析出 rkmpp=false 的旧变体并被链接、导致产物没有硬解的情况，
         -- 见 doc/FFMPEG_PLAYER_ANALYSIS.md §8.5。
-        network_revision = 10,
+        network_revision = 13,
         rkmpp = use_rkmpp,
     }
 })
@@ -330,10 +339,17 @@ target("ffmpegplayerplugin")
     if use_rkmpp and is_plat("linux") and is_arch("arm64", "arm64-v8a", "aarch64") then
         add_links("rockchip_mpp", "drm")
     end
-    -- 将静态依赖的符号设为本地，宿主已加载的旧 FFmpeg/OpenSSL 不能抢占它们。
+    -- 将静态依赖的符号设为本地，宿主已加载的旧 FFmpeg/OpenSSL 不能抢占它们；
+    -- -Wl,-Bsymbolic 减少内部动态重定位，加速 dlopen 并缩小 .rela.dyn。
     add_shflags("-Wl,--version-script=" .. path.join(FFPLAYER_DIR, "src", "ffmpegplayer.exports"),
-                "-Wl,-z,defs", "-Wl,--gc-sections", {force = true})
+                "-Wl,-Bsymbolic", "-Wl,-z,defs", "-Wl,--gc-sections", {force = true})
     add_cxflags("-ffunction-sections", "-fdata-sections", {force = true})
+    on_config(function (target)
+        if target:is_arch("arm64", "arm64-v8a", "aarch64") then
+            local cxx = target:tool("cxx") or ""
+            target:add("cxflags", cxx:match("zig") and "-mcpu=cortex_a35" or "-mcpu=cortex-a35", {force = true})
+        end
+    end)
     if is_mode("release") then add_shflags("-s", {force = true}) end
     on_load(function (target)
         target:data_set("linkdepfiles", {path.join(FFPLAYER_DIR, "src", "ffmpegplayer.exports")})
@@ -375,3 +391,23 @@ target("ffmpegplayerplugin")
     if is_plat("linux") then
         add_syslinks("pthread", "dl", "rt")
     end
+target_end()
+
+-- Opt-in ARM64 regression binary. Never copy this into the QML module.
+target("ffmpegplayer-regression")
+    set_default(false)
+    set_kind("binary")
+    set_languages("c++17")
+    set_pcxxheader()
+    add_files(path.join(os.projectdir(), "tools", "ffmpeg_player_regression.cpp"))
+    add_includedirs(path.join(FFPLAYER_DIR, "src"))
+    add_packages("ffmpeg")
+    if use_rkmpp then
+        add_linkdirs(path.join(FFPLAYER_DIR, "external", "dictpen"))
+        add_links("rockchip_mpp", "drm")
+    end
+    on_config(function (target)
+        local cxx = target:tool("cxx") or ""
+        target:add("cxflags", cxx:match("zig") and "-mcpu=cortex_a35" or "-mcpu=cortex-a35", {force = true})
+    end)
+target_end()

@@ -23,6 +23,7 @@
 #include "FFmpegCore.hpp"
 #include "ShutdownTrace.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <cstdlib>
@@ -58,7 +59,7 @@ public:
       return false;
 
     if (try_hw) {
-      if (AVCodec *hw = FindHwDecoder(params_)) {
+      if (const AVCodec *hw = FindHwDecoder(params_)) {
         if (Open(hw, true)) {
           LOG(INFO) << "Using hardware decoder: " << hw->name;
           return true;
@@ -67,7 +68,7 @@ public:
       }
     }
 
-    AVCodec *sw = FindSwDecoder(params_->codec_id);
+    const AVCodec *sw = FindSwDecoder(params_->codec_id);
     if (!sw) {
       LOG(ERROR) << "Decoder not found for codec: "
                  << avcodec_get_name(params_->codec_id);
@@ -193,7 +194,7 @@ public:
   bool FallbackToSoftware() {
     if (!hw_ || !params_)
       return false;
-    AVCodec *sw = FindSwDecoder(params_->codec_id);
+    const AVCodec *sw = FindSwDecoder(params_->codec_id);
     if (!sw || !Open(sw, false)) {
       LOG(ERROR) << "Software fallback failed";
       return false;
@@ -245,7 +246,7 @@ private:
     consecutive_errors_ = 0;
   }
 
-  bool Open(AVCodec *codec, bool hw) {
+  bool Open(const AVCodec *codec, bool hw) {
     ResetPerformance();
     FreeContext();
 
@@ -261,7 +262,12 @@ private:
     if (hw) {
       ctx_->thread_count = 1;
     } else {
-      ctx_->thread_count = 0;
+      // 4 核嵌入式设备上留出 1 核给渲染/合成/音频线程，同时限制高核数宿主机线程数避免内存膨胀
+      const unsigned cores = std::thread::hardware_concurrency();
+      ctx_->thread_count =
+          (ctx_->codec_type == AVMEDIA_TYPE_VIDEO && cores >= 4)
+              ? static_cast<int>(std::min<unsigned>(cores - 1, 8u))
+              : 0;
       ctx_->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
       if (ctx_->codec_type == AVMEDIA_TYPE_VIDEO)
         ctx_->flags2 |= AV_CODEC_FLAG2_FAST;
@@ -360,7 +366,7 @@ private:
     return true;
   }
 
-  static AVCodec *FindHwDecoder(const AVCodecParameters *p) {
+  static const AVCodec *FindHwDecoder(const AVCodecParameters *p) {
     bool force = false;
     if (HwDisabledByEnv(force))
       return nullptr;
@@ -380,7 +386,7 @@ private:
       return nullptr;
     }
 
-    AVCodec *codec = avcodec_find_decoder_by_name(name);
+    const AVCodec *codec = avcodec_find_decoder_by_name(name);
     if (!codec) {
       LOG(INFO) << name << " not built into libavcodec, using software";
       return nullptr;
@@ -399,20 +405,28 @@ private:
   }
 
   // avcodec_find_decoder 按注册顺序返回，确保拿到的不是硬解封装
-  static AVCodec *FindSwDecoder(AVCodecID id) {
-    AVCodec *codec = avcodec_find_decoder(id);
+  static const AVCodec *FindSwDecoder(AVCodecID id) {
+    const AVCodec *codec = avcodec_find_decoder(id);
     if (codec && !IsHwWrapper(codec))
       return codec;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(58, 10, 100)
+    void *opaque = nullptr;
+    while (const AVCodec *c = av_codec_iterate(&opaque)) {
+      if (c->id == id && av_codec_is_decoder(c) && !IsHwWrapper(c))
+        return c;
+    }
+#else
     for (AVCodec *c = av_codec_next(nullptr); c; c = av_codec_next(c)) {
       if (c->id == id && av_codec_is_decoder(c) && !IsHwWrapper(c))
         return c;
     }
+#endif
     return nullptr;
   }
 
   AVCodecParameters *params_ = nullptr;
   AVCodecContext *ctx_ = nullptr;
-  AVCodec *codec_ = nullptr;
+  const AVCodec *codec_ = nullptr;
   AVFrame *frame_ = nullptr;
   bool hw_ = false;
   bool hw_failed_ = false;

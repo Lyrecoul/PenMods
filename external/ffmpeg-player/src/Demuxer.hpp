@@ -132,7 +132,11 @@ private:
   struct TrackedInput { AVIOContext *io; int64_t bytes; };
   std::vector<TrackedInput> network_inputs;
   decltype(AVFormatContext::io_open) original_io_open = nullptr;
+#if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(59, 0, 100)
+  decltype(AVFormatContext::io_close2) original_io_close2 = nullptr;
+#else
   decltype(AVFormatContext::io_close) original_io_close = nullptr;
+#endif
 
   // 仅在操作 FFmpeg 的线程读取 AVIO 字段，GUI 只读取原子计数。
   void SampleNetwork() {
@@ -183,6 +187,16 @@ private:
     return result;
   }
 
+#if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(59, 0, 100)
+  static int CloseInput(AVFormatContext *ctx, AVIOContext *io) {
+    auto *self = static_cast<Demuxer *>(ctx->opaque);
+    self->SampleNetwork();
+    auto &inputs = self->network_inputs;
+    inputs.erase(std::remove_if(inputs.begin(), inputs.end(),
+                                [io](const TrackedInput &input) { return input.io == io; }), inputs.end());
+    return self->original_io_close2(ctx, io);
+  }
+#else
   static void CloseInput(AVFormatContext *ctx, AVIOContext *io) {
     auto *self = static_cast<Demuxer *>(ctx->opaque);
     self->SampleNetwork();
@@ -191,6 +205,7 @@ private:
                                 [io](const TrackedInput &input) { return input.io == io; }), inputs.end());
     self->original_io_close(ctx, io);
   }
+#endif
 
   void BeginOperation() {
     deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
@@ -229,7 +244,7 @@ public:
     const auto *io = format_ctx ? format_ctx->pb : nullptr;
     LOG(INFO) << "STARTUP stage=" << stage << " ms="
         << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opened_at).count()
-        << " bytes=" << (io ? io->bytes_read : 0) << " seeks=" << (io ? io->seek_count : 0);
+        << " bytes=" << (io ? io->bytes_read : 0);
   }
   explicit Demuxer(NetworkCounter counter = {})
       : network_bytes(counter ? counter : std::make_shared<std::atomic<int64_t>>(0)),
@@ -278,9 +293,14 @@ public:
     format_ctx->interrupt_callback = {Interrupt, this};
     format_ctx->opaque = this;
     original_io_open = format_ctx->io_open;
-    original_io_close = format_ctx->io_close;
     format_ctx->io_open = OpenInput;
+#if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(59, 0, 100)
+    original_io_close2 = format_ctx->io_close2;
+    format_ctx->io_close2 = CloseInput;
+#else
+    original_io_close = format_ctx->io_close;
     format_ctx->io_close = CloseInput;
+#endif
     AVDictionary *options = nullptr;
     if (!headers.empty())
       av_dict_set(&options, "headers", headers.c_str(), 0);
@@ -305,21 +325,55 @@ public:
     bool complete = !network && format_ctx->pb && format_ctx->pb->seekable &&
         std::strstr(format_ctx->iformat->name, "mov") && OrdinaryMp4(url.c_str());
     bool videoChecked = false, audioChecked = false;
+    int64_t min_start = INT64_MAX, max_end = INT64_MIN;
     for (unsigned i = 0; complete && i < format_ctx->nb_streams; ++i) {
       const auto *st = format_ctx->streams[i];
       const auto *p = st->codecpar;
       const bool video = p->codec_type == AVMEDIA_TYPE_VIDEO && !(st->disposition & AV_DISPOSITION_ATTACHED_PIC);
       const bool audio = p->codec_type == AVMEDIA_TYPE_AUDIO;
+      if (!video && !audio) continue;
+      // MP4 edit lists can offset entire tracks. Match FFmpeg's presentation
+      // span, and leave incomplete or unrepresentable timelines to the probe.
+      if (st->time_base.num <= 0 || st->time_base.den <= 0 ||
+          st->start_time == AV_NOPTS_VALUE || st->duration <= 0) {
+        complete = false;
+        break;
+      }
+      const int64_t start = av_rescale_q(st->start_time, st->time_base, AV_TIME_BASE_Q);
+      const int64_t length = av_rescale_q(st->duration, st->time_base, AV_TIME_BASE_Q);
+      if (start == AV_NOPTS_VALUE || length <= 0 || start > INT64_MAX - length) {
+        complete = false;
+        break;
+      }
+      min_start = std::min(min_start, start);
+      max_end = std::max(max_end, start + length);
       if ((!video || videoChecked) && (!audio || audioChecked)) continue;
       if (video) videoChecked = true;
       if (audio) audioChecked = true;
-      complete = st->time_base.num > 0 && st->time_base.den > 0 && st->nb_index_entries > 0 &&
+#if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(59, 0, 100)
+      const int index_entries = avformat_index_get_entries_count(st);
+#else
+      const int index_entries = st->nb_index_entries;
+#endif
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
+      const int channels = p->ch_layout.nb_channels;
+#else
+      const int channels = p->channels;
+#endif
+      complete = index_entries > 0 &&
           p->codec_id != AV_CODEC_ID_NONE && p->extradata_size > 0 &&
-          (video ? p->width > 0 && p->height > 0 : p->sample_rate > 0 && p->channels > 0);
+          (video ? p->width > 0 && p->height > 0 : p->sample_rate > 0 && channels > 0);
     }
-    complete = complete && (videoChecked || audioChecked);
+    const int64_t origin = format_ctx->start_time == AV_NOPTS_VALUE ? min_start : format_ctx->start_time;
+    complete = complete && (videoChecked || audioChecked) && max_end > origin &&
+        static_cast<uint64_t>(max_end) - static_cast<uint64_t>(origin) <= INT64_MAX;
     BeginOperation();
     ret = complete ? 0 : avformat_find_stream_info(format_ctx, nullptr);
+    if (complete) {
+      format_ctx->start_time = origin;
+      if (format_ctx->duration <= 0)
+        format_ctx->duration = max_end - origin;
+    }
     Trace(complete ? "metadata-fast-path" : "stream-probe");
     SampleNetwork();
     if (ret < 0) {

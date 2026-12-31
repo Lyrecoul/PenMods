@@ -13,29 +13,43 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QMetaObject>
+#include <QPointer>
 #include <QQmlContext>
+#include <QRunnable>
+#include <QSaveFile>
 
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <functional>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 namespace mod {
 
 namespace {
 
-constexpr auto BOOT_DIR     = "/userdisk/PenMods";
-constexpr auto STOCK_IMAGE  = "/userdisk/PenMods/boot_stock.img";
+constexpr auto BOOT_DIR      = "/userdisk/PenMods";
+constexpr auto STOCK_IMAGE   = "/userdisk/PenMods/boot_stock.img";
+constexpr auto STOCK_META    = "/userdisk/PenMods/boot_stock.meta";
 constexpr auto PATCHED_IMAGE = "/userdisk/PenMods/boot_vpu.img";
+constexpr int  IO_CHUNK_SIZE = 64 * 1024;
 
 constexpr auto DT_VPU_NODE   = "/proc/device-tree/vpu_combo";
 constexpr auto DT_VPU_STATUS = "/proc/device-tree/vpu_combo/status";
 
-constexpr quint32 FDT_MAGIC       = 0xD00DFEED;
-constexpr quint32 FDT_BEGIN_NODE  = 0x1;
-constexpr quint32 FDT_END_NODE    = 0x2;
-constexpr quint32 FDT_PROP        = 0x3;
-constexpr quint32 FDT_NOP         = 0x4;
-constexpr quint32 FDT_END         = 0x9;
+class VpuTask : public QRunnable {
+public:
+    explicit VpuTask(std::function<void()> fn) : mFn(std::move(fn)) {}
+    void run() override { mFn(); }
 
-/// 大端读写（FDT 全部是大端）
+private:
+    std::function<void()> mFn;
+};
+
+/// 大端读取（FDT 全部是大端）
 quint32 readBe32(const QByteArray& data, qsizetype offset) {
     const int at = static_cast<int>(offset);
     return (static_cast<quint32>(static_cast<quint8>(data.at(at))) << 24)
@@ -44,47 +58,91 @@ quint32 readBe32(const QByteArray& data, qsizetype offset) {
          | static_cast<quint32>(static_cast<quint8>(data.at(at + 3)));
 }
 
-void writeBe32(QByteArray& data, qsizetype offset, quint32 value) {
-    const int at = static_cast<int>(offset);
-    data[at]     = static_cast<char>((value >> 24) & 0xFF);
-    data[at + 1] = static_cast<char>((value >> 16) & 0xFF);
-    data[at + 2] = static_cast<char>((value >> 8) & 0xFF);
-    data[at + 3] = static_cast<char>(value & 0xFF);
-}
-
 /// FDT 里所有值都按 4 字节对齐
 qsizetype alignUp(qsizetype value) { return (value + 3) & ~static_cast<qsizetype>(3); }
 
 qsizetype findMagic(const QByteArray& data, qsizetype from) {
+    if (from < 0 || from + 4 > data.size()) return -1;
     const char* found = static_cast<const char*>(memmem(data.constData() + from, data.size() - from, "\xd0\x0d\xfe\xed", 4));
     return found ? found - data.constData() : -1;
+}
+
+bool computeFileMd5AndSize(const QString& path, QByteArray& outMd5, qint64& outSize) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    QCryptographicHash hash(QCryptographicHash::Md5);
+    qint64             total = 0;
+    char               buf[IO_CHUNK_SIZE];
+    for (;;) {
+        const qint64 n = f.read(buf, sizeof(buf));
+        if (n < 0) return false;
+        if (n == 0) break;
+        hash.addData(buf, static_cast<int>(n));
+        total += n;
+    }
+    outMd5  = hash.result().toHex();
+    outSize = total;
+    return true;
+}
+
+bool writeStockMeta(const QString& partition, const QByteArray& md5Hex, qint64 size) {
+    QSaveFile meta(STOCK_META);
+    if (!meta.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    const QByteArray payload = partition.toUtf8() + ' ' + md5Hex + ' ' + QByteArray::number(size) + '\n';
+    if (meta.write(payload) != payload.size()) {
+        meta.cancelWriting();
+        return false;
+    }
+    return meta.commit();
+}
+
+bool stockBackupValid(const QString& partition) {
+    if (!QFile::exists(STOCK_IMAGE)) return false;
+    QFile meta(STOCK_META);
+    if (!meta.open(QIODevice::ReadOnly)) return false;
+    const QList<QByteArray> parts = meta.readAll().trimmed().split(' ');
+    if (parts.size() != 3) return false;
+    if (QString::fromUtf8(parts[0]) != partition) return false;
+    bool         ok           = false;
+    const qint64 expectedSize = parts[2].toLongLong(&ok);
+    if (!ok || expectedSize < 1024 * 1024) return false;
+    QByteArray actualMd5;
+    qint64     actualSize = 0;
+    return computeFileMd5AndSize(STOCK_IMAGE, actualMd5, actualSize) && actualSize == expectedSize
+        && actualMd5 == parts[1];
 }
 
 /**
  * 就地改写单个 FDT 里的 vpu_combo/status。
  *
  * 原值通常是 "disabled\0"（9 字节，尾部补齐到 12），也可能被写成拼错的 "okey\0"；
- * 这里只把属性值前 5 个字节写成 "okay\0"、把长度字段改成 5，其余字节清零 —— 字符串以第一个
- * NUL 结束，`of_property_read_string()` 只看长度范围内的内容，所以不需要挪动其它数据。
+ * 这里只把属性值前 5 个字节写成 "okay\0"、其余字节清零，**不修改 length 字段**，
+ * 避免破坏 4 字节对齐及后续 token 偏移。
  */
-int patchOneDtb(QByteArray& image, qsizetype base) {
-    if (base + 40 > image.size()) return -1;
+int patchOneDtb(QByteArray& image, qsizetype base, quint32& outTotalSize) {
+    const quint64 imgSize = static_cast<quint64>(image.size());
+    const quint64 ubase   = static_cast<quint64>(base);
+    if (ubase + 40 > imgSize) return -1;
 
     const quint32 totalSize   = readBe32(image, base + 4);
     const quint32 offStruct   = readBe32(image, base + 8);
     const quint32 offStrings  = readBe32(image, base + 12);
     const quint32 sizeStrings = readBe32(image, base + 32);
     const quint32 sizeStruct  = readBe32(image, base + 36);
-    if (offStruct + sizeStruct > totalSize || offStrings + sizeStrings > totalSize) return -1;
+    if (totalSize < 40 || ubase + totalSize > imgSize) return -1;
+    if (static_cast<quint64>(offStruct) + sizeStruct > totalSize) return -1;
+    if (static_cast<quint64>(offStrings) + sizeStrings > totalSize) return -1;
+    outTotalSize = totalSize;
 
     const qsizetype structOff  = base + offStruct;
     const qsizetype structEnd  = structOff + sizeStruct;
     const qsizetype stringsOff = base + offStrings;
+    const qsizetype stringsEnd = stringsOff + sizeStrings;
 
-    int  patched     = 0;
-    int  vpuDepth    = -1; // 进入 vpu_combo 节点时的深度（-1 表示不在该节点里）
-    int  depth       = 0;
-    qsizetype cursor = structOff;
+    int       patched  = 0;
+    int       vpuDepth = -1; // 进入 vpu_combo 节点时的深度（-1 表示不在该节点里）
+    int       depth    = 0;
+    qsizetype cursor   = structOff;
 
     while (cursor + 4 <= structEnd) {
         const quint32 token = readBe32(image, cursor);
@@ -102,15 +160,16 @@ int patchOneDtb(QByteArray& image, qsizetype base) {
             depth -= 1;
         } else if (token == FDT_PROP) {
             if (cursor + 8 > structEnd) return -1;
-            const quint32 length  = readBe32(image, cursor);
-            const quint32 nameOff = readBe32(image, cursor + 4);
+            const quint32   length   = readBe32(image, cursor);
+            const quint32   nameOff  = readBe32(image, cursor + 4);
             const qsizetype valueOff = cursor + 8;
-            if (valueOff + length > structEnd) return -1;
+            if (static_cast<quint64>(valueOff) + length > static_cast<quint64>(structEnd)) return -1;
 
-            if (vpuDepth >= 0) {
-                if (stringsOff + nameOff >= base + totalSize) return -1;
+            // 只匹配 vpu_combo 本节点的属性，避免误改子节点 status。
+            if (vpuDepth >= 0 && depth == vpuDepth) {
+                if (static_cast<quint64>(stringsOff) + nameOff >= static_cast<quint64>(stringsEnd)) return -1;
                 qsizetype nameEnd = image.indexOf('\0', stringsOff + nameOff);
-                if (nameEnd < 0) return -1;
+                if (nameEnd < 0 || nameEnd >= stringsEnd) return -1;
                 const QByteArray propName = image.mid(stringsOff + nameOff, nameEnd - stringsOff - nameOff);
 
                 if (propName == "status") {
@@ -126,12 +185,14 @@ int patchOneDtb(QByteArray& image, qsizetype base) {
                         // of_device_is_available() 的 strcmp 一样成立，而且镜像结构完全不变。
                         if (length < 5) return -1;
                         image.replace(valueOff, 5, QByteArray("okay\0", 5));
-                        for (qsizetype i = 5; i < length; ++i) image[static_cast<int>(valueOff + i)] = '\0';
+                        for (qsizetype i = 5; i < static_cast<qsizetype>(length); ++i) {
+                            image[static_cast<int>(valueOff + i)] = '\0';
+                        }
                         patched += 1;
                     }
                 }
             }
-            cursor = alignUp(valueOff + length);
+            cursor = alignUp(valueOff + static_cast<qsizetype>(length));
         } else if (token == FDT_NOP) {
             continue;
         } else if (token == FDT_END) {
@@ -146,15 +207,20 @@ int patchOneDtb(QByteArray& image, qsizetype base) {
 } // namespace
 
 VpuUnlock::VpuUnlock() : Logger("VpuUnlock") {
+    mPool.setMaxThreadCount(1);
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         context->setContextProperty("vpuUnlock", this);
     });
 }
 
+VpuUnlock::~VpuUnlock() { mPool.waitForDone(); }
+
 bool VpuUnlock::enabled() const {
     QFile status(DT_VPU_STATUS);
     if (!status.open(QIODevice::ReadOnly)) return false;
-    const QByteArray value = status.readAll().left(4);
+    QByteArray value = status.readAll();
+    const int  nul   = value.indexOf('\0');
+    if (nul >= 0) value.truncate(nul);
     return value == "okay" || value == "ok";
 }
 
@@ -189,75 +255,115 @@ void VpuUnlock::setEnabled(bool value) {
         return;
     }
     if (value == enabled()) return;
-
-    QString error;
-
-    if (value) {
-        // 1. 出厂镜像只备份一次，之后所有回滚都用它
-        if (!backupFactoryImage(error)) {
-            fail(error);
-            return;
-        }
-
-        // 2. 生成补丁镜像
-        if (!makePatchedImage(error)) {
-            fail("生成 VPU 补丁镜像失败：" + error);
-            return;
-        }
-
-        // 3. 刷入 + 回读校验；失败立刻恢复出厂镜像
-        if (!flashImage(PATCHED_IMAGE, error)) {
-            QString ignored;
-            flashImage(STOCK_IMAGE, ignored);
-            fail("刷入 VPU 补丁失败，已恢复出厂 boot：" + error);
-            return;
-        }
-        info("VPU unlock applied; rebooting to take effect.");
-    } else {
-        if (!QFile::exists(STOCK_IMAGE)) {
-            fail("缺少出厂 boot 备份，无法恢复");
-            return;
-        }
-        if (!flashImage(STOCK_IMAGE, error)) {
-            fail("恢复出厂 boot 失败：" + error);
-            return;
-        }
-        info("VPU unlock removed; rebooting to take effect.");
+    bool expected = false;
+    if (!mBusy.compare_exchange_strong(expected, true)) {
+        fail("VPU 操作正在进行中，请稍候");
+        return;
     }
 
-    emit stateChanged();
-    rebootSystem();
+    const QString         partition = bootPartition();
+    QPointer<VpuUnlock>   self(this);
+    mPool.start(new VpuTask([self, this, value, partition]() {
+        QString error;
+        bool    ok = false;
+
+        if (value) {
+            if (!backupFactoryImage(partition, error)) {
+                ok = false;
+            } else if (!makePatchedImage(error)) {
+                error = "生成 VPU 补丁镜像失败：" + error;
+            } else if (!flashImage(partition, PATCHED_IMAGE, error)) {
+                QString ignored;
+                flashImage(partition, STOCK_IMAGE, ignored);
+                error = "刷入 VPU 补丁失败，已恢复出厂 boot：" + error;
+            } else {
+                info("VPU unlock applied; rebooting to take effect.");
+                ok = true;
+            }
+        } else {
+            if (!QFile::exists(STOCK_IMAGE)) {
+                error = "缺少出厂 boot 备份，无法恢复";
+            } else if (!flashImage(partition, STOCK_IMAGE, error)) {
+                error = "恢复出厂 boot 失败：" + error;
+            } else {
+                info("VPU unlock removed; rebooting to take effect.");
+                ok = true;
+            }
+        }
+
+        mBusy.store(false);
+        if (!self) return;
+        QMetaObject::invokeMethod(
+            self,
+            [self, ok, error]() {
+                if (!self) return;
+                if (!ok) {
+                    self->fail(error);
+                    return;
+                }
+                emit self->stateChanged();
+                self->rebootSystem();
+            },
+            Qt::QueuedConnection
+        );
+    }));
 }
 
-/// 把当前 boot 分区内容存成出厂镜像（只在第一次开启时做）
-bool VpuUnlock::backupFactoryImage(QString& error) {
-    if (QFile::exists(STOCK_IMAGE)) return true;
+/// 把当前 boot 分区内容原子存成出厂镜像（校验 slot + size + md5）
+bool VpuUnlock::backupFactoryImage(const QString& partition, QString& error) const {
+    if (stockBackupValid(partition)) return true;
 
-    QFile source(bootPartition());
+    QFile source(partition);
     if (!source.open(QIODevice::ReadOnly)) {
-        error = QString("备份出厂 boot 失败：无法读取 %1").arg(bootPartition());
-        return false;
-    }
-    const QByteArray stock = source.readAll();
-    source.close();
-    if (stock.size() < 1024 * 1024) {
-        error = "备份出厂 boot 失败：读到的镜像过小";
+        error = QString("备份出厂 boot 失败：无法读取 %1").arg(partition);
         return false;
     }
 
-    QFile target(STOCK_IMAGE);
-    if (!target.open(QIODevice::WriteOnly | QIODevice::Truncate) || target.write(stock) != stock.size()) {
-        target.close();
-        QFile::remove(STOCK_IMAGE);
+    QSaveFile target(STOCK_IMAGE);
+    if (!target.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         error = QString("备份出厂 boot 失败：无法写入 %1").arg(STOCK_IMAGE);
         return false;
     }
-    target.close();
-    info("Backed up factory boot image to {} ({} bytes)", STOCK_IMAGE, stock.size());
+
+    QCryptographicHash hash(QCryptographicHash::Md5);
+    qint64             total = 0;
+    char               buf[IO_CHUNK_SIZE];
+    for (;;) {
+        const qint64 n = source.read(buf, sizeof(buf));
+        if (n < 0) {
+            target.cancelWriting();
+            error = QString("备份出厂 boot 失败：读取 %1 出错").arg(partition);
+            return false;
+        }
+        if (n == 0) break;
+        if (target.write(buf, n) != n) {
+            target.cancelWriting();
+            error = QString("备份出厂 boot 失败：写入 %1 出错").arg(STOCK_IMAGE);
+            return false;
+        }
+        hash.addData(buf, static_cast<int>(n));
+        total += n;
+    }
+    source.close();
+
+    if (total < 1024 * 1024) {
+        target.cancelWriting();
+        error = "备份出厂 boot 失败：读到的镜像过小";
+        return false;
+    }
+    if (!target.commit()) {
+        error = QString("备份出厂 boot 失败：提交 %1 出错").arg(STOCK_IMAGE);
+        return false;
+    }
+    const QByteArray md5Hex = hash.result().toHex();
+    if (!writeStockMeta(partition, md5Hex, total)) {
+        warn("Failed to write stock boot backup metadata: {}", STOCK_META);
+    }
+    info("Backed up factory boot image to {} ({} bytes)", STOCK_IMAGE, total);
     return true;
 }
 
-bool VpuUnlock::makePatchedImage(QString& error) {
+bool VpuUnlock::makePatchedImage(QString& error) const {
     QFile source(STOCK_IMAGE);
     if (!source.open(QIODevice::ReadOnly)) {
         error = QString("无法读取 %1").arg(STOCK_IMAGE);
@@ -276,24 +382,16 @@ bool VpuUnlock::makePatchedImage(QString& error) {
         return false;
     }
 
-    QFile target(PATCHED_IMAGE);
-    if (!target.open(QIODevice::WriteOnly | QIODevice::Truncate) || target.write(image) != image.size()) {
-        target.close();
-        QFile::remove(PATCHED_IMAGE);
+    QSaveFile target(PATCHED_IMAGE);
+    if (!target.open(QIODevice::WriteOnly | QIODevice::Truncate) || target.write(image) != image.size()
+        || !target.commit()) {
         error = QString("无法写入 %1").arg(PATCHED_IMAGE);
         return false;
     }
-    target.close();
 
-    // 复核：再读一遍补丁镜像，应当已经没有需要改的节点
-    QFile check(PATCHED_IMAGE);
-    if (!check.open(QIODevice::ReadOnly)) {
-        error = "补丁镜像复核失败";
-        return false;
-    }
-    QByteArray verify = check.readAll();
-    check.close();
-    if (patchDtbs(verify) != 0) {
+    // 复核：原地再扫一遍补丁后的内容，应当已经没有需要改的节点（无需再读一份全量副本）
+    if (patchDtbs(image) != 0) {
+        QFile::remove(PATCHED_IMAGE);
         error = "补丁镜像复核失败（仍有未改写的节点）";
         return false;
     }
@@ -308,46 +406,109 @@ int VpuUnlock::patchDtbs(QByteArray& image) {
     for (qsizetype off = 0;;) {
         off = findMagic(image, off);
         if (off < 0) break;
-        const int result = patchOneDtb(image, off);
-        if (result < 0) return -1;
+        quint32   totalSize = 0;
+        const int result    = patchOneDtb(image, off, totalSize);
+        if (result < 0) {
+            // Skip coincidental 0xD00DFEED bytes in kernel/ramdisk.
+            off += 4;
+            continue;
+        }
         patched += result;
-        off += 4;
+        off += static_cast<qsizetype>(totalSize);
     }
     return patched;
 }
 
-bool VpuUnlock::flashImage(const QString& image, QString& error) const {
-    const QString partition = bootPartition();
+bool VpuUnlock::flashImage(const QString& partition, const QString& image, QString& error) const {
+    const QByteArray imgPath  = image.toLocal8Bit();
+    const QByteArray partPath = partition.toLocal8Bit();
 
-    QFile source(image);
-    if (!source.open(QIODevice::ReadOnly)) {
+    const int srcFd = ::open(imgPath.constData(), O_RDONLY | O_CLOEXEC);
+    if (srcFd < 0) {
         error = QString("无法读取 %1").arg(image);
         return false;
     }
-    const QByteArray payload = source.readAll();
-    source.close();
-    if (payload.isEmpty()) {
+    const int dstFd = ::open(partPath.constData(), O_RDWR | O_CLOEXEC);
+    if (dstFd < 0) {
+        ::close(srcFd);
+        error = QString("无法打开 %1 写入").arg(partition);
+        return false;
+    }
+
+    QCryptographicHash srcHash(QCryptographicHash::Md5);
+    qint64             writtenTotal = 0;
+    char               buf[IO_CHUNK_SIZE];
+    for (;;) {
+        const ssize_t n = ::read(srcFd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            ::close(srcFd);
+            ::close(dstFd);
+            error = "读取待刷入镜像失败";
+            return false;
+        }
+        if (n == 0) break;
+
+        ssize_t sent = 0;
+        while (sent < n) {
+            const ssize_t w = ::write(dstFd, buf + sent, static_cast<size_t>(n - sent));
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                ::close(srcFd);
+                ::close(dstFd);
+                error = QString("写入 boot 分区失败: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
+                return false;
+            }
+            sent += w;
+        }
+        srcHash.addData(buf, static_cast<int>(n));
+        writtenTotal += n;
+    }
+    ::close(srcFd);
+
+    if (writtenTotal <= 0) {
+        ::close(dstFd);
         error = "镜像为空";
         return false;
     }
 
-    const std::string cmd = QString("dd if=%1 of=%2 bs=4096 conv=fsync 2>/dev/null && sync").arg(image, partition).toStdString();
-    exec(cmd.c_str());
-
-    QFile verify(partition);
-    if (!verify.open(QIODevice::ReadOnly)) {
-        error = "回读 boot 分区失败";
+    if (::fsync(dstFd) != 0) {
+        ::close(dstFd);
+        error = "同步 boot 分区失败";
         return false;
     }
-    const QByteArray readBack = verify.read(payload.size());
-    verify.close();
 
-    if (readBack.size() != payload.size()) {
+    // Drop kernel page cache so readback actually reads from eMMC.
+    if (::ioctl(dstFd, BLKFLSBUF, 0) != 0) {
+        warn("BLKFLSBUF failed on {}: {}", partition.toStdString(), std::strerror(errno));
+    }
+    if (::lseek(dstFd, 0, SEEK_SET) != 0) {
+        ::close(dstFd);
+        error = "回读定位 boot 分区失败";
+        return false;
+    }
+
+    QCryptographicHash readHash(QCryptographicHash::Md5);
+    qint64             readTotal = 0;
+    while (readTotal < writtenTotal) {
+        const size_t  want = static_cast<size_t>(std::min<qint64>(sizeof(buf), writtenTotal - readTotal));
+        const ssize_t n    = ::read(dstFd, buf, want);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            ::close(dstFd);
+            error = "回读 boot 分区失败";
+            return false;
+        }
+        readHash.addData(buf, static_cast<int>(n));
+        readTotal += n;
+    }
+    ::close(dstFd);
+
+    if (readTotal != writtenTotal) {
         error = "回读长度不一致";
         return false;
     }
-    if (QCryptographicHash::hash(readBack, QCryptographicHash::Md5)
-        != QCryptographicHash::hash(payload, QCryptographicHash::Md5)) {
+    if (readHash.result() != srcHash.result()) {
         error = "回读校验不一致";
         return false;
     }

@@ -8,6 +8,9 @@
 
 #include "common/service/Logger.h"
 
+#include <QThreadPool>
+#include <atomic>
+
 namespace mod {
 
 /**
@@ -50,24 +53,28 @@ signals:
 private:
     friend Singleton<VpuUnlock>;
     explicit VpuUnlock();
+    ~VpuUnlock() override;
 
     /// 当前 slot 的 boot 分区设备节点
     [[nodiscard]] QString bootPartition() const;
 
     /// 把当前 boot 分区内容备份成出厂镜像（只做一次）
-    bool backupFactoryImage(QString& error);
+    bool backupFactoryImage(const QString& partition, QString& error) const;
 
     /// 生成已打补丁的 boot 镜像（失败时返回 false 并带出原因）
-    bool makePatchedImage(QString& error);
+    bool makePatchedImage(QString& error) const;
 
     /// 把镜像写进 boot 分区并回读校验
-    bool flashImage(const QString& image, QString& error) const;
+    bool flashImage(const QString& partition, const QString& image, QString& error) const;
 
     /// 扫描镜像里所有 FDT，把 vpu_combo/status 改成 okay；返回改动的属性个数，-1 表示镜像布局异常
     static int patchDtbs(QByteArray& image);
 
     void fail(const QString& message);
     void rebootSystem();
+
+    QThreadPool       mPool;
+    std::atomic<bool> mBusy{false};
 };
 
 } // namespace mod

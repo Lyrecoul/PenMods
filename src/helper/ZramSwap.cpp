@@ -266,8 +266,10 @@ void ZramSwap::reconcile() {
     if (enabled()) {
         if (!installInitScript()) return; // keep the preference; retried next start
         if (!zramActive()) scheduleApply(true, false);
-    } else {
-        removeInitScript();
+    } else if (QFile::exists(QString::fromLatin1(kInitPath))) {
+        // A fresh install with the default off must not swapoff a device
+        // already configured by the firmware or a separate boot script.
+        if (!removeInitScript()) return;
         if (zramActive()) scheduleApply(false, false);
     }
 }

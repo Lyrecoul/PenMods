@@ -482,6 +482,7 @@ bool PluginManager::togglePlugin(QString pluginId, bool enable) {
                 plugin.isLoaded = false;
             }
 
+            spdlog::info("Plugin {} {}", pluginId.toStdString(), enable ? "enabled" : "disabled");
             emit pluginsChanged();
             return true;
         }

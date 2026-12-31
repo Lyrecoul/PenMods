@@ -45,14 +45,12 @@ QJsonObject QmlPluginWrapper::getPluginInfo(int index) {
 }
 
 bool QmlPluginWrapper::setPluginEnabled(const QString& pluginId, bool enabled) {
-    bool result = m_pluginManager->togglePlugin(resolvePluginId(pluginId), enabled);
-    if (result) emit pluginListUpdated();
-    return result;
+    // pluginsChanged already forwards the completed state to QML.
+    return m_pluginManager->togglePlugin(resolvePluginId(pluginId), enabled);
 }
 
 void QmlPluginWrapper::uninstallPlugin(const QString& pluginName) {
-    bool result = m_pluginManager->uninstallPlugin(resolvePluginId(pluginName));
-    if (result) emit pluginListUpdated();
+    m_pluginManager->uninstallPlugin(resolvePluginId(pluginName));
 }
 
 void QmlPluginWrapper::requestPluginList() {

@@ -16,6 +16,7 @@
 
 #include <QFile>
 #include <QQmlContext>
+#include <QSaveFile>
 #include <QVariant>
 
 
@@ -54,83 +55,87 @@ WordBookTweaks::WordBookTweaks() {
 }
 
 void WordBookTweaks::doExport() {
+    auto* mgr = YPointer<YWordBookManager>::getInstance();
+    auto* db  = YPointer<YWordbookDB>::getInstance();
+    if (!mgr || !db) {
+        showToast("单词本导出失败，内部对象未就绪", "#E9900C");
+        return;
+    }
+    auto* dPtr = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(mgr) + 32);
+    if (!dPtr) {
+        showToast("单词本导出失败，内部状态无效", "#E9900C");
+        return;
+    }
     showToast("正在导出单词本");
     // see xrefs for: YWordbookDB::loadAllWords()
     // line 41~45
     // set queryId.
-    *(byte*)(YPointer<YWordBookManager>::getInstance() + 128) = 1;
-    *(uint64*)(YPointer<YWordBookManager>::getInstance() + 136) =
-        PEN_CALL(uint64, "_ZNK11YWordbookDB12loadAllWordsEN12YEnumWrapper9ItemStateE", void*, uint32)(
-            YPointer<YWordbookDB>::getInstance(),
-            1
-        );
+    *reinterpret_cast<byte*>(dPtr + 128) = 1;
+    *reinterpret_cast<uint64*>(dPtr + 136) =
+        PEN_CALL(uint64, "_ZNK11YWordbookDB12loadAllWordsEN12YEnumWrapper9ItemStateE", void*, uint32)(db, 1);
     pickUpQuery = true;
 }
 
 bool WordBookTweaks::exportFromQueryResult(uint64 queryResult) {
-    QFile file(WB_EXPORT_FILE);
+    QSaveFile file(WB_EXPORT_FILE);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         showToast("单词本导出失败，文件打开失败", "#E9900C");
         return false;
     }
     json j;
-    j["version"]    = 100;
-    int index       = -1;
-    mExportProgress = 0;
-    auto count      = PEN_CALL(int, "_ZNK8Database16AsyncQueryResult5countEv", uint64)(queryResult);
-    while (count > index) {
-        index++;
-        mExportProgress += (index / (double)count) * 100.0;
+    j["version"]     = 100;
+    mExportProgress  = 0;
+    const auto count = PEN_CALL(int, "_ZNK8Database16AsyncQueryResult5countEv", uint64)(queryResult);
+    auto*      engine     = YPointer<YDictQueryEngine>::getInstance();
+    auto       HasFeature = PEN_CALL(bool, "_ZN2FTL10HasFeatureE14DictPenFeature", DictPenFeature);
+    const bool hasSenior  = engine && HasFeature(DICT_SENIOR);
+    const bool hasSimple  = engine && HasFeature(DICT_SIMPLE);
+    const QString wordKey = QStringLiteral("word");
+
+    for (int i = 0; i < count; ++i) {
+        mExportProgress = static_cast<int>((static_cast<long long>(i + 1) * 100) / count);
         emit exportProgressChanged();
-        auto qv = PEN_CALL(QVariant, "_ZNK8Database16AsyncQueryResult5valueEiRK7QString", uint64, int, QString)(
+        auto qv = PEN_CALL(QVariant, "_ZNK8Database16AsyncQueryResult5valueEiRK7QString", uint64, int, const QString&)(
             queryResult,
-            index,
-            "word"
+            i,
+            wordKey
         );
         if (!qv.canConvert<QString>()) {
             continue;
         }
-        auto word       = qv.toString();
-        auto HasFeature = PEN_CALL(bool, "_ZN2FTL10HasFeatureE14DictPenFeature", DictPenFeature);
-        if (HasFeature(DICT_SENIOR)) {
+        const auto word    = qv.toString();
+        const auto wordStd = word.toStdString();
+        if (hasSenior) {
             QString querySenior =
-                PEN_CALL(QString, "_ZN16YDictQueryEngine11querySeniorERK7QString", void*, QString, QString)(
-                    YPointer<YDictQueryEngine>::getInstance(),
-                    word,
-                    QString()
+                PEN_CALL(QString, "_ZN16YDictQueryEngine11querySeniorERK7QString", void*, const QString&)(
+                    engine,
+                    word
                 ); // 高中生词典
             try {
                 if (!querySenior.isEmpty()) {
-                    j["data"]["Senior"][word.toStdString()] = json::parse(querySenior.toStdString());
+                    j["data"]["Senior"][wordStd] = json::parse(querySenior.toStdString());
                 }
             } catch (...) {}
         }
-        if (HasFeature(DICT_SIMPLE)) {
+        if (hasSimple) {
             QString queryPureEnglishAndExample =
-                PEN_CALL(QString, "_ZN16YDictQueryEngine26queryPureEnglishAndExampleERK7QString", void*, QString, QString)(
-                    YPointer<YDictQueryEngine>::getInstance(),
-                    word,
-                    QString()
+                PEN_CALL(QString, "_ZN16YDictQueryEngine26queryPureEnglishAndExampleERK7QString", void*, const QString&)(
+                    engine,
+                    word
                 ); // 有道简明释义
             try {
                 if (!queryPureEnglishAndExample.isEmpty()) {
-                    j["data"]["PureEnglishAndExample"][word.toStdString()] =
-                        json::parse(queryPureEnglishAndExample.toStdString());
+                    j["data"]["PureEnglishAndExample"][wordStd] = json::parse(queryPureEnglishAndExample.toStdString());
                 }
             } catch (...) {}
         }
-        // if (HasFeature(OXFORD)) {
-        //     QString queryOxford = PEN_CALL(QString,"_ZN16YDictQueryEngine11queryOxfordERK7QString",
-        //                     uint64,QString,QString)(engine,word,QString()); // 牛津词典
-        //     try {
-        //         if (!queryOxford.isEmpty()) {
-        //             j["data"]["Oxford"][word.toStdString()] = json::parse(queryOxford.toStdString());
-        //         }
-        //     } catch (...) {}
-        // }
     }
-    file.write(QString::fromStdString(j.dump()).toUtf8());
-    file.close();
+    const std::string dumped = j.dump();
+    if (file.write(dumped.data(), static_cast<qint64>(dumped.size())) != static_cast<qint64>(dumped.size())
+        || !file.commit()) {
+        showToast("单词本导出失败，写入失败", "#E9900C");
+        return false;
+    }
     showToast("单词本导出成功");
     filemanager::FileManager::getInstance().setMtpOnoff(true);
     return true;
@@ -221,8 +226,10 @@ PEN_HOOK(void, _ZN16YWordBookManager8doExportERKN8Database16AsyncQueryResultE, u
         } else {
             mod::showToast("导出失败，无效的查询", "#E9900C");
         }
-        *(byte*)(*((uint64*)self + 4) + 128) = 0;
-        *(byte*)(*((uint64*)self + 4) + 136) = 0;
+        if (auto* dPtr = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(self) + 32)) {
+            *reinterpret_cast<byte*>(dPtr + 128)   = 0;
+            *reinterpret_cast<uint64*>(dPtr + 136) = 0;
+        }
         mod::WordBookTweaks::getInstance().setExporting(false);
     }
 }

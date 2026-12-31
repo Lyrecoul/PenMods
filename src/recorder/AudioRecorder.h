@@ -10,6 +10,7 @@
 
 #include <QAudioInput>
 #include <QFile>
+#include <atomic>
 
 struct lame_global_struct;
 typedef struct lame_global_struct lame_global_flags;
@@ -31,6 +32,8 @@ public:
 
     enum SetPathResult { Ok, IllegalSymbolDetected };
     Q_ENUM(SetPathResult)
+
+    ~AudioRecorder() override;
 
     int getState() const;
 
@@ -69,6 +72,7 @@ private:
     lame_global_flags* mLame{};
     QAudioInput*       mInputAudio{};
     QIODevice*         mInputDevice{};
+    std::atomic<bool>  mWorking{false};
 
     QFile   mOutputFile;
     QString mSavePath;

@@ -19,6 +19,7 @@
 #include <QAudio>
 #include <QAudioDeviceInfo>
 #include <QDir>
+#include <QProcess>
 #include <QQmlContext>
 #include <QQuickView>
 #include <QUrl>
@@ -28,7 +29,7 @@
 namespace mod {
 
 constexpr auto SAVE_PATH = "/userdisk/Music/录音文件/";
-constexpr auto LENGTH    = 1024 * 1024;
+constexpr auto LENGTH    = 64 * 1024;
 
 AudioRecorder::AudioRecorder() : Logger("AudioRecorder") {
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
@@ -41,6 +42,12 @@ AudioRecorder::AudioRecorder() : Logger("AudioRecorder") {
             "Not creatable as it is an enum type."
         );
     });
+}
+
+AudioRecorder::~AudioRecorder() {
+    if (mWorking.load(std::memory_order_acquire)) {
+        stop();
+    }
 }
 
 int AudioRecorder::getState() const { return mState; }
@@ -74,7 +81,11 @@ bool AudioRecorder::start() {
     // Init saving path.
     mSavePath = _getSavePath();
     mOutputFile.setFileName(mSavePath);
-    mOutputFile.open(QIODevice::ReadWrite | QIODevice::Truncate);
+    if (!mOutputFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        error("无法打开录音输出文件: {}", mSavePath.toStdString());
+        showToast("无法创建录音文件", "#E9900C");
+        return false;
+    }
 
     // Init audio format.
     QAudioFormat format;
@@ -89,13 +100,44 @@ bool AudioRecorder::start() {
 
     // Init input device — 录音期间阻止音频输出自动关闭
     AudioDaemon::getInstance().acquire(AudioSource::SYSTEM);
-    PEN_CALL(void*, "_ZN12YSoundCenter9forceStopEv", void*)(YPointer<YSoundCenter>::getInstance());
-    exec("amixer cset numid=2 1");
+    if (auto* sc = YPointer<YSoundCenter>::getInstance()) {
+        PEN_CALL(void*, "_ZN12YSoundCenter9forceStopEv", void*)(sc);
+    }
+    QProcess::startDetached("amixer", {"cset", "numid=2", "1"});
     auto info = QAudioDeviceInfo::defaultInputDevice();
     if (!info.isFormatSupported(format)) {
         warn("Default format not supported, trying to use the nearest.");
-        info.nearestFormat(format);
+        format = info.nearestFormat(format);
     }
+
+    // Create lame instance.
+    mLame = lame_init();
+    if (!mLame) {
+        error("lame_init() failed");
+        AudioDaemon::getInstance().release(AudioSource::SYSTEM);
+        QProcess::startDetached("amixer", {"cset", "numid=2", "0"});
+        mOutputFile.close();
+        mOutputFile.remove();
+        showToast("录音编码器初始化失败", "#E9900C");
+        return false;
+    }
+    lame_set_num_channels(mLame, format.channelCount());
+    lame_set_in_samplerate(mLame, format.sampleRate());
+    lame_set_brate(mLame, 320);
+    lame_set_mode(mLame, format.channelCount() >= 2 ? STEREO : MONO);
+    lame_set_quality(mLame, 2);
+    if (lame_init_params(mLame) < 0) {
+        error("lame_init_params() failed");
+        lame_close(mLame);
+        mLame = nullptr;
+        AudioDaemon::getInstance().release(AudioSource::SYSTEM);
+        QProcess::startDetached("amixer", {"cset", "numid=2", "0"});
+        mOutputFile.close();
+        mOutputFile.remove();
+        showToast("录音编码器参数初始化失败", "#E9900C");
+        return false;
+    }
+    mMp3Data = new char[LENGTH];
 
     // Create input audio instance.
     mInputAudio = new QAudioInput(info, format, this);
@@ -105,41 +147,64 @@ bool AudioRecorder::start() {
 
     // Start recording.
     mInputDevice = mInputAudio->start();
+    if (!mInputDevice) {
+        error("QAudioInput::start() returned null");
+        delete mInputAudio;
+        mInputAudio = nullptr;
+        lame_close(mLame);
+        mLame = nullptr;
+        delete[] mMp3Data;
+        mMp3Data = nullptr;
+        AudioDaemon::getInstance().release(AudioSource::SYSTEM);
+        QProcess::startDetached("amixer", {"cset", "numid=2", "0"});
+        mOutputFile.close();
+        mOutputFile.remove();
+        showToast("打开输入设备时出现错误", "#E9900C");
+        return false;
+    }
 
-    // Create lame instance.
-    mLame = lame_init();
-    lame_set_num_channels(mLame, format.channelCount());
-    lame_set_in_samplerate(mLame, format.sampleRate());
-    lame_set_brate(mLame, 320);
-    lame_set_mode(mLame, format.channelCount() >= 2 ? STEREO : MONO);
-    lame_set_quality(mLame, 2);
-    lame_init_params(mLame);
-    mMp3Data = new char[LENGTH];
+    mWorking.store(true, std::memory_order_release);
 
     // Connect to signals.
-    connect(mInputDevice, &QIODevice::readyRead, [&]() {
-        auto bytes   = mInputDevice->readAll();
-        int  samples = bytes.size() >> 1;
-        if (lame_get_num_channels(mLame) > 1) {
+    connect(mInputDevice, &QIODevice::readyRead, this, [this]() {
+        if (!mInputDevice || !mLame || !mMp3Data) return;
+        const auto bytes    = mInputDevice->readAll();
+        const int  channels = lame_get_num_channels(mLame);
+        int        samples  = bytes.size() >> 1;
+        if (channels > 1) {
             samples >>= 1;
         }
+        if (samples <= 0) return;
         int out_bytes = 0;
-        if (lame_get_num_channels(mLame) >= 2) {
-            out_bytes = lame_encode_buffer_interleaved(mLame, (short*)bytes.data(), samples, (uchar*)mMp3Data, LENGTH);
+        if (channels >= 2) {
+            out_bytes = lame_encode_buffer_interleaved(
+                mLame,
+                reinterpret_cast<short*>(const_cast<char*>(bytes.data())),
+                samples,
+                reinterpret_cast<uchar*>(mMp3Data),
+                LENGTH
+            );
         } else {
-            out_bytes = lame_encode_buffer(mLame, (short*)bytes.data(), nullptr, samples, (uchar*)mMp3Data, LENGTH);
+            out_bytes = lame_encode_buffer(
+                mLame,
+                reinterpret_cast<short*>(const_cast<char*>(bytes.data())),
+                nullptr,
+                samples,
+                reinterpret_cast<uchar*>(mMp3Data),
+                LENGTH
+            );
         }
-        if (out_bytes) {
+        if (out_bytes > 0) {
             mOutputFile.write(mMp3Data, out_bytes);
         }
     });
 
-    connect(mInputAudio, &QAudioInput::notify, [&]() { emit notify(); });
+    connect(mInputAudio, &QAudioInput::notify, this, [this]() { emit notify(); });
 
-    connect(mInputAudio, &QAudioInput::stateChanged, [&](QAudio::State state) { setState(state); });
+    connect(mInputAudio, &QAudioInput::stateChanged, this, [this](QAudio::State state) { setState(state); });
 
     // Others...
-    InputDaemon::getInstance().setSystemSuspend(0);
+    InputDaemon::getInstance().setSystemSuspendOverride(true);
 
     emit fileNameChanged();
 
@@ -152,24 +217,38 @@ bool AudioRecorder::stop() {
     }
     auto error = mInputAudio->error();
 
-    disconnect(this, nullptr, nullptr, nullptr);
+    if (mInputDevice) {
+        mInputDevice->disconnect(this);
+    }
+    mInputAudio->disconnect(this);
+
+    mWorking.store(false, std::memory_order_release);
 
     // 录音结束，释放音频输出引用
     AudioDaemon::getInstance().release(AudioSource::SYSTEM);
 
     // Reset audio device.
-    exec("amixer cset numid=2 0");
-    InputDaemon::getInstance().reset();
+    QProcess::startDetached("amixer", {"cset", "numid=2", "0"});
+    InputDaemon::getInstance().setSystemSuspendOverride(false);
     mInputAudio->stop();
-    lame_close(mLame);
-    mOutputFile.rename(mSavePath);
+    if (mLame) {
+        if (mMp3Data) {
+            const int flushed = lame_encode_flush(mLame, reinterpret_cast<uchar*>(mMp3Data), LENGTH);
+            if (flushed > 0) {
+                mOutputFile.write(mMp3Data, flushed);
+            }
+        }
+        lame_close(mLame);
+    }
     mOutputFile.close();
 
     // Free vars.
     delete mInputAudio;
     delete[] mMp3Data;
-    mLame       = nullptr;
-    mInputAudio = nullptr;
+    mLame        = nullptr;
+    mInputAudio  = nullptr;
+    mInputDevice = nullptr;
+    mMp3Data     = nullptr;
 
     switch (error) {
     case QAudio::OpenError:
@@ -204,7 +283,7 @@ QString AudioRecorder::_getSavePath() {
     }
 }
 
-bool AudioRecorder::isWorking() { return mInputAudio != nullptr; }
+bool AudioRecorder::isWorking() { return mWorking.load(std::memory_order_acquire); }
 
 } // namespace mod
 

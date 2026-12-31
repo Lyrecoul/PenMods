@@ -38,13 +38,14 @@ PEN_HOOK(void, _ZN22YGuiApplicationPrivate6initUiEv, QWindow** self) {
 
     bool                 using_external_resources = false;
     const char*          ResourceLibPath          = "/userdata/PenMods/libPenModsResources.so";
-    const unsigned char* new_qt_resource_struct;
-    const unsigned char* new_qt_resource_data;
-    const unsigned char* new_qt_resource_name;
+    const unsigned char* new_qt_resource_struct   = nullptr;
+    const unsigned char* new_qt_resource_data     = nullptr;
+    const unsigned char* new_qt_resource_name     = nullptr;
     if (QFile::exists(ResourceLibPath)) {
         void* lib = dlopen(ResourceLibPath, RTLD_NOW);
         if (!lib) {
-            spdlog::error("Can't dlopen libPenModsResources.so");
+            const char* err = dlerror();
+            spdlog::error("Can't dlopen libPenModsResources.so: {}", err ? err : "unknown error");
         } else {
             using get_res_t = const unsigned char* (*)();
 
@@ -55,6 +56,7 @@ PEN_HOOK(void, _ZN22YGuiApplicationPrivate6initUiEv, QWindow** self) {
             // Q_ASSERT 在 release 构建里会被编译掉，这里显式校验并回落到内置资源
             if (!get_struct || !get_data || !get_name) {
                 spdlog::error("libPenModsResources.so is missing resource symbols, falling back to built-in resources");
+                dlclose(lib);
             } else {
                 new_qt_resource_struct = get_struct();
                 new_qt_resource_data   = get_data();
@@ -68,7 +70,7 @@ PEN_HOOK(void, _ZN22YGuiApplicationPrivate6initUiEv, QWindow** self) {
 
     // Replace QResources
     PEN_CALL(void*, "_Z21qCleanupResources_qmlv")();
-    bool res;
+    bool res = false;
     if (using_external_resources) {
         res = PEN_CALL(bool, "_Z21qRegisterResourceDataiPKhS0_S0_", int, const uchar*, const uchar*, const uchar*)(
             0x3,
@@ -77,12 +79,14 @@ PEN_HOOK(void, _ZN22YGuiApplicationPrivate6initUiEv, QWindow** self) {
             new_qt_resource_data
         );
     } else {
+#if PL_BUILD_YDP02X
         res = PEN_CALL(bool, "_Z21qRegisterResourceDataiPKhS0_S0_", int, const uchar*, const uchar*, const uchar*)(
             0x3,
             qt_resource_struct,
             qt_resource_name,
             qt_resource_data
         );
+#endif
     }
     if (res) {
         spdlog::info("Resource files have been replaced!");

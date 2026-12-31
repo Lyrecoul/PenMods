@@ -36,6 +36,7 @@
 #include <QSaveFile>
 #include <QTimer>
 
+#include <cstdio>
 #include <unistd.h>
 
 namespace mod {
@@ -110,23 +111,26 @@ void Mod::changeSlot() { exec("update_engine --misc=other --reboot"); }
 
 void Mod::uninstall() {
     try {
-        QFile   modLibrary(util::getModuleFileInfo().absoluteFilePath());
-        QFile   mainProcess(util::getApplicationFileInfo().absoluteFilePath());
-        QString appDir = util::getApplicationFileInfo().absolutePath();
-        QFile   mainProcessBak(appDir + "/YoudaoDictPen.original_bak");
-        if (!mainProcessBak.exists()) {
-            mainProcessBak.setFileName(appDir + "/YoudaoDictPen.bak");
+        const QString appPath = util::getApplicationFileInfo().absoluteFilePath();
+        const QString appDir  = util::getApplicationFileInfo().absolutePath();
+        QString       bakPath = appDir + QStringLiteral("/YoudaoDictPen.original_bak");
+        if (!QFile::exists(bakPath)) {
+            bakPath = appDir + QStringLiteral("/YoudaoDictPen.bak");
         }
-        if (!mainProcessBak.exists()) throw std::runtime_error("无法还原主程序, 因为备份已丢失");
+        if (!QFile::exists(bakPath)) throw std::runtime_error("无法还原主程序, 因为备份已丢失");
         const auto updateRoot = util::getUpdateDirectory();
         if (QDir(updateRoot).exists()) {
             QSaveFile disabled(updateRoot + "/disabled");
             if (!disabled.open(QIODevice::WriteOnly) || disabled.write("uninstalled\n") < 0 || !disabled.commit())
                 throw std::runtime_error("无法停用自动更新启动器");
         }
-        if (!mainProcess.remove() || !mainProcessBak.rename("YoudaoDictPen"))
+        const QByteArray bakBytes = bakPath.toLocal8Bit();
+        const QByteArray appBytes = appPath.toLocal8Bit();
+        if (::rename(bakBytes.constData(), appBytes.constData()) != 0)
             throw std::runtime_error("无法还原主程序");
-        if (!modLibrary.remove()) throw std::runtime_error("无法删除 Mod 动态库，但主程序已还原");
+        const QString modLibPath = util::getStateDirectory() + QStringLiteral("/libPenMods.so");
+        if (QFile::exists(modLibPath) && !QFile::remove(modLibPath))
+            throw std::runtime_error("无法删除 Mod 动态库，但主程序已还原");
         softReboot();
     } catch (const std::exception& e) {
         showToast(e.what(), "#E9900C");

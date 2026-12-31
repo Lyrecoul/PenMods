@@ -138,13 +138,17 @@ bool ScreenManager::eventFilter(QObject* watched, QEvent* event) {
     case QEvent::TabletPress:
     case QEvent::TabletMove:
     case QEvent::TabletRelease:
+        emit userInteraction();
         resetInactivityTimer();
         break;
     case QEvent::MouseMove: {
         // Only treat dragging/scrolling as activity; a bare hover would let touch
         // noise keep the pen awake forever.
         auto* mouseEvent = static_cast<QMouseEvent*>(event);
-        if (mouseEvent->buttons() != Qt::NoButton) resetInactivityTimer();
+        if (mouseEvent->buttons() != Qt::NoButton) {
+            emit userInteraction();
+            resetInactivityTimer();
+        }
         break;
     }
     default:
@@ -156,6 +160,7 @@ bool ScreenManager::eventFilter(QObject* watched, QEvent* event) {
 void ScreenManager::onScreenOn() {
     const bool wasScreenOn = mScreenOn;
     mScreenOn              = true;
+    emit screenStateChanged(true);
     InputDaemon::getInstance().onScreenStateChanged(true);
     if (!wasScreenOn) {
         const auto sequence = ++mScreenStateSeq;
@@ -219,6 +224,7 @@ void ScreenManager::onScreenOn() {
 void ScreenManager::onScreenOff() {
     ++mScreenStateSeq;
     mScreenOn = false;
+    emit screenStateChanged(false);
     InputDaemon::getInstance().onScreenStateChanged(false);
     info(
         "screen off：charging={} external_power={}（重置关机计时）",

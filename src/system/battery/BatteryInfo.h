@@ -9,6 +9,7 @@
 #include "common/Utils.h"
 
 #include "mod/Config.h"
+#include "system/battery/PerformanceMode.h"
 
 #include <QMap>
 #include <QStringList>
@@ -26,6 +27,9 @@ class BatteryInfo : public QObject, public Singleton<BatteryInfo> {
     Q_PROPERTY(QString health READ getHealth NOTIFY healthChanged);
     Q_PROPERTY(QString prediction READ getPrediction NOTIFY predictionChanged);
     Q_PROPERTY(QString current READ getCurrent NOTIFY currentChanged);
+    Q_PROPERTY(bool performanceSupported READ performanceSupported CONSTANT);
+    Q_PROPERTY(bool performanceMode READ performanceMode WRITE setPerformanceMode NOTIFY performanceModeChanged);
+    Q_PROPERTY(QString performanceNotice READ performanceNotice NOTIFY performanceNoticeChanged);
 
     // 返工需求 10：交叉校验后的充电判定。vendor 的 `batteryManager.charging` 只认
     // battery/status；实测双 C 线充电时 status=Discharging、所有 power_supply 的 online
@@ -45,6 +49,11 @@ class BatteryInfo : public QObject, public Singleton<BatteryInfo> {
 
 public:
     Q_INVOKABLE void update();
+
+    bool    performanceSupported() const { return mPerformance.supported(); }
+    bool    performanceMode() const { return mPerformance.enabled(); }
+    QString performanceNotice() const { return mPerformance.notice(); }
+    void    setPerformanceMode(bool enabled);
 
     bool    getCharging() const { return mCharging; }
     QString getRawStatus() const { return mRawStatus; }
@@ -110,6 +119,8 @@ signals:
     void currentChanged();
 
     void autoSuspendDurationChanged();
+    void performanceModeChanged();
+    void performanceNoticeChanged();
 
     void chargingChanged();
 
@@ -190,6 +201,7 @@ private:
     } mPrediction;
 
     uint32 mAutoSuspendDuration;
+    PerformanceMode mPerformance;
 
     // ── 返工需求 10：充电判定状态 ──
     QTimer mChargeTimer;               // 2s 轮询，UI 初始化前先算一次

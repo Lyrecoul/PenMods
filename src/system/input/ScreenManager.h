@@ -76,6 +76,9 @@ public:
 
 signals:
 
+    void userInteraction();
+    void screenStateChanged(bool on);
+
     void autoSleepDurationChanged();
     void autoShutdownDurationChanged();
 

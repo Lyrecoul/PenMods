@@ -6,6 +6,7 @@
 
 #include "system/battery/BatteryInfo.h"
 #include "system/input/InputDaemon.h"
+#include "system/input/ScreenManager.h"
 
 #include "base/Hook.h"
 #include "common/Event.h"
@@ -147,6 +148,21 @@ BatteryInfo::BatteryInfo() {
     mChargeTimer.setInterval(kPollIntervalMs);
     connect(&mChargeTimer, &QTimer::timeout, this, &BatteryInfo::_refreshCharging);
 
+    connect(&mPerformance, &PerformanceMode::noticeChanged, this, &BatteryInfo::performanceNoticeChanged);
+    connect(&mPerformance, &PerformanceMode::failed, this, [this] { setPerformanceMode(false); });
+    connect(&Event::getInstance(), &Event::uiCompleted, this, [this] {
+        if (!performanceSupported()) return;
+        auto& screen = ScreenManager::getInstance();
+        connect(&screen, &ScreenManager::screenStateChanged, &mPerformance, &PerformanceMode::screenChanged);
+        connect(&screen, &ScreenManager::userInteraction, &mPerformance, &PerformanceMode::interaction);
+        connect(&Event::getInstance(), &Event::ocrStarted, &mPerformance, &PerformanceMode::scanStarted);
+        connect(&Event::getInstance(), &Event::ocrStopped, &mPerformance, &PerformanceMode::scanStopped);
+        if (mCfg["performance_mode"] == 1) {
+            mPerformance.setEnabled(true);
+            emit performanceModeChanged();
+        }
+    });
+
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         context->setContextProperty("batteryInfo", this);
         // 返工需求 10：UI 初始化前先算一次判定（QCoreApplication 此时已存在），QML 首帧读到的
@@ -154,6 +170,20 @@ BatteryInfo::BatteryInfo() {
         _refreshCharging();
         mChargeTimer.start();
     });
+}
+
+void BatteryInfo::setPerformanceMode(bool enabled) {
+    if (!performanceSupported()) return;
+    auto next                = mCfg;
+    next["performance_mode"] = enabled ? 1 : 0;
+    if (!Config::getInstance().write(mClassName, next)) {
+        showToast("性能模式保存失败", "#E9900C");
+        emit performanceModeChanged();
+        return;
+    }
+    mCfg = std::move(next);
+    mPerformance.setEnabled(enabled);
+    emit performanceModeChanged();
 }
 
 void BatteryInfo::_discoverSupplies() {

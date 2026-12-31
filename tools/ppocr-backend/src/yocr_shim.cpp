@@ -40,13 +40,15 @@
  *      intermediate crop, so it is opt-in only.
  */
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cstdarg>
 #include <ctime>
 #include <mutex>
 #include <string>
-#include <vector>
+#include <sys/stat.h>
 #include <cstdlib>
 #include <fcntl.h>
 #include <unistd.h>
@@ -78,10 +80,31 @@ public:
 
 namespace {
 
-std::mutex g_mtx;
-ncnn::Net  g_rec;
-bool       g_ready = false;
-volatile bool g_interrupt = false;
+std::mutex        g_mtx;
+ncnn::Net         g_rec;
+bool              g_ready = false;
+std::atomic<bool> g_interrupt{false};
+
+constexpr off_t     kMaxLogBytes     = 256 * 1024;
+constexpr long long kConfigCacheTtlMs = 1000;
+
+struct CachedIntConfig {
+    long long loaded_at_ms = -kConfigCacheTtlMs - 1;
+    int       value        = 0;
+};
+CachedIntConfig g_target_h_cache;
+CachedIntConfig g_adaptive_h_cache;
+
+bool debug_log_enabled() {
+    static bool checked = false;
+    static bool enabled = false;
+    if (!checked) {
+        const char* env = getenv("PPOCR_SHIM_DEBUG");
+        enabled         = (env && env[0] == '1') || (access("/userdisk/ppocr_debug", F_OK) == 0);
+        checked         = true;
+    }
+    return enabled;
+}
 
 // ── 自适应高度（实验开关，默认关闭） ─────────────────────────────────────────
 // 原厂 OCR 线程会对**同一行**反复识别逐渐变宽的裁切图，最后取最宽的一次。
@@ -117,22 +140,42 @@ int read_int_file(const char* path, int fallback, int lo, int hi) {
     return (v >= lo && v <= hi) ? v : fallback;
 }
 
+int read_int_file_cached(CachedIntConfig& cache, const char* path, int fallback, int lo, int hi, long long now_ms) {
+    if (now_ms - cache.loaded_at_ms < kConfigCacheTtlMs) {
+        return cache.value;
+    }
+    cache.value        = read_int_file(path, fallback, lo, hi);
+    cache.loaded_at_ms = now_ms;
+    return cache.value;
+}
+
 void logf(const char* fmt, ...) {
     char buf[1024];
-    int n = 0;
+    int  n = 0;
     {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         struct tm tmv;
         localtime_r(&ts.tv_sec, &tmv);
-        n += snprintf(buf + n, sizeof(buf) - n, "[%02d:%02d:%02d.%03d] ", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)(ts.tv_nsec / 1000000));
+        int p = snprintf(buf, sizeof(buf) - 1, "[%02d:%02d:%02d.%03d] ",
+                         tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)(ts.tv_nsec / 1000000));
+        if (p > 0) n = std::min(p, (int)sizeof(buf) - 2);
     }
     va_list ap;
     va_start(ap, fmt);
-    n += vsnprintf(buf + n, sizeof(buf) - n, fmt, ap);
+    int r = vsnprintf(buf + n, sizeof(buf) - (size_t)n, fmt, ap);
     va_end(ap);
-    if (n < (int)sizeof(buf) - 1) buf[n++] = '\n';
-    int fd = open(PPOCR_SHIM_LOG, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (r > 0) {
+        n = std::min(n + r, (int)sizeof(buf) - 2);
+    }
+    buf[n++] = '\n';
+
+    struct stat st;
+    int flags = O_WRONLY | O_CREAT | O_APPEND;
+    if (stat(PPOCR_SHIM_LOG, &st) == 0 && st.st_size >= kMaxLogBytes) {
+        flags = O_WRONLY | O_CREAT | O_TRUNC;
+    }
+    int fd = open(PPOCR_SHIM_LOG, flags, 0666);
     if (fd >= 0) { ssize_t w = write(fd, buf, (size_t)n); (void)w; close(fd); }
 }
 
@@ -146,7 +189,7 @@ bool init_locked() {
     g_rec.opt.use_fp16_storage = false;
     g_rec.opt.use_fp16_arithmetic = false;
     if (g_rec.load_param(kParam) != 0) { logf("init: load_param(%s) FAILED", kParam); return false; }
-    if (g_rec.load_model(kBin) != 0)   { logf("init: load_model(%s) FAILED", kBin); return false; }
+    if (g_rec.load_model(kBin) != 0)   { g_rec.clear(); logf("init: load_model(%s) FAILED", kBin); return false; }
     g_ready = true;
     logf("init: PP-OCRv5 mobile rec ready (dict=%d, threads=4)", character_dict_size);
     return true;
@@ -198,16 +241,18 @@ void yocr_release_dictpen_model() {
     logf("yocr_release_dictpen_model()");
 }
 
-bool yocr_get_running_interrupt() { return g_interrupt; }
+bool yocr_get_running_interrupt() { return g_interrupt.load(std::memory_order_acquire); }
 
 void yocr_set_running_interrupt(bool v) {
-    g_interrupt = v;
-    logf("yocr_set_running_interrupt(%d)", (int)v);
+    g_interrupt.store(v, std::memory_order_release);
+    if (debug_log_enabled()) logf("yocr_set_running_interrupt(%d)", (int)v);
 }
 
 std::string yocr_recognize(const cv::Mat& m) {
     std::lock_guard<std::mutex> lk(g_mtx);
-    g_interrupt = false;
+    if (g_interrupt.exchange(false, std::memory_order_acq_rel)) {
+        return std::string();
+    }
 
     const int type = m.flags & 0xfff;
     const int depth = type & 7;
@@ -221,12 +266,12 @@ std::string yocr_recognize(const cv::Mat& m) {
     if (!g_ready && !init_locked()) return std::string();
 
     const int w = m.cols, h = m.rows;
+    const long long now = mono_ms();
     // runtime-tunable target height (accuracy/latency tradeoff); 48 = PP-OCRv5's training height
-    int target_h = read_int_file("/userdisk/ppocr_target_h", 32, 16, 64);
-    int adaptive_h = read_int_file("/userdisk/ppocr_adaptive_h", 0, 0, 48);
+    int target_h   = read_int_file_cached(g_target_h_cache, "/userdisk/ppocr_target_h", 32, 16, 64, now);
+    int adaptive_h = read_int_file_cached(g_adaptive_h_cache, "/userdisk/ppocr_adaptive_h", 0, 0, 48, now);
 
     // 判断是否「同一行在继续变宽」：高度基本不变、宽度严格变大、距上次调用 <4 s。
-    const long long now = mono_ms();
     const bool same_line = g_prev.valid && h <= g_prev.h + (g_prev.h / 4 + 6) && h >= g_prev.h - (g_prev.h / 4 + 6)
         && w > g_prev.w && (now - g_prev.t_ms) <= 4000;
     // 只有宽度 <=300px 的中间裁切图降档（实测最终裁切图都 >=308px），
@@ -234,32 +279,23 @@ std::string yocr_recognize(const cv::Mat& m) {
     const bool adaptive_shrink = adaptive_h > 0 && same_line && w <= 300 && g_prev.w >= 40
         && (float)w >= (float)g_prev.w * 1.2f && adaptive_h < target_h;
     if (adaptive_shrink) {
-        logf("adaptive: %dx%d (prev %dx%d) -> h=%d (target %d, same line)", w, h, g_prev.w, g_prev.h, adaptive_h, target_h);
+        if (debug_log_enabled()) {
+            logf("adaptive: %dx%d (prev %dx%d) -> h=%d (target %d, same line)", w, h, g_prev.w, g_prev.h, adaptive_h, target_h);
+        }
         target_h = adaptive_h;
     }
 
     int target_w = (int)((float)w * target_h / h + 0.5f);
     if (target_w < 8) target_w = 8;
 
-    // Always gather into a contiguous buffer using the row stride: the Mat may be a
-    // non-continuous ROI (flags without CV_CONTINUOUS_FLAG) and rows would otherwise be
-    // read with the wrong stride, overrunning the buffer and taking the app down.
+    // Pass the row stride explicitly: the Mat may be a non-continuous ROI (flags without
+    // CV_CONTINUOUS_FLAG), and assuming cols * cn overruns the buffer.
     const size_t stride = (m.step.p && m.step.p[0] > 0) ? (size_t)m.step.p[0] : (size_t)w * cn;
-    std::vector<unsigned char> packed((size_t)w * h * 3);
-    if (cn == 3) {
-        for (int y = 0; y < h; y++) memcpy(&packed[(size_t)y * w * 3], m.data + (size_t)y * stride, (size_t)w * 3);
-    } else {
-        for (int y = 0; y < h; y++) {
-            const unsigned char* row = m.data + (size_t)y * stride;
-            unsigned char* dst = &packed[(size_t)y * w * 3];
-            for (int x = 0; x < w; x++) { const unsigned char v = row[x]; dst[x * 3] = v; dst[x * 3 + 1] = v; dst[x * 3 + 2] = v; }
-        }
-    }
-    const unsigned char* src = packed.data();
+    const int    pixel_type = (cn == 3) ? ncnn::Mat::PIXEL_RGB2BGR : ncnn::Mat::PIXEL_GRAY2BGR;
 
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    ncnn::Mat in = ncnn::Mat::from_pixels_resize(src, ncnn::Mat::PIXEL_RGB2BGR, w, h, target_w, target_h);
+    ncnn::Mat in = ncnn::Mat::from_pixels_resize(m.data, pixel_type, w, h, (int)stride, target_w, target_h);
     const float mean[3] = {127.5f, 127.5f, 127.5f};
     const float norm[3] = {1.f / 127.5f, 1.f / 127.5f, 1.f / 127.5f};
     in.substract_mean_normalize(mean, norm);
@@ -270,11 +306,13 @@ std::string yocr_recognize(const cv::Mat& m) {
     ex.extract("out0", out);
     std::string text = decode(out);
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    if (adaptive_shrink) {
-        logf("recognize[adaptive]: %dx%d cn=%d -> %dx%d, %.1f ms, text=\"%s\"", w, h, cn, target_w, target_h, ms, text.c_str());
-    } else {
-        logf("recognize: %dx%d cn=%d -> %dx%d, %.1f ms, text=\"%s\"", w, h, cn, target_w, target_h, ms, text.c_str());
+    if (debug_log_enabled()) {
+        double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+        if (adaptive_shrink) {
+            logf("recognize[adaptive]: %dx%d cn=%d -> %dx%d, %.1f ms, text=\"%s\"", w, h, cn, target_w, target_h, ms, text.c_str());
+        } else {
+            logf("recognize: %dx%d cn=%d -> %dx%d, %.1f ms, text=\"%s\"", w, h, cn, target_w, target_h, ms, text.c_str());
+        }
     }
     g_prev.valid = true;
     g_prev.w = w;

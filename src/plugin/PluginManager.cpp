@@ -84,6 +84,17 @@ bool looksLikeRelativeIconFile(const QString& value) {
         || lower.endsWith(QLatin1String(".bmp"));
 }
 
+QString resolveInsidePlugin(const QString& pluginPath, const QString& rawRel) {
+    const QString trimmed = rawRel.trimmed();
+    if (trimmed.isEmpty()) return {};
+    const QString pluginRoot = QDir::cleanPath(QDir(pluginPath).absolutePath());
+    const QString candidate  = QDir::cleanPath(QDir(pluginRoot).absoluteFilePath(trimmed));
+    if (pluginRoot.isEmpty() || !candidate.startsWith(pluginRoot + QLatin1Char('/'))) {
+        return {};
+    }
+    return candidate;
+}
+
 // 解析 metadata.json 的 icon 字段：支持 qrc:/、file:/、image://、http(s)://、
 // 本地绝对路径、插件目录内相对路径，以及宿主内置图标名（如 "settings/plugin"）。
 QString resolvePluginIcon(const QString& pluginPath, const QString& rawIcon) {
@@ -159,7 +170,7 @@ void PluginManager::setEngine(QQmlEngine* engine) {
     if (m_engine == engine) return;
 
     m_engine = engine;
-    spdlog::info("QQmlEngine set for PluginManager: {}", fmt::ptr(engine));
+    info("QQmlEngine set for PluginManager: {}", fmt::ptr(engine));
 
     // 引擎就绪后，把它分发给所有已加载但还没拿到引擎的插件
     attachEngineToLoadedPlugins();
@@ -172,14 +183,22 @@ void PluginManager::attachEngineToLoadedPlugins() {
         QLibrary* lib = it.value();
         if (!lib || !lib->isLoaded()) continue;
 
+        const QString loadingFlagPath = m_pendingLoadingMarkers.take(it.key());
         typedef void (*AttachFunc)(QQmlEngine*);
         auto attach = reinterpret_cast<AttachFunc>(lib->resolve("attach_engine"));
         if (attach) {
-            spdlog::info("Attaching engine to plugin: {}", it.key().toStdString());
+            info("Attaching engine to plugin: {}", it.key().toStdString());
             ScopedPluginContext ctx(it.key().toStdString());
             attach(m_engine);
         }
+        if (!loadingFlagPath.isEmpty()) {
+            QFile::remove(loadingFlagPath);
+        }
     }
+    for (auto it = m_pendingLoadingMarkers.begin(); it != m_pendingLoadingMarkers.end(); ++it) {
+        QFile::remove(it.value());
+    }
+    m_pendingLoadingMarkers.clear();
 }
 
 // ------------------------------------------------------------------
@@ -188,7 +207,7 @@ void PluginManager::attachEngineToLoadedPlugins() {
 
 void PluginManager::scanAndLoadAll() {
     if (m_scanning) {
-        spdlog::warn("scanAndLoadAll() is already in progress, skipping.");
+        warn("scanAndLoadAll() is already in progress, skipping.");
         return;
     }
     m_scanning = true;
@@ -205,70 +224,92 @@ void PluginManager::scanAndLoadAll() {
     QDir dir(m_defaultDir);
     if (!dir.exists()) {
         dir.mkpath(".");
+        for (const QString& id : m_loadedLibraries.keys()) unloadSo(id);
         m_scanning = false;
+        emit pluginsChanged();
         return;
     }
 
-    QStringList subDirs = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    QStringList   subDirs = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    QSet<QString> seenIds;
 
     for (const QString& subDirName : subDirs) {
         QString    fullPath = dir.absoluteFilePath(subDirName);
-        PluginInfo info;
-        if (parseMetadata(fullPath, info)) {
+        PluginInfo infoItem;
+        if (parseMetadata(fullPath, infoItem)) {
+            if (seenIds.contains(infoItem.id)) {
+                warn("Duplicate plugin ID '{}' in {}, skipping.", infoItem.id.toStdString(), fullPath.toStdString());
+                continue;
+            }
+            seenIds.insert(infoItem.id);
+
             QFile disabledFlag(fullPath + "/.disabled");
             QFile loadingFlag(fullPath + "/.loading");
             QFile lockedFlag(fullPath + "/.locked");
 
             // --- 崩溃自愈 ---
             if (loadingFlag.exists()) {
-                spdlog::critical("Plugin {} crashed during last startup. Auto-disabling.", info.id.toStdString());
-                setPluginPersistence(info, false);
+                critical("Plugin {} crashed during last startup. Auto-disabling.", infoItem.id.toStdString());
+                setPluginPersistence(infoItem, false);
                 loadingFlag.remove();
-                info.isEnabled = false;
+                infoItem.isEnabled = false;
             } else {
-                info.isEnabled = !disabledFlag.exists();
+                infoItem.isEnabled = !disabledFlag.exists();
             }
 
             // 单个插件锁：没有 .locked 文件 = 未上锁（兼容旧版本数据）
-            info.isLocked = lockedFlag.exists();
+            infoItem.isLocked = lockedFlag.exists();
 
-            spdlog::info(
+            info(
                 "Found plugin: {} (ID: {}, Enabled: {}, Locked: {}, MinAPI: {})",
-                info.name.toStdString(),
-                info.id.toStdString(),
-                info.isEnabled,
-                info.isLocked,
-                info.minApiLevel
+                infoItem.name.toStdString(),
+                infoItem.id.toStdString(),
+                infoItem.isEnabled,
+                infoItem.isLocked,
+                infoItem.minApiLevel
             );
 
-            if (info.minApiLevel > PENMODS_PLUGIN_API_LEVEL) {
+            if (infoItem.minApiLevel > PENMODS_PLUGIN_API_LEVEL) {
                 // 插件要求更高的插件 API：不加载 SO，也不写 .disabled —— 否则升级宿主后
                 // 插件仍会保持禁用（loadSo 失败路径的行为）。用户开关偏好原样保留，UI 显示原因。
-                info.incompatible = true;
-                info.incompatibleReason = QStringLiteral("需要 PenMods 插件 API %1（当前仅支持 API %2）")
-                                              .arg(info.minApiLevel)
-                                              .arg(PENMODS_PLUGIN_API_LEVEL);
-                spdlog::warn(
+                infoItem.incompatible = true;
+                infoItem.incompatibleReason = QStringLiteral("需要 PenMods 插件 API %1（当前仅支持 API %2）")
+                                                  .arg(infoItem.minApiLevel)
+                                                  .arg(PENMODS_PLUGIN_API_LEVEL);
+                warn(
                     "Plugin {} requires plugin API {}, host provides {}; skipped without disabling",
-                    info.id.toStdString(),
-                    info.minApiLevel,
+                    infoItem.id.toStdString(),
+                    infoItem.minApiLevel,
                     PENMODS_PLUGIN_API_LEVEL
                 );
-            } else if (info.isEnabled && !info.mainSo.isEmpty()) {
-                if (previouslyLoadedIds.contains(info.id)) {
-                    spdlog::info("Plugin SO already loaded, skipping reload: {}", info.id.toStdString());
-                    info.isLoaded = true;
-                } else if (!loadSo(info)) {
-                    spdlog::warn("Auto-disabling plugin {} due to load failure.", info.id.toStdString());
-                    info.isEnabled = false;
-                    info.isLoaded  = false;
-                    setPluginPersistence(info, false);
+                if (m_loadedLibraries.contains(infoItem.id)) {
+                    unloadSo(infoItem.id);
                 }
-            } else if (info.isEnabled && info.mainSo.isEmpty()) {
-                info.isLoaded = true;
+            } else if (infoItem.isEnabled && !infoItem.mainSo.isEmpty()) {
+                if (previouslyLoadedIds.contains(infoItem.id) && m_loadedLibraries.contains(infoItem.id)) {
+                    info("Plugin SO already loaded, skipping reload: {}", infoItem.id.toStdString());
+                    infoItem.isLoaded = true;
+                } else if (!loadSo(infoItem)) {
+                    warn("Auto-disabling plugin {} due to load failure.", infoItem.id.toStdString());
+                    infoItem.isEnabled = false;
+                    infoItem.isLoaded  = false;
+                    setPluginPersistence(infoItem, false);
+                }
+            } else if (infoItem.isEnabled && infoItem.mainSo.isEmpty()) {
+                infoItem.isLoaded = true;
+            } else if (!infoItem.isEnabled && m_loadedLibraries.contains(infoItem.id)) {
+                unloadSo(infoItem.id);
             }
 
-            m_plugins.append(info);
+            m_plugins.append(infoItem);
+        }
+    }
+
+    // 卸载已从磁盘移除的插件 SO，避免孤立库与悬空 Hook 残留。
+    for (const QString& loadedId : m_loadedLibraries.keys()) {
+        if (!seenIds.contains(loadedId)) {
+            info("Unloading orphaned plugin SO: {}", loadedId.toStdString());
+            unloadSo(loadedId);
         }
     }
 
@@ -303,8 +344,24 @@ bool PluginManager::parseMetadata(const QString& path, PluginInfo& info) {
     info.author      = obj["author"].toString();
     info.description = obj["description"].toString();
     info.icon        = resolvePluginIcon(path, obj["icon"].toString());
-    info.mainQml     = path + "/" + obj["main_qml"].toString();
-    info.mainSo      = obj["main_so"].toString();
+    const QString rawQml = obj["main_qml"].toString().trimmed();
+    if (!rawQml.isEmpty()) {
+        const QString resolvedQml = resolveInsidePlugin(path, rawQml);
+        if (resolvedQml.isEmpty()) {
+            warn("Plugin main_qml escapes plugin directory, ignoring: {}", rawQml.toStdString());
+        } else {
+            info.mainQml = resolvedQml;
+        }
+    }
+    const QString rawSo = obj["main_so"].toString().trimmed();
+    if (!rawSo.isEmpty()) {
+        const QString resolvedSo = resolveInsidePlugin(path, rawSo);
+        if (resolvedSo.isEmpty()) {
+            warn("Plugin main_so escapes plugin directory, ignoring: {}", rawSo.toStdString());
+        } else {
+            info.mainSo = QDir(QDir::cleanPath(QDir(path).absolutePath())).relativeFilePath(resolvedSo);
+        }
+    }
     info.path        = path;
     info.minApiLevel = readMinApiLevel(obj);
 
@@ -315,25 +372,29 @@ bool PluginManager::parseMetadata(const QString& path, PluginInfo& info) {
 // SO 加载（核心）
 // ------------------------------------------------------------------
 
-bool PluginManager::loadSo(PluginInfo& info) {
-    if (info.isLoaded) {
-        spdlog::warn("Plugin {} is already loaded, skipping.", info.id.toStdString());
+bool PluginManager::loadSo(PluginInfo& infoItem) {
+    if (infoItem.isLoaded) {
+        warn("Plugin {} is already loaded, skipping.", infoItem.id.toStdString());
         return true;
     }
 
-    if (m_loadedLibraries.contains(info.id)) {
-        spdlog::warn("SO for plugin {} is already in memory, skipping reload.", info.id.toStdString());
-        info.isLoaded = true;
+    if (m_loadedLibraries.contains(infoItem.id)) {
+        warn("SO for plugin {} is already in memory, skipping reload.", infoItem.id.toStdString());
+        infoItem.isLoaded = true;
         return true;
     }
 
-    QString soPath          = info.path + "/" + info.mainSo;
-    QString loadingFlagPath = info.path + "/.loading";
+    const QString soPath = resolveInsidePlugin(infoItem.path, infoItem.mainSo);
+    if (soPath.isEmpty()) {
+        error("Invalid plugin SO path for {}", infoItem.id.toStdString());
+        return false;
+    }
+    QString loadingFlagPath = infoItem.path + "/.loading";
 
     // 创建加载标记（崩溃自愈用）
     QFile loadingFlag(loadingFlagPath);
     if (!loadingFlag.open(QIODevice::WriteOnly)) {
-        spdlog::error("Cannot create loading flag for {}", info.id.toStdString());
+        error("Cannot create loading flag for {}", infoItem.id.toStdString());
         return false;
     }
     loadingFlag.close();
@@ -341,7 +402,7 @@ bool PluginManager::loadSo(PluginInfo& info) {
     QLibrary* lib = new QLibrary(soPath);
 
     if (lib->load()) {
-        const std::string pluginIdStr = info.id.toStdString();
+        const std::string pluginIdStr = infoItem.id.toStdString();
 
         // ---- 阶段 1: 基础初始化 ----
         typedef void (*InitFunc)();
@@ -353,9 +414,9 @@ bool PluginManager::loadSo(PluginInfo& info) {
             }
             ScopedPluginContext ctx(pluginIdStr);
             init();
-            spdlog::info("init_plugin() called for {}", pluginIdStr);
+            info("init_plugin() called for {}", pluginIdStr);
         } else {
-            spdlog::error("No init_plugin symbol in {}", soPath.toStdString());
+            error("No init_plugin symbol in {}", soPath.toStdString());
             PluginHookRegistry::getInstance().unregisterPluginModule(pluginIdStr);
             lib->unload();
             delete lib;
@@ -370,25 +431,30 @@ bool PluginManager::loadSo(PluginInfo& info) {
             if (attach) {
                 ScopedPluginContext ctx(pluginIdStr);
                 attach(m_engine);
-                spdlog::info("attach_engine() called for {}", pluginIdStr);
+                info("attach_engine() called for {}", pluginIdStr);
             }
         }
 
         // ---- 阶段 3: 注册到 map，再初始化 Hook / Media API ----
-        m_loadedLibraries.insert(info.id, lib);
-        info.isLoaded = true;
-        initializePluginHookAPI(info.id, lib);
-        initializePluginMediaAPI(info.id, lib);
+        m_loadedLibraries.insert(infoItem.id, lib);
+        infoItem.isLoaded = true;
+        initializePluginHookAPI(infoItem.id, lib);
+        initializePluginMediaAPI(infoItem.id, lib);
 
-        // 到这里才算加载完：init_plugin_with_media_api 等回调里的崩溃也要能被崩溃自愈覆盖，
-        // 所以标记必须留到最后才删（否则插件会无限崩溃重启，把设备拖进 recovery）。
-        QFile::remove(loadingFlagPath);
+        // 到这里才算阶段 1/3 完：若 m_engine 尚未就绪（BeforeMain 期间），
+        // 必须把 .loading 保留到 attachEngineToLoadedPlugins() 返回之后，
+        // 避免 attach_engine() 崩溃绕过崩溃自愈并把设备拖进 recovery。
+        if (m_engine) {
+            QFile::remove(loadingFlagPath);
+        } else {
+            m_pendingLoadingMarkers.insert(infoItem.id, loadingFlagPath);
+        }
 
-        spdlog::info("Successfully loaded SO: {}", info.id.toStdString());
+        info("Successfully loaded SO: {}", infoItem.id.toStdString());
         return true;
     }
 
-    spdlog::error("Failed to load SO: {}, Error: {}", soPath.toStdString(), lib->errorString().toStdString());
+    error("Failed to load SO: {}, Error: {}", soPath.toStdString(), lib->errorString().toStdString());
     delete lib;
     QFile::remove(loadingFlagPath);
     return false;
@@ -413,12 +479,17 @@ void PluginManager::unloadSo(const QString& pluginId) {
     MediaSession::getInstance().releaseFor(pluginId);
     AudioDaemon::getInstance().releasePlayback(pluginId);
 
+    const QString pendingMarker = m_pendingLoadingMarkers.take(pluginId);
+    if (!pendingMarker.isEmpty()) {
+        QFile::remove(pendingMarker);
+    }
+
     const std::string pluginIdStr = pluginId.toStdString();
     QLibrary*         lib         = m_loadedLibraries.take(pluginId);
     if (!lib) {
         const size_t removed = PluginHookRegistry::getInstance().unhookAllForPlugin(pluginIdStr);
         if (removed > 0) {
-            spdlog::info("[PluginHookAPI] Auto-unhooked {} hook(s) for plugin: {}", removed, pluginIdStr);
+            info("[PluginHookAPI] Auto-unhooked {} hook(s) for plugin: {}", removed, pluginIdStr);
         }
         PluginHookRegistry::getInstance().unregisterPluginModule(pluginIdStr);
         return;
@@ -433,7 +504,7 @@ void PluginManager::unloadSo(const QString& pluginId) {
         // 在 dlclose 之前自动撤销该插件残留的 Hook，避免 detour 悬空崩溃。
         const size_t removed = PluginHookRegistry::getInstance().unhookAllForPlugin(pluginIdStr);
         if (removed > 0) {
-            spdlog::info("[PluginHookAPI] Auto-unhooked {} hook(s) for plugin: {}", removed, pluginIdStr);
+            info("[PluginHookAPI] Auto-unhooked {} hook(s) for plugin: {}", removed, pluginIdStr);
         }
         PluginHookRegistry::getInstance().unregisterPluginModule(pluginIdStr);
         lib->unload();
@@ -448,7 +519,7 @@ bool PluginManager::togglePlugin(QString pluginId, bool enable) {
     for (auto& plugin : m_plugins) {
         if (plugin.id == pluginId) {
             if (plugin.incompatible && enable) {
-                spdlog::warn(
+                warn(
                     "Plugin {} cannot be enabled: {}",
                     plugin.id.toStdString(),
                     plugin.incompatibleReason.toStdString()
@@ -456,7 +527,7 @@ bool PluginManager::togglePlugin(QString pluginId, bool enable) {
                 return false;
             }
             if (plugin.isEnabled == enable) {
-                spdlog::info(
+                info(
                     "Plugin {} is already {}. No action needed.",
                     pluginId.toStdString(),
                     enable ? "enabled" : "disabled"
@@ -584,7 +655,7 @@ QString PluginManager::getPluginMainQml(const QString& pluginId) {
     const PluginInfo* plugin = findPlugin(pluginId);
     if (!plugin) return QString();
     // 不兼容宿主 API 等级的插件从未加载，入口也不允许打开。
-    if (plugin->incompatible) return QString();
+    if (plugin->incompatible || plugin->mainQml.isEmpty()) return QString();
     // 创建失败、取消或关闭页面后，再次获取入口仍需重新校验密码。
     if (plugin->isLocked && !m_pluginOpenGrants.remove(plugin->id)) return QString();
     // 必须返回 file:// URL 而不是本地绝对路径：QML 里 YDynamicPageStack.show() 会把以 "/"
@@ -595,35 +666,49 @@ QString PluginManager::getPluginMainQml(const QString& pluginId) {
 }
 
 bool PluginManager::uninstallPlugin(QString pluginId) {
-    for (auto it = m_plugins.begin(); it != m_plugins.end(); ++it) {
-        if (it->id == pluginId) {
-            if (it->isEnabled) togglePlugin(pluginId, false);
-            unloadSo(pluginId);
-            m_pluginOpenGrants.remove(pluginId);
-
-            QDir pluginDir(it->path);
-            if (pluginDir.exists()) {
-                bool success = pluginDir.removeRecursively();
-                if (success) {
-                    spdlog::info("Successfully uninstalled plugin: {}", pluginId.toStdString());
-                    m_plugins.erase(it);
-                    emit pluginsChanged();
-                    return true;
-                } else {
-                    spdlog::error("Failed to remove plugin directory: {}", it->path.toStdString());
-                    return false;
-                }
-            } else {
-                spdlog::warn("Plugin directory does not exist: {}", it->path.toStdString());
-                m_plugins.erase(it);
-                emit pluginsChanged();
-                return true;
-            }
+    int idx = -1;
+    for (int i = 0; i < m_plugins.size(); ++i) {
+        if (m_plugins[i].id == pluginId) {
+            idx = i;
+            break;
         }
     }
+    if (idx < 0) {
+        error("Plugin not found for uninstallation: {}", pluginId.toStdString());
+        return false;
+    }
 
-    spdlog::error("Plugin not found for uninstallation: {}", pluginId.toStdString());
-    return false;
+    const QString    pluginPath = m_plugins[idx].path;
+    const PluginInfo copy       = m_plugins[idx];
+    if (copy.isEnabled) {
+        setPluginPersistence(copy, false);
+        m_plugins[idx].isEnabled = false;
+    }
+    unloadSo(pluginId);
+    if (idx < m_plugins.size() && m_plugins[idx].id == pluginId) {
+        m_plugins[idx].isLoaded = false;
+    }
+    m_pluginOpenGrants.remove(pluginId);
+
+    QDir pluginDir(pluginPath);
+    if (pluginDir.exists()) {
+        if (!pluginDir.removeRecursively()) {
+            error("Failed to remove plugin directory: {}", pluginPath.toStdString());
+            return false;
+        }
+        info("Successfully uninstalled plugin: {}", pluginId.toStdString());
+    } else {
+        warn("Plugin directory does not exist: {}", pluginPath.toStdString());
+    }
+
+    for (auto it = m_plugins.begin(); it != m_plugins.end(); ++it) {
+        if (it->id == pluginId) {
+            m_plugins.erase(it);
+            break;
+        }
+    }
+    emit pluginsChanged();
+    return true;
 }
 
 // ------------------------------------------------------------------

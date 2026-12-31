@@ -35,8 +35,8 @@ QJsonObject QmlPluginWrapper::getPluginInfo(int index) {
     obj["incompatible"]       = plugin.incompatible;
     obj["incompatibleReason"] = plugin.incompatibleReason;
 
-    // 已上锁的插件通过密码校验后，用 getPluginMainQml() 单独获取入口。
-    if (plugin.isLocked)
+    // 已上锁或不兼容的插件不直接暴露入口 URL；已上锁通过密码校验后用 getPluginMainQml() 获取。
+    if (plugin.isLocked || plugin.incompatible || plugin.mainQml.isEmpty())
         obj["mainQmlUrl"] = QString();
     else
         obj["mainQmlUrl"] = QUrl::fromLocalFile(plugin.mainQml).toString();
@@ -45,14 +45,11 @@ QJsonObject QmlPluginWrapper::getPluginInfo(int index) {
 }
 
 bool QmlPluginWrapper::setPluginEnabled(const QString& pluginId, bool enabled) {
-    bool result = m_pluginManager->togglePlugin(resolvePluginId(pluginId), enabled);
-    if (result) emit pluginListUpdated();
-    return result;
+    return m_pluginManager->togglePlugin(resolvePluginId(pluginId), enabled);
 }
 
 void QmlPluginWrapper::uninstallPlugin(const QString& pluginName) {
-    bool result = m_pluginManager->uninstallPlugin(resolvePluginId(pluginName));
-    if (result) emit pluginListUpdated();
+    m_pluginManager->uninstallPlugin(resolvePluginId(pluginName));
 }
 
 void QmlPluginWrapper::requestPluginList() {

@@ -71,6 +71,7 @@ private:
     const QString            m_defaultDir = "/userdisk/PenMods/plugins";
     QList<PluginInfo>        m_plugins;
     QMap<QString, QLibrary*> m_loadedLibraries;
+    QMap<QString, QString>   m_pendingLoadingMarkers;
     QSet<QString>            m_pluginOpenGrants;
     QQmlEngine*              m_engine   = nullptr;
     bool                     m_scanning = false;

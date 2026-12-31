@@ -1,27 +1,27 @@
-# 性能模式（YDP02X）
+# Performance mode on YDP02X
 
-在「更多设置 → 系统 → 系统微调」打开「性能模式」，开关立即生效。默认关闭，应用重启后沿用 `battery.performance_mode` 的设置（0 或 1）。亮屏时耗电和发热可能增加。
+Open **更多设置 → 系统 → 系统微调** (More settings → System → System tweaks). The **性能** (Performance) section sits directly above **内存** (Memory). Toggle **性能模式** to apply the setting immediately. It defaults to off and persists across restarts in `battery.performance_mode` (0 or 1). Keeping the screen on with this mode enabled can increase power use and heat.
 
-## 调频范围
+## Frequency limits
 
-仅在支持相应档位的 RK3326 上调整 CPU 和 GPU 的最低频率。实际频率由内核决定，最高频率、电压、调频策略和温控保持原样。
+The controller requests CPU and GPU minimum frequencies on compatible RK3326 devices. The kernel still selects the actual clocks. The controller leaves maximum frequencies, voltage, governors and thermal protection unchanged.
 
-| 状态 | CPU 下限 | GPU 下限 | 持续时间 |
+| State | CPU minimum | GPU minimum | Duration |
 | --- | ---: | ---: | --- |
-| 亮屏 | 816 MHz | 400 MHz | 无交互时 |
-| 触摸、拖动或按键 | 1200 MHz | 520 MHz | 最后一次交互后约 720 ms |
-| 扫描 | 1296 MHz | 400 MHz | 扫描优先，结束后约 350 ms 退出。若缺少结束事件，约 15 秒后退出 |
-| 熄屏、暂停或关闭 | 开启前的值 | 开启前的值 | 暂停原因解除或重新开启前 |
+| Screen on | 816 MHz | 400 MHz | Between interactions |
+| Touch, drag or key press | 1200 MHz | 520 MHz | About 720 ms after the last event |
+| Scanning | 1296 MHz | 400 MHz | Takes precedence over touch. Ends about 350 ms after scan stop or after about 15 s if the stop event is missing |
+| Screen off, paused or disabled | Original value | Original value | Until resumed or enabled again |
 
-- 芯片温度达到 61 °C 或电池温度达到 42 °C 时暂停。两者低于 55 °C、39 °C 后恢复。
-- 电量降至 12% 时暂停，回升至 16% 后恢复。内核上限低于目标档位时也会暂停。
-- 设备、权限、调频策略、频率表或温度节点不匹配时无法开启。若已有程序将任一下限设到亮屏档位或更高，开关会退回关闭。运行中发现其他程序改写下限时停止调频，只恢复仍由本功能设定的值。
+- Pause if the SoC or GPU reaches 61 °C or the battery reaches 42 °C. Resume when both chip sensors are below 55 °C and the battery is below 39 °C.
+- Pause at 12% charge or less and resume at 16%. Also pause if the kernel caps either clock below the requested minimum.
+- Reject unsupported device layouts, governors and frequency tables. If either minimum is already at or above its screen-on target, leave both alone. If another program changes a minimum later, stop and restore only values that still match the controller's last writes.
 
-## 实现和验证
+## Lifecycle and verification
 
-复用 `ScreenManager` 的输入与亮灭屏事件，以及现有的 `ocrStarted`、`ocrStopped`。启用时启动一个 BusyBox sh 子进程，父进程通过管道发送固定的档位名称。亮屏时每秒复查一次，熄屏后等待唤醒事件。管道关闭或约 3 秒收不到消息时释放频率下限。关闭后没有常驻进程或轮询，也不安装开机脚本。ZRAM 由[独立开关](ZRAM_SWAP.md)管理。
+The controller uses existing `ScreenManager` input and screen events, plus `ocrStarted` and `ocrStopped`. Enabling the mode starts one BusyBox sh process. The UI sends fixed state names over a pipe and renews the request once per second while the screen is on. The child restores the original minimums if the pipe closes or the UI misses about three seconds of heartbeats. It blocks while the screen is off and exits when disabled. No boot script is installed. [Zram swap](ZRAM_SWAP.md) has a separate switch.
 
-运行 `python3 scripts/check_performance_mode.py` 会在临时目录中模拟系统节点，并检查打包的设置页。真机验收时记录以下两个节点的原值，打开开关，分别检查静置、触摸、扫描、熄屏、唤醒和应用重启。最后关闭开关，确认两个值都已恢复。
+Run `python3 scripts/check_performance_mode.py` to exercise the worker against temporary files and check the packed settings page. On a device, record the two minimums below before enabling the mode. Check them during touch, scanning, screen off, wake and an app restart. Disable the mode and verify that both original values return.
 
 ```sh
 cat /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq

@@ -57,13 +57,15 @@ private:
     enum class SyncResult { Ok, FailedToStart, TimedOut };
 
     struct AsyncTask {
-        int      id;
-        QString  command;
-        QJSValue callback;
-        QString  stdoutBuf;
-        QString  stderrBuf;
-        QProcess* process = nullptr;
-        QTimer*   timer   = nullptr;
+        int       id;
+        QString   command;
+        QJSValue  callback;
+        QString   stdoutBuf;
+        QString   stderrBuf;
+        bool      stdoutTruncated = false;
+        bool      stderrTruncated = false;
+        QProcess* process         = nullptr;
+        QTimer*   timer           = nullptr;
     };
 
     SyncResult  runSync(QProcess& process, const QString& command);

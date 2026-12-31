@@ -11,7 +11,50 @@
 #include <QQmlContext>
 #include <QQuickView>
 
+#include <csignal>
+#include <unistd.h>
+
 namespace mod {
+
+namespace {
+
+constexpr int kMaxTaskOutputChars = 512 * 1024;
+
+class ProcessGroupProcess : public QProcess {
+public:
+    explicit ProcessGroupProcess(QObject* parent = nullptr) : QProcess(parent) {}
+
+protected:
+    void setupChildProcess() override { ::setpgid(0, 0); }
+};
+
+void killProcessGroup(QProcess* process) {
+    if (!process || process->state() == QProcess::NotRunning) return;
+    const qint64 pid = process->processId();
+    if (pid > 0 && ::kill(-static_cast<pid_t>(pid), SIGKILL) == 0) {
+        return;
+    }
+    process->kill();
+}
+
+void appendBounded(QString& buf, bool& truncated, const QByteArray& raw) {
+    if (raw.isEmpty() || truncated) return;
+    const QString chunk = QString::fromUtf8(raw);
+    const int     rem   = kMaxTaskOutputChars - buf.size();
+    if (rem <= 0) {
+        truncated = true;
+        return;
+    }
+    if (chunk.size() > rem) {
+        buf += chunk.left(rem);
+        buf += QStringLiteral("\n[...output truncated]");
+        truncated = true;
+    } else {
+        buf += chunk;
+    }
+}
+
+} // namespace
 
 ShellExecutor::ShellExecutor(QObject* parent)
     : QObject(parent), Logger("ShellExecutor") {
@@ -45,7 +88,7 @@ ShellExecutor::SyncResult ShellExecutor::runSync(QProcess& process, const QStrin
     if (m_timeoutMs > 0) {
         if (!process.waitForFinished(m_timeoutMs)) {
             warn("命令执行超时，已终止: {}", command.toStdString());
-            process.kill();
+            killProcessGroup(&process);
             process.waitForFinished(1000);
             return SyncResult::TimedOut;
         }
@@ -57,15 +100,15 @@ ShellExecutor::SyncResult ShellExecutor::runSync(QProcess& process, const QStrin
 }
 
 QString ShellExecutor::exec(const QString& command) {
-    QProcess process;
+    ProcessGroupProcess process;
     if (runSync(process, command) != SyncResult::Ok)
         return QString();
     return QString::fromUtf8(process.readAllStandardOutput()).trimmed();
 }
 
 QJsonObject ShellExecutor::execWithResult(const QString& command) {
-    QProcess   process;
-    SyncResult sr = runSync(process, command);
+    ProcessGroupProcess process;
+    SyncResult          sr = runSync(process, command);
     return buildResult(process, sr);
 }
 
@@ -108,11 +151,11 @@ int ShellExecutor::execAsync(const QString& command, QJSValue callback) {
 
     const int taskId = m_nextTaskId++;
 
-    auto* task      = new AsyncTask;
-    task->id        = taskId;
-    task->command   = command;
-    task->callback  = callback;
-    task->process   = new QProcess(this);
+    auto* task     = new AsyncTask;
+    task->id       = taskId;
+    task->command  = command;
+    task->callback = callback;
+    task->process  = new ProcessGroupProcess(this);
 
     task->process->setProgram("/bin/sh");
     task->process->setArguments({"-c", command});
@@ -131,16 +174,18 @@ int ShellExecutor::execAsync(const QString& command, QJSValue callback) {
     connect(task->process, &QProcess::readyReadStandardOutput, this, [this, taskId]() {
         auto* t = m_tasks.value(taskId);
         if (!t) return;
-        QString data = QString::fromUtf8(t->process->readAllStandardOutput());
-        t->stdoutBuf += data;
+        const QByteArray raw  = t->process->readAllStandardOutput();
+        const QString    data = QString::fromUtf8(raw);
+        appendBounded(t->stdoutBuf, t->stdoutTruncated, raw);
         emit stdoutReady(taskId, t->command, data);
     });
 
     connect(task->process, &QProcess::readyReadStandardError, this, [this, taskId]() {
         auto* t = m_tasks.value(taskId);
         if (!t) return;
-        QString data = QString::fromUtf8(t->process->readAllStandardError());
-        t->stderrBuf += data;
+        const QByteArray raw  = t->process->readAllStandardError();
+        const QString    data = QString::fromUtf8(raw);
+        appendBounded(t->stderrBuf, t->stderrTruncated, raw);
         emit stderrReady(taskId, t->command, data);
     });
 
@@ -169,7 +214,7 @@ int ShellExecutor::execAsync(const QString& command, QJSValue callback) {
         emit finished(taskId, cmd, -1);
         emit errorOccurred(taskId, cmd, "Failed to start process");
 
-        if (cb.isCallable()) {
+        if (cb.isCallable() && cb.engine()) {
             QJSValueList args;
             args << cb.engine()->toScriptValue(result);
             cb.call(args);
@@ -191,18 +236,38 @@ int ShellExecutor::execAsync(const QString& command, QJSValue callback) {
 }
 
 void ShellExecutor::finishTask(int taskId, bool timedOut) {
-    auto* t = m_tasks.value(taskId);
+    // Detach from m_tasks and disconnect signals BEFORE kill()/waitForFinished(),
+    // otherwise Qt may synchronously emit QProcess::finished and re-enter cleanup.
+    auto* t = m_tasks.take(taskId);
     if (!t) return;
+    emit activeCountChanged(m_tasks.size());
 
-    if (timedOut) {
-        warn("异步命令超时 [{}]: {}", taskId, t->command.toStdString());
-        if (t->process->state() != QProcess::NotRunning) {
-            t->process->kill();
-            t->process->waitForFinished(1000);
+    if (t->timer) {
+        t->timer->stop();
+        t->timer->deleteLater();
+        t->timer = nullptr;
+    }
+
+    int                  exitCode   = -1;
+    QProcess::ExitStatus exitStatus = QProcess::NormalExit;
+    if (t->process) {
+        t->process->disconnect();
+        if (timedOut) {
+            warn("异步命令超时 [{}]: {}", taskId, t->command.toStdString());
+            if (t->process->state() != QProcess::NotRunning) {
+                killProcessGroup(t->process);
+                t->process->waitForFinished(1000);
+            }
+        } else {
+            info("异步命令已完成 [{}]: {} (exitCode: {})",
+                 taskId, t->command.toStdString(), t->process->exitCode());
         }
-    } else {
-        info("异步命令已完成 [{}]: {} (exitCode: {})",
-             taskId, t->command.toStdString(), t->process->exitCode());
+        appendBounded(t->stdoutBuf, t->stdoutTruncated, t->process->readAllStandardOutput());
+        appendBounded(t->stderrBuf, t->stderrTruncated, t->process->readAllStandardError());
+        exitCode   = t->process->exitCode();
+        exitStatus = t->process->exitStatus();
+        t->process->deleteLater();
+        t->process = nullptr;
     }
 
     QJsonObject result;
@@ -215,23 +280,22 @@ void ShellExecutor::finishTask(int taskId, bool timedOut) {
         result["exitCode"] = -1;
         result["error"]    = "Command timed out";
     } else {
-        int exitCode = t->process->exitCode();
         result["exitCode"] = exitCode;
-        if (t->process->exitStatus() != QProcess::NormalExit)
+        if (exitStatus != QProcess::NormalExit)
             result["error"] = "Process crashed";
         else if (exitCode != 0)
             result["error"] = QString("Command failed with exit code %1").arg(exitCode);
     }
 
-    QJSValue cb  = t->callback;
-    QString  cmd = t->command;
+    QJSValue cb   = t->callback;
+    QString  cmd  = t->command;
     int      exit = result["exitCode"].toInt();
-    cleanupTask(taskId);
+    delete t;
 
     emit finished(taskId, cmd, exit);
     if (timedOut) emit errorOccurred(taskId, cmd, "Command timed out");
 
-    if (cb.isCallable()) {
+    if (cb.isCallable() && cb.engine()) {
         QJSValueList args;
         args << cb.engine()->toScriptValue(result);
         cb.call(args);
@@ -250,7 +314,7 @@ void ShellExecutor::cleanupTask(int taskId) {
     if (t->process) {
         t->process->disconnect();
         if (t->process->state() != QProcess::NotRunning) {
-            t->process->kill();
+            killProcessGroup(t->process);
             t->process->waitForFinished(1000);
         }
         t->process->deleteLater();
@@ -316,5 +380,3 @@ int ShellExecutor::activeCount() const {
 }
 
 } // namespace mod
-
-static auto& s_ensureShellInit = mod::ShellExecutor::getInstance();

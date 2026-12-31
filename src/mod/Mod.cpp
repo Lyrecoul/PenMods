@@ -10,6 +10,7 @@
 
 #include "mod/Config.h"
 #include "plugin/PluginSDK.h"
+#include "shell/ShellExecutor.h"
 #include "wallpaper/WallpaperManager.h"
 
 #include "base/YPointer.h"
@@ -464,6 +465,9 @@ __attribute__((constructor)) static void BeforeMain() {
 
     // capture
     INSTANCE(capture::CameraCapture)
+
+    // shell
+    INSTANCE(ShellExecutor)
 
 #undef INSTANCE
 }

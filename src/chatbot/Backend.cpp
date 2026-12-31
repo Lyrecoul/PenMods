@@ -2162,7 +2162,7 @@ void ChatBot::dispatchToolCalls(const QString& toolCallsJson) {
         getShellToolEnabled(),
         shellPolicyConfig(),
     };
-    m_toolCoordinator.dispatchToolCalls(toolCallsJson, dispatchCtx, getShellMode());
+    m_toolCoordinator.dispatchToolCalls(this, toolCallsJson, dispatchCtx, getShellMode());
 }
 
 void ChatBot::executeWebSearch(const QString& toolCallId, const QString& query) {

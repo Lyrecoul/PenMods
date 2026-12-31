@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TEST_CPP = r"""
 #include "chatbot/ToolCoordinator.h"
 
+#include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <cassert>
@@ -123,12 +124,12 @@ void testDispatchAndBatch() {
     ctx.shellPolicy.mode    = mod::shell::ToolMode::Confirm;
 
     // Invalid JSON
-    h.coord.dispatchToolCalls("{bad", ctx, "confirm");
+    h.coord.dispatchToolCalls(nullptr, "{bad", ctx, "confirm");
     assert(!h.lastError.isEmpty());
     h.lastError.clear();
 
     // Empty array
-    h.coord.dispatchToolCalls("[]", ctx, "confirm");
+    h.coord.dispatchToolCalls(nullptr, "[]", ctx, "confirm");
     assert(!h.lastError.isEmpty());
     h.lastError.clear();
 
@@ -138,7 +139,7 @@ void testDispatchAndBatch() {
         {"id":"dup","type":"function","function":{"name":"shell_exec","arguments":"{\"command\":\"ls\"}"}},
         {"id":"s2","type":"function","function":{"name":"shell_exec","arguments":"{\"command\":\"ls\"}"}}
     ])";
-    h.coord.dispatchToolCalls(callsJson, ctx, "confirm");
+    h.coord.dispatchToolCalls(nullptr, callsJson, ctx, "confirm");
     assert(h.searches.size() == 1 && h.searches[0] == "dup:cat");
     assert(h.shellRejects.size() == 1 && h.shellRejects[0] == "m1_invalid_1");
     assert(h.confirms.size() == 1 && h.confirms[0] == "s2:ls");
@@ -152,21 +153,25 @@ void testDispatchAndBatch() {
     h.coord.tryFlushBatch();
     assert(h.batchFlushed == 1 && h.followUpCount == 1 && h.committed.size() == 3);
 
-    // Shell reject + resolvePending
+    // Shell reject + automatic scheduled flush via context
+    QObject timerCtx;
     ctx.toolsEnabled = false;
     h.coord.dispatchToolCalls(
+        &timerCtx,
         R"([{"id":"r1","type":"function","function":{"name":"shell_exec","arguments":"{\"command\":\"ls\"}"}}])",
         ctx,
         "confirm"
     );
     assert(h.shellRejects.size() == 2 && h.shellRejects[1] == "r1");
-    h.coord.tryFlushBatch();
-    assert(h.batchFlushed == 2);
+    assert(h.coord.hasBatch());
+    QCoreApplication::processEvents();
+    assert(h.batchFlushed == 2 && !h.coord.hasBatch());
 
     // ShellAutoEnqueue
     ctx.toolsEnabled     = true;
     ctx.shellPolicy.mode = mod::shell::ToolMode::Full;
     h.coord.dispatchToolCalls(
+        nullptr,
         R"([{"id":"a1","type":"function","function":{"name":"shell_exec","arguments":"{\"command\":\"ls\"}"}}])",
         ctx,
         "full"
@@ -178,7 +183,8 @@ void testDispatchAndBatch() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
     testCollectAndServerTools();
     testDispatchAndBatch();
     std::cout << "PASS: ToolCoordinator state publishing, server tool redaction, dispatch and batch flush verified\n";

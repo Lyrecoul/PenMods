@@ -184,6 +184,7 @@ void ToolCoordinator::updateServerTool(const QJsonObject& item, const QString& s
 }
 
 void ToolCoordinator::dispatchToolCalls(
+    QObject*                       context,
     const QString&                 toolCallsJson,
     const ToolCallDispatchContext& dispatchCtx,
     const QString&                 shellModeName
@@ -237,7 +238,7 @@ void ToolCoordinator::dispatchToolCalls(
                 );
             }
             updateTool(decision.id, QStringLiteral("error"), decision.failure, decision.failure);
-            submitResultBatched(nullptr, decision.id, decision.failure);
+            submitResultBatched(context, decision.id, decision.failure);
             if (decision.isShell && m_callbacks.onShellCommandFinished) {
                 m_callbacks.onShellCommandFinished(decision.id, false, decision.failure, decision.rawArguments);
             }

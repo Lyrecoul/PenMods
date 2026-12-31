@@ -93,6 +93,7 @@ public:
     void updateServerTool(const QJsonObject& item, const QString& status);
 
     void dispatchToolCalls(
+        QObject*                       context,
         const QString&                 toolCallsJson,
         const ToolCallDispatchContext& dispatchCtx,
         const QString&                 shellModeName

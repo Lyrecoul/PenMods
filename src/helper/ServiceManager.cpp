@@ -9,11 +9,36 @@
 #include "common/Event.h"
 #include "common/Utils.h"
 
+#include <QDir>
 #include <QFile>
+#include <QProcess>
 #include <QQmlContext>
 #include <QRandomGenerator>
+#include <QSaveFile>
+#include <QTimer>
+
+#include <fcntl.h>
+#include <sys/mount.h>
+#include <unistd.h>
 
 namespace mod {
+
+namespace {
+
+bool isProcessRunningByComm(const QByteArray& name) {
+    QDir proc(QStringLiteral("/proc"));
+    for (const auto& entry : proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        bool ok = false;
+        entry.toInt(&ok);
+        if (!ok) continue;
+        QFile comm(QStringLiteral("/proc/%1/comm").arg(entry));
+        if (!comm.open(QIODevice::ReadOnly)) continue;
+        if (comm.readAll().trimmed() == name) return true;
+    }
+    return false;
+}
+
+} // namespace
 
 ServiceManager::ServiceManager() {
 
@@ -45,7 +70,7 @@ bool ServiceManager::getAdbStatus() const {
     return readFileNoLast("/tmp/.usb_config").find("usb_adb_en") != std::string::npos;
 }
 
-bool ServiceManager::getSshStatus() const { return exec("ps | grep ssh").find("sshd") != std::string::npos; }
+bool ServiceManager::getSshStatus() const { return isProcessRunningByComm(QByteArrayLiteral("sshd")); }
 
 bool ServiceManager::startAdb(bool dontShowToast) {
     PEN_CALL(uint64, "adb_onoff", char)(1);
@@ -65,19 +90,21 @@ bool ServiceManager::stopAdb(bool dontShowToast) {
 }
 
 bool ServiceManager::startSsh(bool dontShowToast) {
-    exec("sshd_sevice start");
+    QProcess::startDetached(QStringLiteral("sshd_sevice"), {QStringLiteral("start")});
     if (!dontShowToast) {
         showToast("SSH服务已启用");
     }
+    QTimer::singleShot(300, this, &ServiceManager::sshStatusChanged);
     emit sshStatusChanged();
     return true;
 }
 
 bool ServiceManager::stopSsh(bool dontShowToast) {
-    exec("sshd_sevice stop");
+    QProcess::startDetached(QStringLiteral("sshd_sevice"), {QStringLiteral("stop")});
     if (!dontShowToast) {
         showToast("SSH服务已停用");
     }
+    QTimer::singleShot(300, this, &ServiceManager::sshStatusChanged);
     emit sshStatusChanged();
     return true;
 }
@@ -120,23 +147,25 @@ void ServiceManager::setSshAutoRun(bool val) {
 
 bool ServiceManager::setSshRootPasswd(const QString& val) {
     try {
-        QFile shadow("/etc/shadow");
+        QFile shadow(QStringLiteral("/etc/shadow"));
         if (!shadow.open(QIODevice::ReadOnly | QIODevice::Text)) {
             showToast("无法打开影子文件", "#E9900C");
             return false;
         }
-        QString tmp;
-        bool    isModified = false;
+        const QFile::Permissions origPerms = shadow.permissions();
+        QString                  tmp;
+        bool                     isModified = false;
         while (!shadow.atEnd()) {
-            auto line = QString(shadow.readLine());
+            auto line = QString::fromUtf8(shadow.readLine());
             auto data = line.split(':');
             if (data.length() < 2 || data[0] != "root" || isModified) {
                 tmp.append(line);
             } else {
-                auto  salt = _getRandomString(6);
-                char* crypted =
-                    crypt(val.toLocal8Bit().data(), QString("$1$%1$").arg(QString::fromStdString(salt)).toUtf8());
-                if (crypted[0] == '*') {
+                const auto       salt      = _getRandomString(6);
+                const QByteArray passBytes = val.toLocal8Bit();
+                const QByteArray saltBytes = QStringLiteral("$1$%1$").arg(QString::fromStdString(salt)).toUtf8();
+                char*            crypted   = crypt(passBytes.constData(), saltBytes.constData());
+                if (!crypted || crypted[0] == '*') {
                     showToast("无法加密密码", "#E9900C");
                     return false;
                 }
@@ -146,25 +175,41 @@ bool ServiceManager::setSshRootPasswd(const QString& val) {
             }
         }
         shadow.close();
-        if (isModified) {
-            if (!shadow.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                showToast("无法打开影子文件", "#E9900C");
+        if (!isModified) {
+            showToast("Root账户找不到", "#E9900C");
+            return false;
+        }
+
+        const QByteArray payload = tmp.toUtf8();
+        auto             writeShadow = [&]() -> bool {
+            QSaveFile out(QStringLiteral("/etc/shadow"));
+            if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+            out.setPermissions(origPerms);
+            if (out.write(payload) != payload.size()) {
+                out.cancelWriting();
                 return false;
             }
-            shadow.write(tmp.toUtf8());
-            shadow.close();
-            showToast("密码重设成功");
-            return true;
+            return out.commit();
+        };
+        if (!writeShadow()) {
+            ::mount(nullptr, "/", nullptr, MS_REMOUNT, nullptr);
+            if (!writeShadow()) {
+                showToast("无法写入影子文件", "#E9900C");
+                return false;
+            }
         }
-        showToast("Root账户找不到", "#E9900C");
-        return false;
+        showToast("密码重设成功");
+        return true;
     } catch (...) {
         showToast("未知错误", "#E9900C");
         return false;
     }
 }
 
-void ServiceManager::_passAdbVerification() { exec("touch /tmp/.adb_auth_verified"); }
+void ServiceManager::_passAdbVerification() {
+    const int fd = ::open("/tmp/.adb_auth_verified", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0) ::close(fd);
+}
 
 std::string ServiceManager::_getRandomString(uint32 length) {
     auto*       generator = QRandomGenerator::global();

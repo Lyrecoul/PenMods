@@ -203,7 +203,9 @@ function scanBreakPoints(latex) {
 
         if (depth === 0 && leftRight === 0 && envDepth === 0
                 && (ch === '=' || ch === '+' || ch === '-' || ch === ',' || ch === ';')) {
-            const prev = latex.slice(0, i).replace(/\s+$/, '').slice(-1);
+            let p = i - 1;
+            while (p >= 0 && /\s/.test(latex[p])) p--;
+            const prev = p >= 0 ? latex[p] : '';
             // 一元 +/- 只在"左操作数还没出现"时成立：行首、运算符、开启类括号。
             // 闭括号 }、)、] 不属于开启类 —— 它们后面的 +/- 一定是二元运算符；把它们算进去会让
             // \frac{a}{b}+\frac{c}{d}、x_{1}+x_{2}、f(x)+g(y)、\text{A}+\text{B} 这类式子一个断点都没有。
@@ -674,6 +676,13 @@ function createTexEngine(options) {
         // latex、display 以及本请求的容器宽度/颜色/字体状态），所以按两者记忆即可，
         // 输出与逐次转换字节一致，只是少算几遍。
         const svgMemo = new Map();
+        const finalizeSvg = (rawSvg) => {
+            if (!rawSvg) return rawSvg;
+            let out = rawSvg.replace(/scale\(0\.707\)/g, 'scale(' + scriptScale + ')')
+                .replaceAll('currentColor', color);
+            if (cjkFamily && out.includes('<text')) out = applyCjkFamily(out, cjkFamily);
+            return out;
+        };
         const renderSvg = (latexText, isDisplay) => {
             const memoKey = (isDisplay ? 'D' : 'I') + '\u0000' + latexText;
             const memoized = svgMemo.get(memoKey);
@@ -684,14 +693,7 @@ function createTexEngine(options) {
                 ex: REF_EM / 2,
                 containerWidth: sw
             });
-            let out = adaptor.outerHTML(adaptor.firstChild(containerNode));
-            // 减小上标/下标字号，在小屏幕上提升可读性
-            out = out.replace(/scale\(0\.707\)/g, 'scale(' + scriptScale + ')')
-                .replaceAll('currentColor', color);
-            // 只有显式字体文件才改写 <text> 的 font-family（指到该字体的真实 family）。
-            // 系统字体模式下保持 MathJax 原样：font-family="serif" 由 fontconfig 解析，
-            // 缺字时 resvg 还会逐字回退到装得下的中文字体（真机上实测正常）。
-            if (cjkFamily) out = applyCjkFamily(out, cjkFamily);
+            const out = adaptor.outerHTML(adaptor.firstChild(containerNode));
             if (svgMemo.size < 512) svgMemo.set(memoKey, out);
             return out;
         };
@@ -701,7 +703,16 @@ function createTexEngine(options) {
             return { w: size.w_ex * REF_EM / 2, h: size.h_ex * REF_EM / 2 };
         };
 
-        return wrapLatex(latex, display, maxW, maxLines, renderSvg, svgSize);
+        const result = wrapLatex(latex, display, maxW, maxLines, renderSvg, svgSize);
+        if (result.lines) {
+            result.lines = result.lines.map((entry) => ({
+                ...entry,
+                svg: finalizeSvg(entry.svg)
+            }));
+        } else {
+            result.single = finalizeSvg(result.single);
+        }
+        return result;
     }
 
     return { wrap: wrap };

@@ -210,6 +210,15 @@ ChatBot::ChatBot()
             &ChatBot::finishSessionSaves,
             Qt::UniqueConnection
         );
+        if (m_mathRuntime) {
+            connect(
+                QCoreApplication::instance(),
+                &QCoreApplication::aboutToQuit,
+                m_mathRuntime,
+                &MathServerRuntime::stop,
+                Qt::UniqueConnection
+            );
+        }
     });
     info("ChatBot 初始化完成");
 

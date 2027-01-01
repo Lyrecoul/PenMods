@@ -206,7 +206,7 @@ class TexPool {
                 job.timer = null;
                 job.reject(err);
                 this._retire(slot, err, false);
-                return;
+                continue;
             }
         }
     }
@@ -216,6 +216,11 @@ class TexPool {
             if (this.closed || this.blocked) {
                 const err = new Error('MathJax worker 池不可用');
                 err.poolUnavailable = true;
+                reject(err);
+                return;
+            }
+            if (this.queue.length >= 64) {
+                const err = new Error('MathJax worker 队列已满');
                 reject(err);
                 return;
             }

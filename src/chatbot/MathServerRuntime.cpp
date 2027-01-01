@@ -92,7 +92,10 @@ MathServerRuntime::~MathServerRuntime() {
     mTransition.stop();
     if (mProcess) {
         disconnect(mProcess, nullptr, this, nullptr);
-        mProcess->kill();
+        if (mProcess->state() != QProcess::NotRunning) {
+            mProcess->kill();
+            mProcess->waitForFinished(1000);
+        }
         delete mProcess.data();
     }
 }
@@ -279,7 +282,7 @@ void MathServerRuntime::drive() {
     mRetiring.clear();
     mRetiredPaths.clear();
     QTcpServer portProbe;
-    if (!portProbe.listen(QHostAddress::Any, mPort)) {
+    if (!portProbe.listen(QHostAddress::LocalHost, mPort)) {
         error("公式服务端口已被其他程序占用；未终止无关进程");
         return;
     }

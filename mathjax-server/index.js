@@ -431,16 +431,14 @@ const TEX_WORKERS = isNaN(texWorkersEnv) ? 2 : Math.max(0, Math.min(4, texWorker
 // 这里改成只给"光栅化"这一步设上限，MathJax 转换仍在主线程（很快且做过去重）。
 // 上限默认 3：设备只有 4 个 A35 核、内存也紧，留一个核给主线程和 UI 服务。
 const RENDER_CONCURRENCY = Math.max(1, Math.min(4, parseInt(process.env.RENDER_CONCURRENCY || '', 10) || 3));
-const renderSlots = new Mutex(); // 只用来串行化"拿槽位"这件瞬时操作
 class Semaphore {
     constructor(count) { this._free = count; this._waiters = []; }
-    async acquire() {
-        await renderSlots.acquire();
-        const available = this._free > 0;
-        if (available) this._free--;
-        const waiter = available ? null : new Promise(resolve => this._waiters.push(resolve));
-        renderSlots.release();
-        if (waiter) await waiter;
+    acquire() {
+        if (this._free > 0) {
+            this._free--;
+            return Promise.resolve();
+        }
+        return new Promise(resolve => this._waiters.push(resolve));
     }
     release() {
         const next = this._waiters.shift();
@@ -449,7 +447,7 @@ class Semaphore {
     }
 }
 const renderSemaphore = new Semaphore(RENDER_CONCURRENCY);
-const renderQueue = new Set();
+const inFlightRenders = new Map();
 
 /// 在该请求的 worker 线程上把一张 SVG 光栅化成 PNG。返回 null 表示并发已满、调用方应改用同步路径。
 async function rasterizeAsync(svgText, options) {
@@ -573,7 +571,13 @@ async function main() {
     };
     const computeWrapped = (request) => {
         if (texPool && !texPool.unavailable()) {
-            return texPool.render(request).catch((err) => {
+            return texPool.render(request).then((res) => {
+                // Once worker pool serves requests cleanly again, drop fallback heap.
+                if (localEngine && texPool.readyCount() > 0) {
+                    localEngine = null;
+                }
+                return res;
+            }).catch((err) => {
                 if (err.texError) throw err;
                 log(`MathJax worker 渲染失败，回退主线程：${err.message}`);
                 return getLocalEngine().wrap(request);
@@ -629,13 +633,15 @@ async function main() {
             return res.status(429).json({ error: '请求过于频繁，请稍后再试' });
         }
 
+        const body = (req.body && typeof req.body === 'object') ? req.body : {};
         const {
             latex,
             display = true,
-            color = '#FFFFFF',
             screenWidth = SCREEN_WIDTH,
             screenHeight = SCREEN_HEIGHT
-        } = req.body;
+        } = body;
+        const rawColor = typeof body.color === 'string' ? body.color.trim() : '#FFFFFF';
+        const color = /^#[0-9a-fA-F]{3,8}$/.test(rawColor) ? rawColor : '#FFFFFF';
 
         if (!latex || typeof latex !== 'string') {
             return res.status(400).json({ error: "缺少必需字段：'latex'" });
@@ -647,8 +653,10 @@ async function main() {
             });
         }
 
-        const sw = Math.max(Math.round(screenWidth), MIN_PNG_DIM);
-        const sh = Math.max(Math.round(screenHeight), MIN_PNG_DIM);
+        const numW = Number(screenWidth);
+        const numH = Number(screenHeight);
+        const sw = Math.max(Math.round(Number.isFinite(numW) ? numW : SCREEN_WIDTH), MIN_PNG_DIM);
+        const sh = Math.max(Math.round(Number.isFinite(numH) ? numH : SCREEN_HEIGHT), MIN_PNG_DIM);
 
         // 完全相同的一次渲染（同式子/同宽度/同颜色/同字体状态）直接复用上次的响应体。
         const cacheKey = renderCacheKey(latex, display, sw, sh, color);
@@ -659,107 +667,110 @@ async function main() {
         }
 
         try {
-            const maxW = Math.min(sw - 20, MAX_RENDER_WIDTH);
-
-            // MathJax 转换（含长公式换行与尺寸度量）交给 worker 线程池；缓存命中上面已经返回。
-            // 返回的 wrapped 里只有 SVG 字符串与尺寸，光栅化仍在下面主线程的异步池里做。
-            // 光栅化是整条链路里最贵的一段（见 RENDER_CONCURRENCY 的注释）：走 renderAsync，
-            // 让它在 napi 的 worker 线程上跑，主线程只负责调度与响应。
-            // 输出与同步的 new Resvg().render() 完全一致（同一个 Rust 实现，同一套参数）；
-            // 尺寸规则（fitTo / maxW）没有改动。
-            const rasterize = async (svg, size) => {
-                const fitTo = size && size.w > 0
-                    ? { mode: 'width', value: Math.max(1, Math.round(Math.min(size.w, maxW))) }
-                    : calcFitTo(svg, sw, sh);
-                const options = { fitTo, font: resvgFontOptions() };
-                let pngData;
-                if (renderAsync) {
-                    await renderSemaphore.acquire();
-                    try {
-                        pngData = await renderAsync(svg, options);
-                    } finally {
-                        renderSemaphore.release();
+            let pending = inFlightRenders.get(cacheKey);
+            if (!pending) {
+                const maxW = Math.min(sw - 20, MAX_RENDER_WIDTH);
+                const rasterize = async (svg, size) => {
+                    const fitTo = size && size.w > 0
+                        ? { mode: 'width', value: Math.max(1, Math.round(Math.min(size.w, maxW))) }
+                        : calcFitTo(svg, sw, sh);
+                    const needsFonts = svg.includes('<text');
+                    const options = {
+                        fitTo,
+                        font: needsFonts ? resvgFontOptions() : { fontFiles: [], loadSystemFonts: false }
+                    };
+                    let pngData;
+                    if (renderAsync) {
+                        await renderSemaphore.acquire();
+                        try {
+                            pngData = await renderAsync(svg, options);
+                        } finally {
+                            renderSemaphore.release();
+                        }
+                    } else {
+                        pngData = new Resvg(svg, options).render();
                     }
-                } else {
-                    pngData = new Resvg(svg, options).render();
-                }
-                return {
-                    data: pngData.asPng().toString('base64'),
-                    width: pngData.width,
-                    height: pngData.height
+                    return {
+                        data: pngData.asPng().toString('base64'),
+                        width: pngData.width,
+                        height: pngData.height
+                    };
                 };
-            };
 
-            const wrapped = await computeWrapped({
-                latex: latex,
-                display: display,
-                sw: sw,
-                maxW: maxW,
-                maxLines: MAX_WRAP_LINES,
-                color: color
-            });
-            const naturalWidth = wrapped.size ? Math.round(wrapped.size.w) : null;
-            const naturalHeight = wrapped.size ? Math.round(wrapped.size.h) : null;
+                pending = (async () => {
+                    const wrapped = await computeWrapped({
+                        latex: latex,
+                        display: display,
+                        sw: sw,
+                        maxW: maxW,
+                        maxLines: MAX_WRAP_LINES,
+                        color: color
+                    });
+                    const naturalWidth = wrapped.size ? Math.round(wrapped.size.w) : null;
+                    const naturalHeight = wrapped.size ? Math.round(wrapped.size.h) : null;
 
-            // 每个响应都带上字体状态，客户端/日志能直接看出这一屏的中文是不是真能显示
-            // （客户端只读 cjkFont/cjkFontFamily，来源只在 /health 里报）
-            const cjkFields = {
-                cjkFont: fontState.status === 'file' || fontState.status === 'system',
-                cjkFontFamily: fontState.family
-            };
+                    const cjkFields = {
+                        cjkFont: fontState.status === 'file' || fontState.status === 'system',
+                        cjkFontFamily: fontState.family
+                    };
 
-            if (!wrapped.lines) {
-                const png = await rasterize(wrapped.single, wrapped.size);
-                log(`渲染：${png.width}×${png.height}  latex="${latex.slice(0, 30)}" (${clientIp})`);
-                return res.status(200).json(renderCachePut(cacheKey, {
-                    data: png.data,
-                    width: png.width,
-                    height: png.height,
-                    naturalWidth,
-                    naturalHeight,
-                    renderer: RENDERER_VERSION,
-                    parallel: renderAsync ? RENDER_CONCURRENCY : 1,
-                    ...cjkFields
-                }));
-            }
+                    if (!wrapped.lines) {
+                        const png = await rasterize(wrapped.single, wrapped.size);
+                        log(`渲染：${png.width}×${png.height}  latex="${latex.slice(0, 30)}" (${clientIp})`);
+                        return renderCachePut(cacheKey, {
+                            data: png.data,
+                            width: png.width,
+                            height: png.height,
+                            naturalWidth,
+                            naturalHeight,
+                            renderer: RENDERER_VERSION,
+                            parallel: renderAsync ? RENDER_CONCURRENCY : 1,
+                            ...cjkFields
+                        });
+                    }
 
-            // 多行按顺序渲染：一行占一个并发槽，避免一个长公式把设备上所有槽位全占满。
-            // 行与行之间只有 await，主线程仍然可以处理别的请求。
-            const lines = [];
-            for (const line of wrapped.lines) {
-                const png = await rasterize(line.svg, line.size);
-                lines.push({
-                    data: png.data,
-                    width: png.width,
-                    height: png.height,
-                    naturalWidth: line.size ? Math.round(line.size.w) : null,
-                    latex: line.latex
+                    const lines = [];
+                    for (const line of wrapped.lines) {
+                        const png = await rasterize(line.svg, line.size);
+                        lines.push({
+                            data: png.data,
+                            width: png.width,
+                            height: png.height,
+                            naturalWidth: line.size ? Math.round(line.size.w) : null,
+                            latex: line.latex
+                        });
+                    }
+                    const width = lines.reduce((max, line) => Math.max(max, line.width), 0);
+                    const height = lines.reduce((sum, line) => sum + line.height, 0) + (lines.length - 1) * LINE_GAP;
+                    log(`换行渲染：${lines.length} 行 ${width}×${height}  latex="${latex.slice(0, 30)}" (${clientIp})`);
+                    return renderCachePut(cacheKey, {
+                        data: lines[0].data,
+                        width,
+                        height,
+                        lines,
+                        gap: LINE_GAP,
+                        naturalWidth,
+                        naturalHeight,
+                        renderer: RENDERER_VERSION,
+                        parallel: renderAsync ? RENDER_CONCURRENCY : 1,
+                        ...cjkFields
+                    });
+                })();
+                inFlightRenders.set(cacheKey, pending);
+                pending.finally(() => {
+                    if (inFlightRenders.get(cacheKey) === pending) inFlightRenders.delete(cacheKey);
                 });
             }
-            const width = lines.reduce((max, line) => Math.max(max, line.width), 0);
-            const height = lines.reduce((sum, line) => sum + line.height, 0) + (lines.length - 1) * LINE_GAP;
-            log(`换行渲染：${lines.length} 行 ${width}×${height}  latex="${latex.slice(0, 30)}" (${clientIp})`);
-            return res.status(200).json(renderCachePut(cacheKey, {
-                // data 保留首行，旧版客户端至少能显示一行
-                data: lines[0].data,
-                width,
-                height,
-                lines,
-                gap: LINE_GAP,
-                naturalWidth,
-                naturalHeight,
-                renderer: RENDERER_VERSION,
-                parallel: renderAsync ? RENDER_CONCURRENCY : 1,
-                ...cjkFields
-            }));
+            const payload = await pending;
+            return res.status(200).json(payload);
         } catch (error) {
             console.error(`渲染失败 (${clientIp})：`, error.message);
             res.status(500).json({ error: '渲染失败', details: error.message });
         }
     });
 
-    server.instance = app.listen(port, () => {
-        console.log(`MathJax 服务已启动：http://localhost:${port}`);
+    server.instance = app.listen(port, '127.0.0.1', () => {
+        console.log(`MathJax 服务已启动：http://127.0.0.1:${port}`);
         console.log(`  屏幕尺寸: ${SCREEN_WIDTH}×${SCREEN_HEIGHT}`);
         // 高度不设上限：长式子竖排后本就该超过一屏，由客户端滚动查看；只有宽度受 MAX_RENDER_WIDTH 限制。
         // calcFitTo 的高度分支只在拿不到 ex 尺寸的兜底路径里生效。

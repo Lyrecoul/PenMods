@@ -38,6 +38,8 @@ class VpuUnlock : public QObject, public Singleton<VpuUnlock>, private Logger {
     Q_PROPERTY(bool supported READ supported NOTIFY stateChanged)
 
 public:
+    ~VpuUnlock() override;
+
     /// 运行中的设备树里 VPU 节点是否已启用
     [[nodiscard]] bool enabled() const;
 
@@ -53,7 +55,6 @@ signals:
 private:
     friend Singleton<VpuUnlock>;
     explicit VpuUnlock();
-    ~VpuUnlock() override;
 
     /// 当前 slot 的 boot 分区设备节点
     [[nodiscard]] QString bootPartition() const;

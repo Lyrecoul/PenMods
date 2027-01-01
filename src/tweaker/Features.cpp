@@ -9,7 +9,7 @@
 #include "base/YEnum.h"
 
 #define FEATURE_ENABLE(fea)  (supportFeatures |= 1UL << ((fea) & 0x3F))
-#define FEATURE_DISABLE(fea) (supportFeatures |= 0UL << ((fea) & 0x3F))
+#define FEATURE_DISABLE(fea) (supportFeatures &= ~(1UL << ((fea) & 0x3F)))
 #define FEATURE_HAS(fea)     (((1UL << (fea & 0x3F)) & supportFeatures.to_ulong()) != 0)
 
 PEN_HOOK(void, _ZN2FT11InitFeatureEv) {
@@ -19,7 +19,11 @@ PEN_HOOK(void, _ZN2FT11InitFeatureEv) {
         return;
     }
 
-    auto& supportFeatures = *static_cast<std::bitset<60>*>(PEN_SYM("_ZN2FT17s_supportFeaturesE"));
+    auto* featuresPtr = static_cast<std::bitset<60>*>(PEN_SYM("_ZN2FT17s_supportFeaturesE"));
+    if (!featuresPtr) {
+        return;
+    }
+    auto& supportFeatures = *featuresPtr;
 
     FEATURE_ENABLE(DictPenFeature::OXFORD);
     FEATURE_ENABLE(DictPenFeature::WEBSTER);

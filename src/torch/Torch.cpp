@@ -9,10 +9,13 @@
 #include "common/Event.h"
 #include "common/Utils.h"
 
+#include <QFile>
 #include <QQmlContext>
 
+#ifndef LED_DEFAULT_GPIO_ID
 #if PL_BUILD_YDP02X
-constexpr auto LED_DEFAULT_GPIO_ID = 15;
+#define LED_DEFAULT_GPIO_ID 15
+#endif
 #endif
 
 namespace mod {
@@ -23,21 +26,29 @@ Torch::Torch() {
     });
 }
 
-bool Torch::getStatus() { return exec(QString("cat /sys/class/gpio/gpio%1/value").arg(LED_DEFAULT_GPIO_ID)) == "1"; }
+bool Torch::getStatus() {
+#ifdef LED_DEFAULT_GPIO_ID
+    QFile gpio(QStringLiteral("/sys/class/gpio/gpio%1/value").arg(LED_DEFAULT_GPIO_ID));
+    if (!gpio.open(QIODevice::ReadOnly)) return false;
+    return gpio.read(8).trimmed() == "1";
+#else
+    return false;
+#endif
+}
 
 void Torch::setStatus(bool stat) {
+#ifdef LED_DEFAULT_GPIO_ID
     if (getStatus() != stat) {
-        if (stat) {
-#if PL_BUILD_YDP02X
-            PEN_CALL(void*, "led_on", uint32)(LED_DEFAULT_GPIO_ID);
-#endif
-        } else {
-#if PL_BUILD_YDP02X
-            PEN_CALL(void*, "led_off", uint32)(LED_DEFAULT_GPIO_ID);
-#endif
+        auto fn = reinterpret_cast<void* (*)(uint32)>(PEN_SYM(stat ? "led_on" : "led_off"));
+        if (!fn) {
+            return;
         }
+        fn(LED_DEFAULT_GPIO_ID);
         emit statusChanged();
     }
+#else
+    Q_UNUSED(stat);
+#endif
 }
 
 } // namespace mod

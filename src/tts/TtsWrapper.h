@@ -48,17 +48,23 @@ signals:
     // 通知 QML 层 TTS 播放结束
     void speakFinished();
 
+private slots:
+    void onSoundEnd(unsigned int playId);
+
 private:
     void* soundCenter();
 
-    using PlayFn      = void(*)(void*, const QString&, const QString&, const QString&, int);
-    using StopFn      = void(*)(void*);
-    using IsPlayingFn = bool(*)(void*);
+    using PlayFn          = void(*)(void*, const QString&, const QString&, const QString&, int);
+    using StopFn          = void(*)(void*);
+    using IsPlayingFn     = bool(*)(void*);
+    using CurrentPlayIdFn = unsigned int(*)(void*);
 
-    void*       m_soundCenter  = nullptr;
-    PlayFn      m_playFn       = nullptr;
-    StopFn      m_stopFn       = nullptr;
-    IsPlayingFn m_isPlayingFn  = nullptr;
+    void*           m_soundCenter     = nullptr;
+    PlayFn          m_playFn          = nullptr;
+    StopFn          m_stopFn          = nullptr;
+    IsPlayingFn     m_isPlayingFn     = nullptr;
+    CurrentPlayIdFn m_currentPlayIdFn = nullptr;
+    unsigned int    m_playId          = 0;
 
     friend class Singleton<TtsWrapper>;
 };

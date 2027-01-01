@@ -45,10 +45,12 @@ void* TtsWrapper::soundCenter() {
         PEN_SYM("_ZN12YSoundCenter4stopEv"));
     m_isPlayingFn = reinterpret_cast<IsPlayingFn>(
         PEN_SYM("_ZN12YSoundCenter9isPlayingEv"));
+    m_currentPlayIdFn = reinterpret_cast<CurrentPlayIdFn>(
+        PEN_SYM("_ZNK12YSoundCenter13currentPlayIdEv"));
 
-    // 把 YSoundCenter::soundEnd() 转发为 speakFinished()
-    connect(reinterpret_cast<QObject*>(m_soundCenter), SIGNAL(soundEnd()),
-            this, SIGNAL(speakFinished()));
+    // 匹配宿主真实信号签名 YSoundCenter::soundEnd(unsigned int)。
+    connect(reinterpret_cast<QObject*>(m_soundCenter), SIGNAL(soundEnd(unsigned int)),
+            this, SLOT(onSoundEnd(unsigned int)));
 
     info("YSoundCenter 实例已缓存，speakFinished 信号已连接。");
     return m_soundCenter;
@@ -72,7 +74,15 @@ void TtsWrapper::speak(const QString& word, const QString& lang, const QString& 
           word.toStdString(), lang.toStdString(), phonetic.toStdString(), type);
 
     m_playFn(sc, word, lang, phonetic, type);
-    info("TTS 已朗读: {}", word.toStdString());
+    m_playId = m_currentPlayIdFn ? m_currentPlayIdFn(sc) : 0;
+    info("TTS 已朗读: {} (playId={})", word.toStdString(), m_playId);
+}
+
+void TtsWrapper::onSoundEnd(unsigned int playId) {
+    if (m_playId == 0 || playId == m_playId) {
+        m_playId = 0;
+        emit speakFinished();
+    }
 }
 
 void TtsWrapper::speakEnglish(const QString& word) {
@@ -94,6 +104,7 @@ void TtsWrapper::speakKorean(const QString& word) {
 void TtsWrapper::stop() {
     void* sc = soundCenter();
     if (!sc || !m_stopFn) return;
+    m_playId = 0;
     m_stopFn(sc);
     info("TTS 已停止");
 }
@@ -105,7 +116,3 @@ bool TtsWrapper::isPlaying() {
 }
 
 } // namespace mod
-
-// ========== 静态初始化：确保 TtsWrapper 实例在 UI 初始化前被创建 ==========
-// 不依赖任何外部代码主动调用 getInstance()
-static auto& s_ensureTtsInit = mod::TtsWrapper::getInstance();

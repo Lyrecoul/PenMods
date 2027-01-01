@@ -326,6 +326,7 @@ PEN_HOOK(bool, license_verify) { return true; }
 #include "system/sound/VolumeGuard.h"
 
 #include "torch/Torch.h"
+#include "tts/TtsWrapper.h"
 
 #include "tweaker/AsrService.h"
 #include "tweaker/ColumnDBLimiter.h"
@@ -393,6 +394,7 @@ __attribute__((constructor)) static void BeforeMain() {
 
     // media
     INSTANCE(MediaSession);
+    INSTANCE(TtsWrapper);
 
     // filemanager
     INSTANCE(filemanager::PlaybackProgress);

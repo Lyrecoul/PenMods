@@ -4,8 +4,8 @@
 #include "base/Hook.h"
 #include "base/YPointer.h"
 #include "common/Event.h"
-#include "common/Utils.h"
 #include "mod/Config.h"
+#include "system/input/ScreenManager.h"
 #include <QFile>
 #include <QProcess>
 #include <QQmlContext>
@@ -13,51 +13,78 @@
 #include <QTimer>
 #include <algorithm>
 #include <chrono>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
 
 namespace mod {
 namespace {
-constexpr const char* kKeys[]       = {"speaker", "analog_headphone", "usb_headphone", "bluetooth"};
-constexpr const char* kVolumeKeys[] = {"spk-volume", "hp-volume", "dig_hp_volume", "bt-volume"};
-// Mirror playback_dev_ctrl's priority without its unconditional save_sys_cfg + sync
-// on every `show`. Polling that script would rewrite flash once per second.
-constexpr const char* kProbe =
-    "if [ -d /sys/class/sound/card1 ]; then echo dig_hp; "
-    "elif [ \"$(awk '/gpio-63 / {print $6}' /sys/kernel/debug/gpio 2>/dev/null)\" = lo ]; then echo hp; "
-    "elif grep -q '^ble=client$' /data/cfg/sys_config.conf "
-    "&& hcitool con 2>/dev/null | grep -q 'ACL'; then echo bt; "
-    "elif [ -r /sys/kernel/debug/gpio ] && [ -r /data/cfg/sys_config.conf ]; then echo spk; fi";
+constexpr const char* kKeys[]                = {"speaker", "analog_headphone", "usb_headphone", "bluetooth"};
+constexpr const char* kVolumeKeys[]          = {"spk-volume", "hp-volume", "dig_hp_volume", "bt-volume"};
+constexpr int         kPollIntervalMs        = 5000;
+constexpr qint64      kMeasurementFreshMs    = 7500;
+
 qint64 monotonicMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
 
-// Read the same mixer controls the vendor writes. BlueALSA exposes raw 0..127
-// values; USB and analog controls report their own min/max rather than a shared range.
-QString stateProbe() {
-    return QStringLiteral(
-               "route=$(%1); echo \"$route\"; case \"$route\" in "
-               "bt) amixer -Dbluealsa scontents;; "
-               "hp) amixer cget name='MasterAHP Volume';; "
-               "spk) amixer cget name='Master Playback Volume';; "
-               "dig_hp) control=$(amixer -c1 controls | awk -F, '/Playback Volume/ {print $1; exit}'); "
-               "[ -n \"$control\" ] && amixer -c1 cget \"$control\";; esac"
-    )
-        .arg(kProbe);
+bool sysfsDirExists(const char* path) {
+    struct stat st{};
+    return ::stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool readGpio63Low(bool& readable) {
+    std::ifstream in("/sys/kernel/debug/gpio");
+    if (!in.good()) {
+        readable = false;
+        return false;
+    }
+    readable = true;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.find("gpio-63 ") == std::string::npos) continue;
+        std::istringstream iss(line);
+        std::string        tok;
+        for (int i = 1; i <= 6 && (iss >> tok); ++i) {
+            if (i == 6) return tok == "lo";
+        }
+        return false;
+    }
+    return false;
+}
+
+bool readBleClientMode(bool& readable) {
+    std::ifstream in("/data/cfg/sys_config.conf");
+    if (!in.good()) {
+        readable = false;
+        return false;
+    }
+    readable = true;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "ble=client") return true;
+    }
+    return false;
 }
 
 int mixerPercent(int output, const QString& text) {
     int minimum = 0;
     int maximum = 127;
     if (output == 3) {
-        const QRegularExpression channel(QStringLiteral("(?:Front (?:Left|Right)|Mono): Playback (\\d+)"));
-        auto                     matches = channel.globalMatch(text);
-        int                      loudest = -1;
+        static const QRegularExpression channel(QStringLiteral("(?:Front (?:Left|Right)|Mono): Playback (\\d+)"));
+        auto                            matches = channel.globalMatch(text);
+        int                             loudest = -1;
         while (matches.hasNext()) loudest = std::max(loudest, matches.next().captured(1).toInt());
         if (loudest < 0 || loudest > maximum) return -1;
         return (loudest * 100 + maximum / 2) / maximum;
     }
-    const auto range    = QRegularExpression(QStringLiteral("min=(-?\\d+),max=(-?\\d+)")).match(text);
-    const auto channels = QRegularExpression(QStringLiteral(": values=([0-9, -]+)")).match(text);
+    static const QRegularExpression rangeRe(QStringLiteral("min=(-?\\d+),max=(-?\\d+)"));
+    static const QRegularExpression channelsRe(QStringLiteral(": values=([0-9, -]+)"));
+    const auto                      range    = rangeRe.match(text);
+    const auto                      channels = channelsRe.match(text);
     if (!range.hasMatch() || !channels.hasMatch()) return -1;
     minimum = range.captured(1).toInt();
     maximum = range.captured(2).toInt();
@@ -82,13 +109,80 @@ VolumeGuard::VolumeGuard() {
                 mLimits[i] = std::clamp(cfg[kKeys[i]].get<int>(), 0, 100);
         }
     }
+    mRefreshTimer.setSingleShot(true);
+    connect(&mRefreshTimer, &QTimer::timeout, this, &VolumeGuard::refresh);
     connect(&Event::getInstance(), &Event::beforeUiInitialization, this, [this](QQuickView&, QQmlContext* context) {
         context->setContextProperty("volumeGuard", this);
+        connect(
+            &ScreenManager::getInstance(),
+            &ScreenManager::screenStatusChanged,
+            this,
+            [this](bool on) {
+                mScreenOn = on;
+                if (on && mReady) {
+                    refreshBtConnectionAsync();
+                    scheduleRefresh(100);
+                } else {
+                    mRefreshTimer.stop();
+                }
+            },
+            Qt::UniqueConnection
+        );
     });
     connect(&Event::getInstance(), &Event::uiCompleted, this, [this]() {
-        mReady = true;
+        mReady    = true;
+        mScreenOn = ScreenManager::getInstance().isScreenOn();
+        refreshBtConnectionAsync();
         refresh();
     });
+}
+
+int VolumeGuard::detectRoute() const {
+    if (sysfsDirExists("/sys/class/sound/card1")) return 2;
+    bool       gpioReadable = false;
+    const bool hpLow        = readGpio63Low(gpioReadable);
+    if (hpLow) return 1;
+    bool       cfgReadable = false;
+    const bool bleClient   = readBleClientMode(cfgReadable);
+    if (bleClient && mBtAudioConnected.load(std::memory_order_acquire)) return 3;
+    if (gpioReadable && cfgReadable) return 0;
+    return -1;
+}
+
+void VolumeGuard::setBtAudioConnected(bool connected) {
+    if (mBtAudioConnected.exchange(connected, std::memory_order_acq_rel) != connected && mReady) {
+        scheduleRefresh(50);
+    }
+}
+
+void VolumeGuard::refreshBtConnectionAsync() {
+    bool cfgReadable = false;
+    if (!readBleClientMode(cfgReadable)) {
+        mBtAudioConnected.store(false, std::memory_order_release);
+        return;
+    }
+    auto* proc = new QProcess(this);
+    connect(
+        proc,
+        QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+        this,
+        [this, proc](int code, QProcess::ExitStatus status) {
+            const bool connected = (code == 0 && status == QProcess::NormalExit)
+                                && proc->readAllStandardOutput().contains("ACL");
+            mBtAudioConnected.store(connected, std::memory_order_release);
+            proc->deleteLater();
+        }
+    );
+    connect(proc, &QProcess::errorOccurred, this, [proc](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) proc->deleteLater();
+    });
+    proc->start(QStringLiteral("hcitool"), {QStringLiteral("con")});
+}
+
+void VolumeGuard::scheduleRefresh(int delayMs) {
+    if (!mReady || !mScreenOn) return;
+    if (mRefreshTimer.isActive() && mRefreshTimer.remainingTime() <= delayMs) return;
+    mRefreshTimer.start(delayMs);
 }
 
 int VolumeGuard::parseOutput(const QString& output) {
@@ -134,47 +228,99 @@ void VolumeGuard::setLimit(int output, int value) {
 }
 
 void VolumeGuard::refresh() {
-    // The vendor probe runs shell tools; never wait for it on the UI thread.
+    if (mRefreshInFlight || !mReady) return;
     const qint64 started = monotonicMs();
-    auto*        process = new QProcess(this);
-    auto*        timeout = new QTimer(process);
+    const int    output  = detectRoute();
+    if (mOutput.exchange(output) != output) {
+        mMeasured = -1;
+        if (output != 2) mDigHpControl.clear();
+        emit outputChanged();
+        if (output >= 0) emit routeChanged();
+        spdlog::info("VolumeGuard: output={}, limit={}", output, currentLimit());
+    }
+    if (output < 0) {
+        if (mScreenOn) scheduleRefresh(kPollIntervalMs);
+        return;
+    }
+
+    QStringList args;
+    if (output == 3) {
+        args << QStringLiteral("-Dbluealsa") << QStringLiteral("scontents");
+    } else if (output == 1) {
+        args << QStringLiteral("cget") << QStringLiteral("name=MasterAHP Volume");
+    } else if (output == 0) {
+        args << QStringLiteral("cget") << QStringLiteral("name=Master Playback Volume");
+    } else if (output == 2) {
+        if (mDigHpControl.isEmpty()) {
+            mRefreshInFlight = true;
+            auto* ctrlProc   = new QProcess(this);
+            auto* timeout    = new QTimer(ctrlProc);
+            timeout->setSingleShot(true);
+            connect(timeout, &QTimer::timeout, ctrlProc, &QProcess::kill);
+            connect(
+                ctrlProc,
+                QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                this,
+                [this, ctrlProc](int code, QProcess::ExitStatus status) {
+                    mRefreshInFlight = false;
+                    if (code == 0 && status == QProcess::NormalExit) {
+                        for (const auto& line : QString::fromUtf8(ctrlProc->readAllStandardOutput()).split('\n')) {
+                            if (line.contains(QLatin1String("Playback Volume"))) {
+                                mDigHpControl = line.section(',', 0, 0).trimmed();
+                                break;
+                            }
+                        }
+                    }
+                    ctrlProc->deleteLater();
+                    if (!mDigHpControl.isEmpty()) {
+                        refresh();
+                    } else if (mScreenOn) {
+                        scheduleRefresh(kPollIntervalMs);
+                    }
+                }
+            );
+            connect(ctrlProc, &QProcess::errorOccurred, this, [this, ctrlProc](QProcess::ProcessError err) {
+                if (err == QProcess::FailedToStart) {
+                    mRefreshInFlight = false;
+                    ctrlProc->deleteLater();
+                    if (mScreenOn) scheduleRefresh(kPollIntervalMs);
+                }
+            });
+            ctrlProc->start(QStringLiteral("amixer"), {QStringLiteral("-c1"), QStringLiteral("controls")});
+            timeout->start(2000);
+            return;
+        }
+        args << QStringLiteral("-c1") << QStringLiteral("cget") << mDigHpControl;
+    }
+
+    mRefreshInFlight = true;
+    auto* process    = new QProcess(this);
+    auto* timeout    = new QTimer(process);
     timeout->setSingleShot(true);
     connect(timeout, &QTimer::timeout, process, &QProcess::kill);
     const auto finish = [this, process]() {
+        mRefreshInFlight = false;
         process->deleteLater();
-        QTimer::singleShot(1000, this, &VolumeGuard::refresh);
+        if (mScreenOn) scheduleRefresh(kPollIntervalMs);
     };
     connect(
         process,
         QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
         this,
-        [this, process, finish, started](int code, QProcess::ExitStatus status) {
-            const auto state = QString::fromUtf8(process->readAllStandardOutput());
-            const int  output =
-                code == 0 && status == QProcess::NormalExit ? parseOutput(state.section('\n', 0, 0)) : -1;
-            if (mOutput.exchange(output) != output) {
-                mMeasured = -1;
-                emit outputChanged();
-                if (output >= 0) emit routeChanged();
-                spdlog::info("VolumeGuard: output={}, limit={}", output, currentLimit());
-            }
-            // A request or worker write during this read invalidates the sample.
-            // Allow queued hardware writes to settle before reconciling the UI.
-            if (output >= 0 && started > mLastWrite.load() && monotonicMs() - mLastWrite.load() > 700) {
-                synchronize(mixerPercent(output, state));
+        [this, process, finish, started, output](int code, QProcess::ExitStatus status) {
+            if (code == 0 && status == QProcess::NormalExit && started > mLastWrite.load()
+                && monotonicMs() - mLastWrite.load() > 700) {
+                const auto text = QString::fromUtf8(process->readAllStandardOutput());
+                synchronize(mixerPercent(output, text));
                 enforce();
             }
             finish();
         }
     );
-    connect(process, &QProcess::errorOccurred, this, [this, finish](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) {
-            mOutput = -1;
-            emit outputChanged();
-            finish();
-        }
+    connect(process, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) finish();
     });
-    process->start("/bin/sh", {"-c", stateProbe()});
+    process->start(QStringLiteral("amixer"), args);
     timeout->start(2000);
 }
 
@@ -184,7 +330,7 @@ void VolumeGuard::noteVolumeWrite() {
 }
 
 int VolumeGuard::measuredVolume() const {
-    return monotonicMs() - mLastMeasurement.load() < 2500 ? mMeasured.load() : -1;
+    return monotonicMs() - mLastMeasurement.load() < kMeasurementFreshMs ? mMeasured.load() : -1;
 }
 
 void VolumeGuard::synchronize(int measured) {
@@ -242,7 +388,7 @@ PEN_HOOK(void, _ZN15YSettingManager12setSpkVolumeEi, void* self, int value) {
 // queued request cannot carry a speaker limit into headphones after a hotplug.
 PEN_HOOK(int, set_spk_volume, int value) {
     auto&     guard  = mod::VolumeGuard::getInstance();
-    const int output = mod::VolumeGuard::parseOutput(QString::fromStdString(mod::exec(mod::kProbe)));
+    const int output = guard.detectRoute();
     guard.noteVolumeWrite();
     const int result = origin(guard.clamp(value, output));
     guard.noteVolumeWrite();

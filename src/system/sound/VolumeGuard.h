@@ -3,6 +3,7 @@
 
 #include "common/service/Singleton.h"
 #include <QObject>
+#include <QTimer>
 #include <array>
 #include <atomic>
 
@@ -24,6 +25,8 @@ public:
     int              clamp(int value, int output) const;
     int              currentOutput() const { return mOutput.load(); }
     static int       parseOutput(const QString& output);
+    int              detectRoute() const;
+    void             setBtAudioConnected(bool connected);
     void             noteVolumeWrite();
     int              measuredVolume() const;
 
@@ -37,8 +40,15 @@ private:
     VolumeGuard();
     void                            save();
     void                            refresh();
+    void                            scheduleRefresh(int delayMs);
+    void                            refreshBtConnectionAsync();
     void                            enforce();
     void                            synchronize(int measured);
+    QTimer                          mRefreshTimer;
+    QString                         mDigHpControl;
+    bool                            mRefreshInFlight = false;
+    bool                            mScreenOn        = true;
+    std::atomic<bool>               mBtAudioConnected{false};
     std::atomic<int>                mMeasured{-1};
     std::atomic<qint64>             mLastWrite{0};
     std::atomic<qint64>             mLastMeasurement{0};

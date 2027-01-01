@@ -138,6 +138,7 @@ bool ScreenManager::eventFilter(QObject* watched, QEvent* event) {
     case QEvent::TabletPress:
     case QEvent::TabletMove:
     case QEvent::TabletRelease:
+        emit userInteraction();
         mLastActivity.restart();
         if (mAutoShutdownDuration > 0 && !mInactivityTimer.isActive()) {
             mInactivityTimer.start(mAutoShutdownDuration * 1000);
@@ -148,6 +149,7 @@ bool ScreenManager::eventFilter(QObject* watched, QEvent* event) {
         // noise keep the pen awake forever.
         auto* mouseEvent = static_cast<QMouseEvent*>(event);
         if (mouseEvent->buttons() != Qt::NoButton) {
+            emit userInteraction();
             mLastActivity.restart();
             if (mAutoShutdownDuration > 0 && !mInactivityTimer.isActive()) {
                 mInactivityTimer.start(mAutoShutdownDuration * 1000);

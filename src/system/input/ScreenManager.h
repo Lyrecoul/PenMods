@@ -78,6 +78,8 @@ public:
 
 signals:
 
+    void userInteraction();
+
     void autoSleepDurationChanged();
     void autoShutdownDurationChanged();
 

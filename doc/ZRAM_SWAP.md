@@ -67,6 +67,9 @@ left alone, and `stop` is a no-op because a reboot releases the device anyway.
 At `beforeUiInitialization`, `ZramSwap::reconcile()` aligns the script with the
 config and applies any runtime difference (e.g. the switch was enabled by
 hand-editing `config.json`, or the script was removed by a firmware reflash).
+When the preference is off and `S23PenModsZram` is absent, startup leaves
+existing swap alone. A device can already use zram through another boot script.
+Explicitly switching PenMods zram on and then off still releases it.
 
 ## Measurements (YDP02X, 4×A35, 460 MB RAM, 256 MB logical zram)
 

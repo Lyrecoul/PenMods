@@ -14,6 +14,7 @@
 #include <QVariantList>
 #include <memory>
 
+class QNetworkAccessManager;
 class QNetworkReply;
 class QProcess;
 class QTemporaryDir;
@@ -83,10 +84,14 @@ private:
     bool                           mObservedCheck     = false;
     bool                           mTrialActive       = false;
     QPointer<QNetworkReply>        mReply;
+    QNetworkAccessManager*         mNetwork = nullptr;
     QPointer<QProcess>             mStageProcess, mStatusProcess;
     std::shared_ptr<QTemporaryDir> mDownloadDir;
     bool                           mLauncherReady = false, mPendingRestart = false, mCancellingPending = false;
-    bool                           mAutoScheduled = false, mUiReady = false;
+    bool                           mAutoScheduled = false, mUiReady = false, mHealthDirReady = false;
+    bool                           mAutoCheck = true, mAutoDownload = false;
+    QSet<QString>                  mComponentAutoDisabled;
+    QSet<QString>                  mComponentAutoEnabled;
     quint64                        mRequestSequence = 0, mHealthSequence = 0;
 
     Component* component(const QString& id);
@@ -103,6 +108,7 @@ private:
     void       notify();
     void       writeHeartbeat();
     bool       componentAutoUpdate(const QString& id) const;
+    void       loadConfigCache();
     QString    dependencyProblem(const Component& candidate) const;
 };
 

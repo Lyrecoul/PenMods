@@ -25,9 +25,9 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QJsonObject>
 #include <QQmlContext>
 #include <QSaveFile>
-#include <QStorageInfo>
 #include <tuple>
 
 #define UH_TEMP_PATH "/tmp/modupdate/"
@@ -39,9 +39,6 @@
 #endif
 
 namespace mod {
-namespace {
-bool validSource(const QString& text);
-}
 
 Updater::Updater() : Logger("Updater") {
     connect(&Event::getInstance(), &Event::uiCompleted, this, &Updater::onUiCompleted);
@@ -93,19 +90,23 @@ bool Updater::_loadManifestCache() {
 }
 
 void Updater::_saveManifestCache(const QByteArray& data) {
-    mCachedManifest  = data;
-    const auto now   = QDateTime::currentDateTime();
-    mCacheTime       = now.toString("yyyy-MM-dd HH:mm");
-    mCacheFetchedAt  = now;
-    const json cache = {
-        {"source",   manifestUrl().toStdString()    },
-        {"saved_at", now.toSecsSinceEpoch()         },
-        {"manifest", json::parse(data.toStdString())}
-    };
-    const auto bytes = QByteArray::fromStdString(cache.dump());
-    QSaveFile  file(_cachePath());
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
-        warn("Cannot persist OTA manifest cache; keeping the in-memory copy");
+    mCachedManifest = data;
+    const auto now  = QDateTime::currentDateTime();
+    mCacheTime      = now.toString("yyyy-MM-dd HH:mm");
+    mCacheFetchedAt = now;
+    try {
+        const json cache = {
+            {"source",   manifestUrl().toStdString()    },
+            {"saved_at", now.toSecsSinceEpoch()         },
+            {"manifest", json::parse(data.toStdString())}
+        };
+        const auto bytes = QByteArray::fromStdString(cache.dump());
+        QSaveFile  file(_cachePath());
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+            warn("Cannot persist OTA manifest cache; keeping the in-memory copy");
+    } catch (const std::exception& e) {
+        warn("Failed to serialize OTA manifest cache: {}", e.what());
+    }
     emit manifestReady(data);
 }
 
@@ -119,7 +120,7 @@ void Updater::ensureChecked() {
 }
 
 void Updater::cancelCheck() {
-    if (!mBusy || mDownloading) return;
+    if (!mBusy) return;
     ++mRequestSeq;
     mCandidates.clear();
     if (mReply) {
@@ -127,7 +128,7 @@ void Updater::cancelCheck() {
         mReply.clear();
         disconnect(reply, nullptr, this, nullptr);
         reply->abort();
-        reply->manager()->deleteLater();
+        reply->deleteLater();
     }
     const bool restored = _restoreManifest();
     mCheckCancelled     = !restored;
@@ -146,7 +147,6 @@ void Updater::check() {
     _cleanupTemp();
     ++mRequestSeq;
     mCheckCancelled = false;
-    mDownloading    = false;
     mBusy           = true;
     mPreferredProxy.clear();
     mCandidates = _sources(QStringLiteral(UH_MAIN_URL));
@@ -157,12 +157,19 @@ void Updater::check() {
 }
 
 bool Updater::_parseManifest(const QByteArray& data) {
+    QJsonParseError parseError;
+    const auto      document = QJsonDocument::fromJson(data, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        error("An error occurred while parsing the version information.");
+        return false;
+    }
+    return _parseManifestObject(document.object());
+}
+
+bool Updater::_parseManifestObject(const QJsonObject& manifest) {
     try {
-        QJsonParseError parseError;
-        const auto document = QJsonDocument::fromJson(data, &parseError);
-        const auto manifest = document.object();
-        if (parseError.error != QJsonParseError::NoError || manifest.value("status").toInt() != 200)
-            throw std::runtime_error("Invalid manifest");
+        static const QRegularExpression kMd5Re(QStringLiteral("^[0-9a-fA-F]{32}$"));
+        if (manifest.value("status").toInt() != 200) throw std::runtime_error("Invalid manifest");
         const auto releases = manifest.value("versions").toArray();
         if (releases.isEmpty()) throw std::runtime_error("Empty version list");
         for (const auto& value : releases) {
@@ -173,8 +180,8 @@ bool Updater::_parseManifest(const QByteArray& data) {
                 throw std::runtime_error("Invalid release version or build");
             const double size = entry.value("size").toDouble(-1);
             if (size <= 0 || size > 256 * 1024 * 1024 || std::floor(size) != size || !entry.value("note").isString()
-                || !validSource(entry.value("download").toString())
-                || !QRegularExpression("^[0-9a-fA-F]{32}$").match(entry.value("md5").toString()).hasMatch())
+                || !updates::validUrl(entry.value("download").toString())
+                || !kMd5Re.match(entry.value("md5").toString()).hasMatch())
                 throw std::runtime_error("Invalid update metadata");
         }
         const auto target = updates::selectTarget(releases, mSelfVersion.toString(), UPDATE_BUILD);
@@ -182,13 +189,7 @@ bool Updater::_parseManifest(const QByteArray& data) {
         mLatestObject = json::parse(QJsonDocument(target).toJson(QJsonDocument::Compact).toStdString());
         _setLatestVersion(updates::versionString(target.value("version")));
         if (updates::newer(target, mSelfVersion.toString(), UPDATE_BUILD)) {
-            const auto avail = QStorageInfo(UH_TEMP_PATH).bytesAvailable();
             const qint64 bytes = qint64(target.value("size").toDouble());
-            if (avail == -1 || avail < bytes) {
-                error("Checking for updates stalled: No enough space(2).");
-                _setOtaStatus(ERROR_NO_ENOUGH_MEMORY);
-                return true;
-            }
             _setUpdateNote(target.value("note").toString());
             _setUpdatePackSize(double(bytes) / 1024.0 / 1024.0);
             info("New release({}, build {}) found!", mInfo.mLatestStr.toStdString(), updates::buildNumber(target));
@@ -215,11 +216,6 @@ const QStringList& otaProxies() {
         {"https://gh-proxy.com/", "https://ghproxy.net/", "https://gh-proxy.org/", "https://githubproxy.cc/"};
     return proxies;
 }
-bool validSource(const QString& text) {
-    const QUrl url(text, QUrl::StrictMode);
-    return text.size() <= 2048 && url.isValid() && url.scheme() == "https" && !url.host().isEmpty()
-        && url.userInfo().isEmpty() && !url.hasFragment();
-}
 } // namespace
 
 QString Updater::manifestUrl() const {
@@ -234,8 +230,8 @@ bool Updater::saveSources(QString manifest, QString proxy) {
     if (mBusy || UpdateCenter::getInstance().busy()) return false;
     manifest = manifest.trimmed();
     proxy    = proxy.trimmed();
-    if ((!manifest.isEmpty() && !validSource(manifest))
-        || (!proxy.isEmpty() && (!validSource(proxy) || QUrl(proxy).hasQuery())))
+    if ((!manifest.isEmpty() && !updates::validUrl(manifest))
+        || (!proxy.isEmpty() && (!updates::validUrl(proxy) || QUrl(proxy).hasQuery())))
         return false;
     if (!proxy.isEmpty() && !proxy.endsWith('/')) proxy += '/';
     const bool sourceChanged = manifest != manifestUrl();
@@ -296,21 +292,19 @@ void Updater::_requestNext() {
     mSourceConnected    = false;
     if (mCandidates.isEmpty()) {
         mSourceStatus       = "所有更新源均失败，请检查网络或设置自定义源";
-        const bool restored = !mDownloading && _restoreManifest();
-        _finishRequest(restored ? mInfo.mOtaStatus : (mDownloading ? DOWNLOAD_FAILED : ERROR_NO_CONNECTION));
+        const bool restored = _restoreManifest();
+        _finishRequest(restored ? mInfo.mOtaStatus : ERROR_NO_CONNECTION);
         return;
     }
     const QString address = mCandidates.takeFirst();
-    mSourceStatus         = QString("正在%1：%2（剩余 %3）")
-                                .arg(mDownloading ? "下载" : "检查", QUrl(address).host())
-                                .arg(mCandidates.size());
+    mSourceStatus         = QString("正在检查：%1（剩余 %2）").arg(QUrl(address).host()).arg(mCandidates.size());
     emit sourceStatusChanged();
     info("OTA trying host {}", QUrl(address).host().toStdString());
     // Construct the network backend only after QCoreApplication exists.
-    auto*           manager = new QNetworkAccessManager(this);
+    if (!mNetwork) mNetwork = new QNetworkAccessManager(this);
     QNetworkRequest request{QUrl(address)};
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    auto* reply = manager->get(request);
+    auto* reply = mNetwork->get(request);
     mReply      = reply;
     reply->setReadBufferSize(64 * 1024);
     auto* idle = new QTimer(reply);
@@ -318,71 +312,50 @@ void Updater::_requestNext() {
     idle->setInterval(15000);
     connect(idle, &QTimer::timeout, reply, &QNetworkReply::abort);
     idle->start();
-    QTimer::singleShot(mDownloading ? 600000 : 20000, reply, &QNetworkReply::abort);
-    auto file = std::make_shared<QFile>(mDownloading ? UH_TEMP_PATH "download.temp" : UH_TEMP_PATH "version_list.temp");
-    const qint64 limit      = mDownloading ? mLatestObject["size"].get<qint64>() : 1024 * 1024;
-    auto         localError = std::make_shared<bool>(!file->open(QIODevice::WriteOnly | QIODevice::Truncate));
-    auto         consume    = [reply, file, limit, localError, idle]() {
+    QTimer::singleShot(20000, reply, &QNetworkReply::abort);
+    constexpr qint64 kManifestLimit = 1024 * 1024;
+    auto             buffer         = std::make_shared<QByteArray>();
+    auto             oversize       = std::make_shared<bool>(false);
+    auto             consume        = [reply, buffer, oversize, idle]() {
         const auto bytes = reply->readAll();
         if (!bytes.isEmpty()) idle->start();
-        if (file->size() + bytes.size() > limit) {
+        if (*oversize || buffer->size() + bytes.size() > kManifestLimit) {
+            *oversize = true;
             reply->abort();
             return;
         }
-        if (*localError || file->write(bytes) != bytes.size()) {
-            *localError = true;
-            reply->abort();
-        }
+        buffer->append(bytes);
     };
     connect(reply, &QNetworkReply::readyRead, this, consume);
-    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64 total) {
-        if (mDownloading && total > 0) _setDownloadProgress(int(received * 100 / total));
-    });
-    connect(
-        reply,
-        &QNetworkReply::finished,
-        this,
-        [this, reply, manager, file, localError, consume, address, limit, sequence]() {
-            if (sequence != mRequestSeq || !mBusy) return;
-            mReply.clear();
-            consume();
-            const bool flushed = file->flush();
-            if (!flushed) *localError = true;
-            const qint64 size = file->size();
-            file->close();
-            bool ok = !*localError && flushed && reply->error() == QNetworkReply::NoError
-                   && reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, buffer, oversize, consume, address, sequence]() {
+        if (sequence != mRequestSeq || !mBusy) {
             reply->deleteLater();
-            manager->deleteLater();
-            if (ok && mDownloading) {
-                QFile              input(file->fileName());
-                QCryptographicHash hash(QCryptographicHash::Md5);
-                ok = size == limit && input.open(QIODevice::ReadOnly) && hash.addData(&input)
-                  && hash.result().toHex() == QByteArray::fromStdString(mLatestObject["md5"]).toLower();
-            } else if (ok) {
-                QFile      input(file->fileName());
-                const auto data = input.open(QIODevice::ReadOnly) ? input.readAll() : QByteArray();
-                ok              = _parseManifest(data);
-                if (ok) _saveManifestCache(data);
-            }
-            if (ok) {
-                for (const auto& proxy : otaProxies())
-                    if (address.startsWith(proxy)) mPreferredProxy = proxy;
-                mSourceConnected = true;
-                mSourceStatus    = QUrl(address).host();
-                _finishRequest(mDownloading ? DOWNLOAD_FINISHED : mInfo.mOtaStatus);
-            } else if (*localError && size <= limit) {
-                mSourceStatus = "无法写入更新文件，请检查可用空间";
-                _finishRequest(ERROR_NO_ENOUGH_MEMORY);
-            } else {
-                _setDownloadProgress(0);
-                QTimer::singleShot(0, this, [this, sequence]() {
-                    if (sequence == mRequestSeq && mBusy) _requestNext();
-                });
-            }
+            return;
         }
-    );
-    if (*localError) reply->abort();
+        mReply.clear();
+        consume();
+        bool ok = !*oversize && reply->error() == QNetworkReply::NoError
+               && reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200;
+        reply->deleteLater();
+        if (ok) {
+            QJsonParseError parseError;
+            const auto      doc = QJsonDocument::fromJson(*buffer, &parseError);
+            ok                  = (parseError.error == QJsonParseError::NoError && doc.isObject())
+                               && _parseManifestObject(doc.object());
+            if (ok) _saveManifestCache(*buffer);
+        }
+        if (ok) {
+            for (const auto& proxy : otaProxies())
+                if (address.startsWith(proxy)) mPreferredProxy = proxy;
+            mSourceConnected = true;
+            mSourceStatus    = QUrl(address).host();
+            _finishRequest(mInfo.mOtaStatus);
+        } else {
+            QTimer::singleShot(0, this, [this, sequence]() {
+                if (sequence == mRequestSeq && mBusy) _requestNext();
+            });
+        }
+    });
 }
 
 void Updater::install() { UpdateCenter::getInstance().restartNow(); }
@@ -401,43 +374,57 @@ void Updater::_cleanupTemp() {
 
 void Updater::_setCurrentVersion(QString verstr) {
     mInfo.mCurrentStr = std::move(verstr);
-    PEN_CALL(void*, "_ZN14YUpdateManager23onCurrentVersionChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
+    if (auto* mgr = YPointer<YUpdateManager>::getInstance()) {
+        PEN_CALL(void*, "_ZN14YUpdateManager23onCurrentVersionChangedEv", void*)(mgr);
+    }
 }
 
 void Updater::_setLatestVersion(QString latest) {
     mInfo.mLatestStr = std::move(latest);
-    PEN_CALL(void*, "_ZN14YUpdateManager22onTargetVersionChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
+    if (auto* mgr = YPointer<YUpdateManager>::getInstance()) {
+        PEN_CALL(void*, "_ZN14YUpdateManager22onTargetVersionChangedEv", void*)(mgr);
+    }
 }
 
 void Updater::_setUpdateNote(QString note) {
     mInfo.mUpdateNote = std::move(note);
-    PEN_CALL(void*, "_ZN14YUpdateManager19onUpdateNoteChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
+    if (auto* mgr = YPointer<YUpdateManager>::getInstance()) {
+        PEN_CALL(void*, "_ZN14YUpdateManager19onUpdateNoteChangedEv", void*)(mgr);
+    }
 }
 
 void Updater::_setUpdatePackSize(double size) {
-    mInfo.mPackageSize                                                         = size;
-    *(double*)(*((uint64*)YPointer<YUpdateManager>::getInstance() + 2) + 64LL) = dec(size, 1);
-    PEN_CALL(void*, "_ZN14YUpdateManager20updateImgSizeChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
+    mInfo.mPackageSize = size;
+    if (auto* mgr = YPointer<YUpdateManager>::getInstance()) {
+        *(double*)(*((uint64*)mgr + 2) + 64LL) = dec(size, 1);
+        PEN_CALL(void*, "_ZN14YUpdateManager20updateImgSizeChangedEv", void*)(mgr);
+    }
 }
 
 void Updater::_setOtaStatus(UpdateStatus stat) {
     mInfo.mOtaStatus = stat;
-    PEN_CALL(void*, "_ZN14YUpdateManager18onOtaStatusChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
+    if (auto* mgr = YPointer<YUpdateManager>::getInstance()) {
+        PEN_CALL(void*, "_ZN14YUpdateManager18onOtaStatusChangedEv", void*)(mgr);
+    }
 }
 
 void Updater::_setDownloadProgress(int prog) {
     mInfo.mDownloadProgress = qBound(0, prog, 100);
     // The native getters are adjacent 12-byte functions; inline hooks would overlap.
-    auto* state = *reinterpret_cast<char**>(reinterpret_cast<char*>(YPointer<YUpdateManager>::getInstance()) + 16);
-    *reinterpret_cast<int*>(state + 104) = static_cast<int>(mInfo.mDownloadProgress);
-    PEN_CALL(void*, "_ZN14YUpdateManager25onDownloadProgressChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
+    if (auto* mgr = YPointer<YUpdateManager>::getInstance()) {
+        auto* state                          = *reinterpret_cast<char**>(reinterpret_cast<char*>(mgr) + 16);
+        *reinterpret_cast<int*>(state + 104) = static_cast<int>(mInfo.mDownloadProgress);
+        PEN_CALL(void*, "_ZN14YUpdateManager25onDownloadProgressChangedEv", void*)(mgr);
+    }
 }
 
 void Updater::_setInstallProgress(int prog) {
     mInfo.mInstallProgress = prog;
-    auto* state = *reinterpret_cast<char**>(reinterpret_cast<char*>(YPointer<YUpdateManager>::getInstance()) + 16);
-    *reinterpret_cast<int*>(state + 100) = prog;
-    PEN_CALL(void*, "_ZN14YUpdateManager24onInstallProgressChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
+    if (auto* mgr = YPointer<YUpdateManager>::getInstance()) {
+        auto* state                          = *reinterpret_cast<char**>(reinterpret_cast<char*>(mgr) + 16);
+        *reinterpret_cast<int*>(state + 100) = prog;
+        PEN_CALL(void*, "_ZN14YUpdateManager24onInstallProgressChangedEv", void*)(mgr);
+    }
 }
 
 } // namespace mod

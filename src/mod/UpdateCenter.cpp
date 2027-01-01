@@ -5,6 +5,7 @@
 
 #include "Version.h"
 #include "common/Event.h"
+#include "common/util/System.h"
 #include "helper/NetworkSettings.h"
 #include "mod/Config.h"
 #include "mod/Mod.h"
@@ -49,24 +50,21 @@ QString buildModel() {
 #endif
 }
 
-bool validUrl(const QString& text) {
-    const QUrl url(text, QUrl::StrictMode);
-    return text.size() <= 2048 && url.isValid() && url.scheme() == "https" && !url.host().isEmpty()
-        && url.userInfo().isEmpty() && !url.hasFragment();
-}
-
 // Legacy core metadata is upgraded to a descriptor, but its installer is never executed.
 QJsonObject descriptorFor(const QJsonObject& entry, const QString& id, bool legacy) {
-    auto          result   = entry;
-    const auto    version  = versionString(entry.value("version"));
-    const double  size     = entry.value("size").toDouble(-1);
-    const double  unpacked = entry.value("unpacked_size").toDouble(legacy ? MaxUnpacked : -1);
-    const QString sha      = entry.value("sha256").toString().toLower();
-    const QString md5      = entry.value("md5").toString().toLower();
-    const bool    hashOk   = QRegularExpression("^[0-9a-f]{64}$").match(sha).hasMatch()
-                          || (legacy && QRegularExpression("^[0-9a-f]{32}$").match(md5).hasMatch());
-    if (version.isEmpty() || updates::buildNumber(entry) < 0 || !hashOk || size <= 0 || size > MaxArchive || std::floor(size) != size || unpacked <= 0
-        || unpacked > MaxUnpacked || std::floor(unpacked) != unpacked || !validUrl(entry.value("download").toString()))
+    static const QRegularExpression kSha256Re(QStringLiteral("^[0-9a-f]{64}$"));
+    static const QRegularExpression kMd5Re(QStringLiteral("^[0-9a-f]{32}$"));
+    auto                            result   = entry;
+    const auto                      version  = versionString(entry.value("version"));
+    const double                    size     = entry.value("size").toDouble(-1);
+    const double                    unpacked = entry.value("unpacked_size").toDouble(legacy ? MaxUnpacked : -1);
+    const QString                   sha      = entry.value("sha256").toString().toLower();
+    const QString                   md5      = entry.value("md5").toString().toLower();
+    const bool                      hashOk   = kSha256Re.match(sha).hasMatch()
+                                            || (legacy && kMd5Re.match(md5).hasMatch());
+    if (version.isEmpty() || updates::buildNumber(entry) < 0 || !hashOk || size <= 0 || size > MaxArchive
+        || std::floor(size) != size || unpacked <= 0 || unpacked > MaxUnpacked || std::floor(unpacked) != unpacked
+        || !updates::validUrl(entry.value("download").toString()))
         return {};
     if ((!legacy || entry.contains("model") || entry.contains("arch") || entry.contains("channel"))
         && (entry.value("model").toString() != buildModel() || entry.value("arch").toString() != "aarch64"
@@ -128,6 +126,7 @@ UpdateCenter::UpdateCenter() : Logger("UpdateCenter") {
         }
         mComponents.append(c);
     }
+    loadConfigCache();
     mManifestSource = Updater::getInstance().manifestUrl();
     connect(&Updater::getInstance(), &Updater::manifestReady, this, &UpdateCenter::ingestManifest);
     connect(&Updater::getInstance(), &Updater::sourceStatusChanged, this, &UpdateCenter::observeManifestCheck);
@@ -169,10 +168,7 @@ UpdateCenter::UpdateCenter() : Logger("UpdateCenter") {
     });
 }
 
-QString UpdateCenter::rootPath() const {
-    const QString root = qEnvironmentVariable("PENMODS_UPDATE_ROOT");
-    return root.isEmpty() ? QStringLiteral("/userdisk/PenMods/update-system") : QDir::cleanPath(root);
-}
+QString UpdateCenter::rootPath() const { return QDir::cleanPath(util::getUpdateDirectory()); }
 
 UpdateCenter::Component* UpdateCenter::component(const QString& id) {
     for (auto& c : mComponents)
@@ -180,20 +176,37 @@ UpdateCenter::Component* UpdateCenter::component(const QString& id) {
     return nullptr;
 }
 
-bool UpdateCenter::autoCheck() const { return booleanSetting(updaterSettings(), "auto_check", true); }
-bool UpdateCenter::autoDownload() const { return booleanSetting(updaterSettings(), "auto_download", false); }
+void UpdateCenter::loadConfigCache() {
+    const auto cfg = updaterSettings();
+    mAutoCheck     = booleanSetting(cfg, "auto_check", true);
+    mAutoDownload  = booleanSetting(cfg, "auto_download", false);
+    mComponentAutoEnabled.clear();
+    mComponentAutoDisabled.clear();
+    const auto flags = cfg.find("component_auto");
+    if (flags != cfg.end() && flags->is_object()) {
+        for (auto it = flags->begin(); it != flags->end(); ++it) {
+            if (!it.value().is_boolean()) continue;
+            const QString id = QString::fromStdString(it.key());
+            if (it.value().get<bool>()) mComponentAutoEnabled.insert(id);
+            else mComponentAutoDisabled.insert(id);
+        }
+    }
+}
+
+bool UpdateCenter::autoCheck() const { return mAutoCheck; }
+bool UpdateCenter::autoDownload() const { return mAutoDownload; }
 
 bool UpdateCenter::componentAutoUpdate(const QString& id) const {
-    const auto cfg   = updaterSettings();
-    const auto flags = cfg.find("component_auto");
-    return flags != cfg.end() && flags->is_object() ? booleanSetting(*flags, id.toStdString(), id == "core")
-                                                    : id == "core";
+    if (mComponentAutoEnabled.contains(id)) return true;
+    if (mComponentAutoDisabled.contains(id)) return false;
+    return id == "core";
 }
 
 void UpdateCenter::setAutoCheck(bool enabled) {
     auto cfg          = updaterSettings();
     cfg["auto_check"] = enabled;
     if (!Config::getInstance().write("updater", cfg)) return;
+    mAutoCheck = enabled;
     emit settingsChanged();
 }
 
@@ -201,6 +214,7 @@ void UpdateCenter::setAutoDownload(bool enabled) {
     auto cfg             = updaterSettings();
     cfg["auto_download"] = enabled;
     if (!Config::getInstance().write("updater", cfg)) return;
+    mAutoDownload = enabled;
     emit settingsChanged();
     if (enabled) scheduleAutomaticDownloads();
 }
@@ -211,6 +225,13 @@ void UpdateCenter::setComponentAutoUpdate(QString id, bool enabled) {
     if (!cfg.contains("component_auto") || !cfg["component_auto"].is_object()) cfg["component_auto"] = json::object();
     cfg["component_auto"][id.toStdString()] = enabled;
     if (!Config::getInstance().write("updater", cfg)) return;
+    if (enabled) {
+        mComponentAutoEnabled.insert(id);
+        mComponentAutoDisabled.remove(id);
+    } else {
+        mComponentAutoDisabled.insert(id);
+        mComponentAutoEnabled.remove(id);
+    }
     emit settingsChanged();
     emit componentsChanged();
     if (enabled) scheduleAutomaticDownloads();
@@ -534,7 +555,7 @@ void UpdateCenter::requestNextSource() {
         return;
     }
     const QString url = mSources.takeFirst();
-    if (!validUrl(url)) {
+    if (!updates::validUrl(url)) {
         requestNextSource();
         return;
     }
@@ -542,11 +563,11 @@ void UpdateCenter::requestNextSource() {
     c->state                 = "downloading";
     c->progress              = 0;
     mStatusText              = "正在下载：" + c->name + "（" + QUrl(url).host() + "）";
-    const quint64   sequence = ++mRequestSequence;
-    auto*           manager  = new QNetworkAccessManager(this);
+    const quint64 sequence   = ++mRequestSequence;
+    if (!mNetwork) mNetwork  = new QNetworkAccessManager(this);
     QNetworkRequest request{QUrl(url)};
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    auto* reply = manager->get(request);
+    auto* reply = mNetwork->get(request);
     mReply      = reply;
     reply->setReadBufferSize(64 * 1024);
     const auto   dir          = mDownloadDir;
@@ -581,16 +602,24 @@ void UpdateCenter::requestNextSource() {
     };
     connect(reply, &QNetworkReply::readyRead, this, consume);
     connect(reply, &QNetworkReply::downloadProgress, this, [this, sequence, expected](qint64 bytes, qint64) {
-        if (sequence != mRequestSequence || mActiveId.isEmpty()) return;
-        component(mActiveId)->progress = int(qBound<qint64>(0, bytes * 100 / expected, 100));
-        emit componentsChanged();
+        if (sequence != mRequestSequence || mActiveId.isEmpty() || expected <= 0) return;
+        auto* c = component(mActiveId);
+        if (!c) return;
+        const int nextProgress = int(qBound<qint64>(0, bytes * 100 / expected, 100));
+        if (nextProgress != c->progress) {
+            c->progress = nextProgress;
+            emit componentsChanged();
+        }
     });
     connect(
         reply,
         &QNetworkReply::finished,
         this,
-        [this, sequence, reply, manager, file, failed, received, hash, expected, expectedHash, consume, dir]() {
-            if (sequence != mRequestSequence) return;
+        [this, sequence, reply, file, failed, received, hash, expected, expectedHash, consume, dir]() {
+            if (sequence != mRequestSequence) {
+                reply->deleteLater();
+                return;
+            }
             mReply.clear();
             consume();
             bool ok = !*failed && reply->error() == QNetworkReply::NoError
@@ -599,7 +628,6 @@ void UpdateCenter::requestNextSource() {
             if (ok) ok = file->commit();
             else file->cancelWriting();
             reply->deleteLater();
-            manager->deleteLater();
             if (ok) stageDownloadedArchive();
             else
                 QTimer::singleShot(0, this, [this, sequence]() {
@@ -757,11 +785,12 @@ void UpdateCenter::restartNow() {
 void UpdateCenter::writeHeartbeat() {
     const QString token      = qEnvironmentVariable("PENMODS_UPDATE_TOKEN");
     const QString generation = qEnvironmentVariable("PENMODS_UPDATE_GENERATION");
-    if (!mUiReady || generation.isEmpty() || !QRegularExpression("^[A-Za-z0-9_-]{1,128}$").match(token).hasMatch())
+    static const QRegularExpression kTokenRe(QStringLiteral("^[A-Za-z0-9_-]{1,128}$"));
+    if (!mUiReady || generation.isEmpty() || !kTokenRe.match(token).hasMatch())
         return;
     // Confirmation removes the trial journal. Stop writes after observing it, rather than
     // writing an unnecessary heartbeat to flash for the lifetime of a confirmed app.
-    if (mHealthSequence > 0 && mHealthSequence % 10 == 0) {
+    if (mHealthSequence >= 10) {
         QFile state(QDir(rootPath()).filePath("state.json"));
         if (state.open(QIODevice::ReadOnly) && state.size() <= 64 * 1024) {
             const auto journal = readObject(state.readAll());
@@ -774,7 +803,10 @@ void UpdateCenter::writeHeartbeat() {
         }
     }
     const QString directory = QDir(rootPath()).filePath("health");
-    if (!QDir().mkpath(directory)) return;
+    if (!mHealthDirReady) {
+        if (!QDir().mkpath(directory)) return;
+        mHealthDirReady = true;
+    }
     QJsonObject heartbeat{
         {"generation", generation               },
         {"token",      token                    },

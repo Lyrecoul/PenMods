@@ -19,6 +19,8 @@
 
 using json = nlohmann::json;
 
+class QNetworkAccessManager;
+
 namespace mod {
 
 struct Version {
@@ -65,7 +67,7 @@ public:
     QString          sourceStatus() const { return mSourceStatus; }
     bool             sourceConnected() const { return mSourceConnected; }
     bool             busy() const { return mBusy; }
-    bool             checking() const { return mBusy && !mDownloading; }
+    bool             checking() const { return mBusy; }
     bool             downloadFailed() const { return mInfo.mOtaStatus == DOWNLOAD_FAILED; }
     bool             hasManifest() const { return !mCachedManifest.isEmpty(); }
     bool             checkCancelled() const { return mCheckCancelled; }
@@ -89,6 +91,7 @@ private:
     bool                    mCheckCancelled = false;
     quint64                 mRequestSeq     = 0;
     QPointer<QNetworkReply> mReply;
+    QNetworkAccessManager*  mNetwork = nullptr;
     QString                 _cachePath() const;
     bool                    _loadManifestCache();
     void                    _saveManifestCache(const QByteArray& data);
@@ -99,9 +102,9 @@ private:
     QString     mPreferredProxy;
     bool        mSourceConnected = false;
     bool        mBusy            = false;
-    bool        mDownloading     = false;
     void        _requestNext();
     bool        _parseManifest(const QByteArray& data);
+    bool        _parseManifestObject(const QJsonObject& manifest);
     QStringList _sources(const QString& original) const;
     void        _finishRequest(UpdateStatus status);
 

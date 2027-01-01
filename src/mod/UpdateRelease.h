@@ -8,10 +8,17 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QStringList>
+#include <QUrl>
 #include <QVersionNumber>
 #include <cmath>
 
 namespace mod::updates {
+
+inline bool validUrl(const QString& text) {
+    const QUrl url(text, QUrl::StrictMode);
+    return text.size() <= 2048 && url.isValid() && url.scheme() == "https" && !url.host().isEmpty()
+        && url.userInfo().isEmpty() && !url.hasFragment();
+}
 
 // Zero identifies a historical package without a build number; -1 is invalid input.
 inline int buildNumber(const QJsonObject& release) {
@@ -24,8 +31,9 @@ inline int buildNumber(const QJsonObject& release) {
 
 inline QString versionString(const QJsonValue& value) {
     if (value.isString()) {
-        const auto text = value.toString();
-        return QRegularExpression("^[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$").match(text).hasMatch() ? text : QString();
+        static const QRegularExpression kVersionRe(QStringLiteral("^[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$"));
+        const auto                      text = value.toString();
+        return kVersionRe.match(text).hasMatch() ? text : QString();
     }
     const auto parts = value.toArray();
     if (parts.size() != 3) return {};
@@ -55,7 +63,8 @@ inline bool newer(const QJsonObject& candidate, const QString& installedVersion,
 // selected immutable generation; never infer identity from a package's filename.
 inline QJsonObject storedComponents(const QString& root, const QJsonObject& status, const QString& pointer) {
     const auto generation = status.value(pointer).toString();
-    if (generation.isEmpty() || generation.contains(QRegularExpression("[^0-9a-f]"))) return {};
+    static const QRegularExpression kNonHexRe(QStringLiteral("[^0-9a-f]"));
+    if (generation.isEmpty() || generation.contains(kNonHexRe)) return {};
     QFile manifest(QDir(root).filePath("generations/" + generation + "/manifest.json"));
     if (!manifest.open(QIODevice::ReadOnly) || manifest.size() > 1024 * 1024) return {};
     return QJsonDocument::fromJson(manifest.readAll()).object().value("components").toObject();

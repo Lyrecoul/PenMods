@@ -97,8 +97,23 @@ public:
     void clearCache() { m_parsedPdfs.clear(); }
 
 private:
+    struct FileHashEntry {
+        qint64     size    = 0;
+        qint64     mtimeMs = 0;
+        QByteArray sha256;
+    };
+
     struct State;
     void   step(QObject* context, const std::shared_ptr<State>& state);
+    void   loadPdfAsync(
+          QObject*                                                                        context,
+          const QString&                                                                  path,
+          const QString&                                                                  apiKey,
+          bool                                                                            computeInline,
+          const QString&                                                                  filename,
+          qint64                                                                          maxBytes,
+          std::function<void(const QByteArray&, const QByteArray&, const QJsonObject&, const QString&)> onLoaded
+      );
     void   uploadDeepSeek(
           QObject*                      context,
           const std::shared_ptr<State>& state,
@@ -116,6 +131,7 @@ private:
 
     HttpRequestRunner*           m_runner = nullptr;
     QHash<QByteArray, ParsedPdf> m_parsedPdfs;
+    QHash<QString, FileHashEntry> m_fileHashCache;
     Callbacks                    m_callbacks;
     Uploader                     m_uploader;
     Clock                        m_clock;

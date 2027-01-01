@@ -277,6 +277,10 @@ QVector<MessagePart> parseAttachmentParts(
             part.name   = obj[QLatin1String("name")].toString(QStringLiteral("音频"));
             if (part.data.isEmpty()) continue;
             mediaDataChars += part.data.size();
+            if (mediaDataChars > AttachmentManager::kMaxMediaJsonBytes) {
+                if (error) *error = QStringLiteral("附件数据过大，请压缩后再发送");
+                return {};
+            }
             if (hasReplacementAttachments) *hasReplacementAttachments = true;
             parts.append(part);
         } else if (type == QLatin1String("text")) {

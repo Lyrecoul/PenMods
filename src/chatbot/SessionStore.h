@@ -27,6 +27,8 @@ public:
 
     // 加载阶段：记录某个会话当前对应的磁盘文件名。
     void recordFile(const QString& sessionId, const QString& fileName);
+    // 加载阶段：以已从磁盘载入的快照作为初始已持久化状态，避免首轮无变化写入重复落盘。
+    void seedPersisted(const QMap<QString, SessionData>& sessions);
     // 加载阶段：把一个没能载入的会话文件加入保留集（GC 永不删除）。
     void retain(const QString& fileName);
     // 没有索引却存在会话文件：本次进程跳过 GC。

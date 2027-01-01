@@ -26,7 +26,8 @@ json messageDataToJson(const MessageData& msg) {
     json obj;
     obj["messageId"] = msg.messageId.toStdString();
     if (!msg.toolStates.isEmpty())
-        obj["toolStates"] = json::parse(QJsonDocument::fromVariant(msg.toolStates).toJson().toStdString());
+        obj["toolStates"] =
+            json::parse(QJsonDocument::fromVariant(msg.toolStates).toJson(QJsonDocument::Compact).toStdString());
     obj["role"]    = msg.role.toStdString();
     obj["content"] = msg.content.toStdString();
     if (!msg.toolCallId.isEmpty()) obj["toolCallId"] = msg.toolCallId.toStdString();
@@ -64,6 +65,8 @@ void SessionStore::recordFile(const QString& sessionId, const QString& fileName)
     m_sessionFiles.insert(sessionId, fileName);
 }
 
+void SessionStore::seedPersisted(const QMap<QString, SessionData>& sessions) { m_persistedSessions = sessions; }
+
 void SessionStore::retain(const QString& fileName) { m_retainedSessionFiles.insert(fileName); }
 
 void SessionStore::setGcBlocked() { m_gcBlocked = true; }
@@ -83,7 +86,8 @@ bool SessionStore::write(const QMap<QString, SessionData>& sessions, const QStri
                 && file.commit();
         };
         json root;
-        root["activeSessionId"] = sessions.contains(activeId) && !sessions[activeId].messages.isEmpty()
+        const auto activeIt = sessions.constFind(activeId);
+        root["activeSessionId"] = (activeIt != sessions.constEnd() && !activeIt->messages.isEmpty())
                                     ? activeId.toStdString()
                                     : std::string();
         root["sessions"]        = json::array();
@@ -133,11 +137,9 @@ bool SessionStore::write(const QMap<QString, SessionData>& sessions, const QStri
                         {"text", session.contextSummary.text.toStdString()}
                     };
                 const auto payload = data.dump();
-                name =
-                    QString::fromLatin1(
-                        QCryptographicHash::hash(QByteArray::fromStdString(payload), QCryptographicHash::Sha256).toHex()
-                    )
-                    + ".json";
+                QCryptographicHash hasher(QCryptographicHash::Sha256);
+                hasher.addData(payload.data(), static_cast<int>(payload.size()));
+                name = QString::fromLatin1(hasher.result().toHex()) + ".json";
                 // Immutable content-addressed files keep the old index valid until the new index commits.
                 if (!QFile::exists(directory + "/" + name) && !writeJson(directory + "/" + name, payload)) return false;
             }
@@ -158,7 +160,7 @@ bool SessionStore::write(const QMap<QString, SessionData>& sessions, const QStri
         // 快照里也一律保留。能立刻删的只有两种：被本次新文件取代的旧版本，以及用户显式删掉
         // 的会话（在上一份已提交快照里、却不在本次快照里）。
         QSet<QString> keep;
-        for (const auto& name : files.values()) keep.insert(name);
+        for (auto it = files.constBegin(); it != files.constEnd(); ++it) keep.insert(it.value());
         keep.unite(m_retainedSessionFiles);
         for (auto it = m_sessionFiles.constBegin(); it != m_sessionFiles.constEnd(); ++it)
             if (!sessions.contains(it.key())) keep.insert(it.value());

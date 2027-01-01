@@ -75,7 +75,10 @@ public:
 
     // Persistence tracking
     bool markDirtyAndTrackTimestamps();
-    void markDirtyOnly() { m_dirty = true; }
+    void markDirtyOnly() {
+        m_dirty = true;
+        ++m_messagesRevision;
+    }
     bool isDirty() const { return m_dirty; }
     bool isSaveRunning() const { return m_saveRunning; }
     bool beginAsyncSave(QMap<QString, SessionData>* outSnapshot, QString* outActiveId);
@@ -120,8 +123,12 @@ private:
     QString                             m_currentSessionId;
     QMap<QString, QVector<MessageData>> m_observedMessages;
     SessionStore                        m_store;
-    bool                                m_dirty       = false;
-    bool                                m_saveRunning = false;
+    bool                                m_dirty                  = false;
+    bool                                m_saveRunning            = false;
+    mutable quint64                     m_messagesRevision       = 0;
+    mutable QString                     m_cachedMessagesSession;
+    mutable quint64                     m_cachedMessagesRevision = 0;
+    mutable QVariantList                m_cachedMessagesVariant;
 };
 
 } // namespace mod::chatbot

@@ -96,7 +96,7 @@ QString serializeSessionsListJson(const QMap<QString, SessionData>& sessions, co
         sessionsArr.append(sessionObj);
     }
     result[QStringLiteral("sessions")] = sessionsArr;
-    return QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Indented));
+    return QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact));
 }
 
 SessionLoadReport SessionManager::load(const QString& path) {
@@ -120,6 +120,9 @@ SessionLoadReport SessionManager::load(const QString& path) {
         for (auto it = loaded.sessionFiles.constBegin(); it != loaded.sessionFiles.constEnd(); ++it) {
             m_store.recordFile(it.key(), it.value());
         }
+        if (loaded.splitStore) {
+            m_store.seedPersisted(m_sessions);
+        }
         if (!loaded.activeSessionId.isEmpty()) m_currentSessionId = loaded.activeSessionId;
 
         report.sessionCount  = m_sessions.size();
@@ -137,12 +140,17 @@ SessionLoadReport SessionManager::load(const QString& path) {
         }
     }
 
+    bool createdDefault = false;
+    const int beforeCount = m_sessions.size();
     ensureCurrentSession();
     if (!m_sessions.contains(m_currentSessionId)) {
         m_currentSessionId = createSession(QStringLiteral("新对话")).id;
     }
-    // Migrate the legacy file without modifying it; the first successful index commit activates the new store.
-    m_dirty = true;
+    createdDefault = (m_sessions.size() != beforeCount);
+    // Migrate legacy stores and persist sanitizations/initial defaults; clean split loads stay clean.
+    m_dirty = !loaded.splitStore || loaded.historySanitized || createdDefault;
+    ++m_messagesRevision;
+    m_cachedMessagesSession.clear();
     return report;
 }
 
@@ -177,7 +185,10 @@ const SessionData* SessionManager::findSession(const QString& sessionId) const {
     return it == m_sessions.constEnd() ? nullptr : &it.value();
 }
 
-QVector<MessageData>& SessionManager::currentMessages() { return m_sessions[m_currentSessionId].messages; }
+QVector<MessageData>& SessionManager::currentMessages() {
+    ++m_messagesRevision;
+    return m_sessions[m_currentSessionId].messages;
+}
 
 const QVector<MessageData>& SessionManager::currentMessages() const {
     auto it = m_sessions.constFind(m_currentSessionId);
@@ -197,6 +208,7 @@ bool SessionManager::markDirtyAndTrackTimestamps() {
         m_observedMessages[it.key()] = it->messages;
     }
     m_dirty = true;
+    ++m_messagesRevision;
     return changed;
 }
 
@@ -243,6 +255,7 @@ CreateSessionResult SessionManager::createSession(const QString& title) {
 
     m_sessions.insert(session.id, session);
     m_currentSessionId = session.id;
+    ++m_messagesRevision;
     return {session.id, session.title, false};
 }
 
@@ -251,6 +264,7 @@ SwitchSessionResult SessionManager::switchSession(const QString& sessionId) {
     if (m_currentSessionId == sessionId) return {true, false};
     // 不丢弃"空"的旧会话：空会话不写索引，离开 m_sessions 后会被 saveSessions() 当孤儿删掉。
     m_currentSessionId = sessionId;
+    ++m_messagesRevision;
     return {true, true};
 }
 
@@ -269,6 +283,7 @@ DeleteSessionResult SessionManager::deleteSession(const QString& sessionId) {
     } else {
         result.newCurrentId = m_currentSessionId;
     }
+    ++m_messagesRevision;
     return result;
 }
 
@@ -303,7 +318,13 @@ QString SessionManager::sessionsJson() const { return serializeSessionsListJson(
 QVariantList SessionManager::currentMessagesVariant() const {
     auto it = m_sessions.constFind(m_currentSessionId);
     if (it == m_sessions.constEnd()) return {};
-    return sessionMessagesToVariantList(it->messages);
+    if (m_cachedMessagesSession == m_currentSessionId && m_cachedMessagesRevision == m_messagesRevision) {
+        return m_cachedMessagesVariant;
+    }
+    m_cachedMessagesVariant  = sessionMessagesToVariantList(it->messages);
+    m_cachedMessagesSession  = m_currentSessionId;
+    m_cachedMessagesRevision = m_messagesRevision;
+    return m_cachedMessagesVariant;
 }
 
 QVariantList SessionManager::sessionMessagesVariant(const QString& sessionId) const {
@@ -318,6 +339,7 @@ bool SessionManager::truncateHistory(int index) {
     session->messages.resize(index);
     session->contextSummary = {};
     session->updatedAt      = QDateTime::currentDateTime().toString(Qt::ISODate);
+    ++m_messagesRevision;
     return true;
 }
 
@@ -327,6 +349,7 @@ bool SessionManager::deleteMessage(int index) {
     session->messages.remove(index);
     session->contextSummary = {};
     session->updatedAt      = QDateTime::currentDateTime().toString(Qt::ISODate);
+    ++m_messagesRevision;
     return true;
 }
 
@@ -346,6 +369,7 @@ void SessionManager::clearCurrentMessages() {
     session->messages.clear();
     session->contextSummary = {};
     session->updatedAt      = QDateTime::currentDateTime().toString(Qt::ISODate);
+    ++m_messagesRevision;
 }
 
 bool SessionManager::hasMessageId(const QString& sessionId, const QString& messageId) const {
@@ -367,6 +391,7 @@ bool SessionManager::updateMessageToolStates(
     for (auto& message : session->messages) {
         if (message.messageId != messageId) continue;
         message.toolStates = states;
+        ++m_messagesRevision;
         return true;
     }
     return false;
@@ -387,6 +412,7 @@ bool SessionManager::updateMessageToolCallsAndStates(
         message.toolStates    = states;
         updated               = true;
     }
+    if (updated) ++m_messagesRevision;
     return updated;
 }
 

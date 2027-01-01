@@ -380,7 +380,8 @@ SessionStoreLoadResult loadSessionStore(const QString& path) {
             for (const auto& entry : root["sessions"]) {
                 const QString name =
                     out.splitStore ? QString::fromStdString(entry.at("file").get<std::string>()) : QString();
-                if (out.splitStore && !QRegularExpression("^[0-9a-f]{64}\\.json$").match(name).hasMatch())
+                static const QRegularExpression kSessionFileRe(QStringLiteral("^[0-9a-f]{64}\\.json$"));
+                if (out.splitStore && !kSessionFileRe.match(name).hasMatch())
                     throw std::runtime_error("invalid session file name");
                 const QString displayName = name.isEmpty() ? QStringLiteral("<legacy>") : name;
                 if (out.splitStore && !QFile::exists(directory + "/" + name)) {

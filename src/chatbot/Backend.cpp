@@ -1526,20 +1526,23 @@ void ChatBot::saveMessages() {
     QString fileName = "chat_" + QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss") + ".md";
     QString savePath = saveDir + "/" + fileName;
 
-    QFile file(savePath);
+    QSaveFile file(savePath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         error("无法打开文件进行写入: {}", savePath.toStdString());
         emit errorOccurred("保存聊天记录失败\n路径: " + savePath + "\n请检查磁盘空间或目录权限");
         return;
     }
 
-    QTextStream out(&file);
-    out.setCodec("UTF-8");
-    out << formatSessionMessagesMarkdown(
-        currentMessages(),
-        QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss")
-    );
-    file.close();
+    const QByteArray markdown = formatSessionMessagesMarkdown(
+                                    currentMessages(),
+                                    QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss")
+    )
+                                    .toUtf8();
+    if (file.write(markdown) != markdown.size() || !file.commit()) {
+        error("保存聊天记录失败: {}", savePath.toStdString());
+        emit errorOccurred("保存聊天记录失败\n路径: " + savePath + "\n请检查磁盘空间或目录权限");
+        return;
+    }
     showToast("保存成功");
 }
 

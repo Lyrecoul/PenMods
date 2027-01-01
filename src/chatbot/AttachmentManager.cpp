@@ -13,7 +13,6 @@
 #include <QMimeDatabase>
 #include <QMutex>
 #include <QMutexLocker>
-#include <QRegularExpression>
 #include <QRunnable>
 #include <QSaveFile>
 #include <QThreadPool>
@@ -24,19 +23,18 @@ namespace mod::chatbot {
 
 namespace {
 
-// data URL 内存缓存：key = localPath|size|mtime，value = 完整 data URL。
-// 目的：历史/重新生成时 messageToJson() 每条消息都要 requestUrl()，无缓存会在 UI 线程反复读盘 + base64。
-// 预算按字符数计（QString 内部 UTF-16，实际内存约 2 倍），16 Mi 字符 ≈ 32 MiB 上限。
-constexpr int            kDataUrlCacheBudgetChars = 16 * 1024 * 1024;
-QMutex                   g_dataUrlCacheMutex;
-QCache<QString, QString> g_dataUrlCache(kDataUrlCacheBudgetChars);
+// data URL 内存缓存：key = localPath|size|mtime，value = UTF-8/ASCII data URL 字节。
+// 使用 QByteArray 而非 UTF-16 QString（体积减半），上限 8 MiB。
+constexpr int               kDataUrlCacheBudgetBytes = 8 * 1024 * 1024;
+QMutex                      g_dataUrlCacheMutex;
+QCache<QString, QByteArray> g_dataUrlCache(kDataUrlCacheBudgetBytes);
 
 QString cacheKey(const QFileInfo& info) {
     return info.absoluteFilePath() + "|" + QString::number(info.size()) + "|"
          + QString::number(info.lastModified().toMSecsSinceEpoch());
 }
 
-QString buildDataUrl(const QString& localPath, const QString& mimeType) {
+QByteArray buildDataUrlBytes(const QString& localPath, const QString& mimeType) {
     QFile file(localPath);
     if (!file.open(QIODevice::ReadOnly)) return {};
     if (file.size() <= 0 || file.size() > AttachmentManager::kMaxImageBytes) return {};
@@ -45,17 +43,17 @@ QString buildDataUrl(const QString& localPath, const QString& mimeType) {
     QString mime = mimeType;
     if (mime.isEmpty()) mime = QMimeDatabase().mimeTypeForFile(localPath, QMimeDatabase::MatchExtension).name();
     if (mime.isEmpty() || !mime.startsWith("image/")) mime = "image/jpeg";
-    return "data:" + mime + ";base64," + QString::fromLatin1(bytes.toBase64());
+    return "data:" + mime.toLatin1() + ";base64," + bytes.toBase64();
 }
 
-void cacheInsert(const QString& localPath, const QString& dataUrl) {
-    if (dataUrl.isEmpty() || dataUrl.size() > AttachmentManager::kMaxMediaJsonBytes) return;
+void cacheInsert(const QString& localPath, const QByteArray& dataUrl) {
+    if (dataUrl.isEmpty() || dataUrl.size() > kDataUrlCacheBudgetBytes) return;
     const QFileInfo info(localPath);
     if (!info.exists()) return;
     const QString key = cacheKey(info);
     QMutexLocker  lock(&g_dataUrlCacheMutex);
     // 超出预算的旧条目由 QCache LRU 淘汰。
-    g_dataUrlCache.insert(key, new QString(dataUrl), static_cast<int>(dataUrl.size()));
+    g_dataUrlCache.insert(key, new QByteArray(dataUrl), static_cast<int>(dataUrl.size()));
 }
 
 QString cacheLookup(const QString& localPath) {
@@ -64,7 +62,7 @@ QString cacheLookup(const QString& localPath) {
     if (!info.exists()) return {};
     const QString key = cacheKey(info);
     QMutexLocker  lock(&g_dataUrlCacheMutex);
-    if (const QString* cached = g_dataUrlCache.object(key)) return *cached;
+    if (const QByteArray* cached = g_dataUrlCache.object(key)) return QString::fromLatin1(*cached);
     return {};
 }
 
@@ -85,7 +83,7 @@ public:
         for (const auto& part : m_parts) {
             if (part.localPath.isEmpty() || !part.url.isEmpty()) continue;
             if (!cacheLookup(part.localPath).isEmpty()) continue;
-            const QString dataUrl = buildDataUrl(part.localPath, part.mimeType);
+            const QByteArray dataUrl = buildDataUrlBytes(part.localPath, part.mimeType);
             cacheInsert(part.localPath, dataUrl);
         }
     }
@@ -105,8 +103,13 @@ bool looksLikeDigestFileName(const QString& baseName) {
 } // namespace
 
 QString AttachmentManager::safeSessionId(const QString& sessionId) {
-    QString safe = sessionId;
-    safe.remove(QRegularExpression("[^A-Za-z0-9_-]"));
+    QString safe;
+    safe.reserve(sessionId.size());
+    for (const QChar ch : sessionId) {
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+            safe.append(ch);
+        }
+    }
     return safe;
 }
 
@@ -160,8 +163,8 @@ bool AttachmentManager::persistImage(
     part.name      = part.name.isEmpty() ? "图片." + extension : part.name;
     part.mimeType  = mimeType;
     part.size      = bytes.size();
-    // 落盘后把 data URL 放进内存缓存，后续请求/重新生成不必再读盘。
-    cacheInsert(filePath, "data:" + mimeType + ";base64," + QString::fromLatin1(bytes.toBase64()));
+    // 落盘后直接复用已有的 part.url 放入内存缓存，避免重新 base64 编码。
+    cacheInsert(filePath, part.url.toLatin1());
     return true;
 }
 
@@ -174,10 +177,10 @@ QString AttachmentManager::requestUrl(const MessagePart& part) {
     if (!cached.isEmpty()) return cached;
 
     // 缓存未命中：受限读盘（单张 ≤ 9 MiB），结果再入缓存。后台预热失败时走这里兜底。
-    const QString dataUrl = buildDataUrl(part.localPath, part.mimeType);
+    const QByteArray dataUrl = buildDataUrlBytes(part.localPath, part.mimeType);
     if (dataUrl.isEmpty()) return {};
     cacheInsert(part.localPath, dataUrl);
-    return dataUrl;
+    return QString::fromLatin1(dataUrl);
 }
 
 void AttachmentManager::removeSession(const QString& rootPath, const QString& sessionId) {

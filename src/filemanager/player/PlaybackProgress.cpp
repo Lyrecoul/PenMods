@@ -6,6 +6,7 @@
 #include "common/util/System.h"
 #include "mod/Config.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -44,8 +45,13 @@ PlaybackProgress::PlaybackProgress()
 : mEnabled(Config::getInstance().read("fm").value("remember_playback_progress", false)) {
     connect(&Event::getInstance(), &Event::beforeUiInitialization, this, [this](QQuickView&, QQmlContext* context) {
         context->setContextProperty("playbackProgress", this);
+        if (auto* app = QCoreApplication::instance()) {
+            connect(app, &QCoreApplication::aboutToQuit, this, &PlaybackProgress::flushNow);
+        }
     });
 }
+
+PlaybackProgress::~PlaybackProgress() { flushNow(); }
 
 void PlaybackProgress::setEnabled(bool enabled) {
     if (mEnabled == enabled) return;
@@ -88,7 +94,10 @@ void PlaybackProgress::save(const MediaFile& media, qint64 position, qint64 dura
         mRecords.insert(media.path, record);
         mDirty = true;
     }
-    flush();
+    // Coalesce periodic saves to reduce eMMC flash wear; pause/stop/EOF/quit flush immediately.
+    if (!mLastFlush.isValid() || mLastFlush.elapsed() >= SaveIntervalMs) {
+        flush();
+    }
 }
 
 void PlaybackProgress::forget(const MediaFile& media) {
@@ -116,12 +125,17 @@ void PlaybackProgress::load() {
     if (file.open(QIODevice::ReadOnly)) mRecords = QJsonDocument::fromJson(file.readAll()).object();
 }
 
+void PlaybackProgress::flushNow() { flush(); }
+
 void PlaybackProgress::flush() {
     if (!mDirty) return;
     QSaveFile file(recordsPath());
     if (!file.open(QIODevice::WriteOnly)) return;
     const auto data = QJsonDocument(mRecords).toJson(QJsonDocument::Compact);
-    if (file.write(data) == data.size() && file.commit()) mDirty = false;
+    if (file.write(data) == data.size() && file.commit()) {
+        mDirty = false;
+        mLastFlush.restart();
+    }
 }
 
 } // namespace mod::filemanager

@@ -67,6 +67,25 @@ QStringList listDirectoryVideos(const QString& currentFilePath) {
     const bool useNatural   = (order & kNaturalSortFlag) != 0;
     const bool isReversed   = fm.getOrderReversed() || (order & QDir::Reversed);
 
+    // Cache directory listing by (dirPath, mtime, flags) so next/prev avoids repeated scans & sorts.
+    struct DirCache {
+        QString     dirPath;
+        qint64      mtimeMs    = -1;
+        bool        rootMode   = false;
+        bool        showHidden = false;
+        int         order      = 0;
+        bool        isReversed = false;
+        QStringList paths;
+    };
+    static DirCache cache;
+    const QString   dirPath = dir.absolutePath();
+    const qint64    dirMtime = QFileInfo(dirPath).lastModified().toMSecsSinceEpoch();
+    if (cache.dirPath == dirPath && cache.mtimeMs == dirMtime && cache.rootMode == rootMode
+        && cache.showHidden == showHidden && cache.order == order && cache.isReversed == isReversed
+        && (!currentInfo.fileName().startsWith('.') || cache.paths.contains(currentInfo.absoluteFilePath()))) {
+        return cache.paths;
+    }
+
     QDir::Filters flags = QDir::Files | QDir::NoDotAndDotDot;
     if (rootMode) flags |= QDir::System | QDir::Hidden;
     if (showHidden || currentInfo.fileName().startsWith('.')) flags |= QDir::Hidden;
@@ -127,6 +146,7 @@ QStringList listDirectoryVideos(const QString& currentFilePath) {
     for (const auto& video : videos) {
         paths.append(video.absoluteFilePath());
     }
+    cache = {dirPath, dirMtime, rootMode, showHidden, order, isReversed, paths};
     return paths;
 }
 
@@ -195,7 +215,10 @@ private:
     }
 
     void save() {
-        if (!mEnded && mStarted) PlaybackProgress::getInstance().save(mMedia, mPosition, mDuration);
+        if (!mEnded && mStarted) {
+            PlaybackProgress::getInstance().save(mMedia, mPosition, mDuration);
+            PlaybackProgress::getInstance().flushNow();
+        }
     }
 
     void readEvents() {

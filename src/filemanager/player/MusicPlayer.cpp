@@ -176,18 +176,17 @@ void MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file, bool showPlayerU
     // 新曲目开始：上一次语音打断留下的现场已经失效（不能再把旧曲目/旧进度恢复回来）。
     forgetVoiceInterrupt();
     mResumePosition = resumePosition;
+    PlaybackProgress::getInstance().flushNow();
     mProgressMedia  = PlaybackProgress::MediaFile::identify(file->absoluteFilePath());
     cancelOnlineLyrics();
     mIsTakeOver                = true;
     mPausedByScan              = false;
     mPlaybackResumedDuringScan = false;
     mScanResultClosed          = false;
-    // 播放新曲目前先释放之前的 MUSIC 引用，防止该 source 的引用累积。
-    if (mod::AudioDaemon::getInstance().sourceRefCount(AudioSource::MUSIC) > 0) {
-        mod::AudioDaemon::getInstance().release(AudioSource::MUSIC);
+    // 切歌时保持现有 MUSIC 引用，避免无谓的 release + acquire 音频守护进程抖动。
+    if (mod::AudioDaemon::getInstance().sourceRefCount(AudioSource::MUSIC) == 0) {
+        mod::AudioDaemon::getInstance().acquire(AudioSource::MUSIC);
     }
-    // 通知音频守护进程：音乐播放器正在使用音频输出
-    mod::AudioDaemon::getInstance().acquire(AudioSource::MUSIC);
     PEN_CALL(void, "_ZN19YMediaPlayerManager8wipeDataEv", void*)(YPointer<YMediaPlayerManager>::getInstance());
     PEN_CALL(bool, "_ZN7YGlobal23setAudioPlayingColomnIdERK7QString", void*, QString const&)
     (YPointer<YGlobal>::getInstance(), "myimport");
@@ -207,25 +206,36 @@ void MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file, bool showPlayerU
     // 上一个链接不删：宿主可能还拿着它（暂停中、或两次 _play 交错），删了就成了死路。
     entity->mLocalFile = prepareTempAudioLink(file);
     mProgressHostFile  = entity->mLocalFile;
-    // 配对歌词支持 LRC/Enhanced LRC、YRC、明文 QRC 和 TTML。
-    auto       matchName = file->completeBaseName();
-    double     bestScore = 0.0;
-    QString    bestMatch;
-    const auto entries = file->absoluteDir().entryInfoList();
+    // 配对歌词支持 LRC/Enhanced LRC、YRC、明文 QRC 和 TTML；过滤后缀并复用已解析结果，避免二次读盘解析。
+    auto               matchName = file->completeBaseName();
+    double             bestScore = 0.0;
+    QString            bestMatch;
+    QVector<LyricLine> bestLyrics;
+    const auto         entries = file->absoluteDir().entryInfoList(
+        {QStringLiteral("*.lrc"), QStringLiteral("*.qrc"), QStringLiteral("*.yrc"), QStringLiteral("*.ttml")},
+        QDir::Files
+    );
+    const auto priority = [](const QString& path) {
+        static const QStringList kOrder{
+            QStringLiteral("lrc"),
+            QStringLiteral("qrc"),
+            QStringLiteral("yrc"),
+            QStringLiteral("ttml"),
+        };
+        return kOrder.indexOf(QFileInfo(path).suffix().toLower());
+    };
     for (const auto& i : entries) {
         if (!i.isFile() || !isLyricSuffix(i.suffix())) continue;
         const double score = i.completeBaseName() == matchName ? 1.0 : fuzzyLrcMatch(matchName, i.completeBaseName());
-        const auto   priority = [](const QString& path) {
-            return QStringList{"lrc", "qrc", "yrc", "ttml"}.indexOf(QFileInfo(path).suffix().toLower());
-        };
         if (score >= 0.35
             && (score > bestScore || (score == bestScore && priority(i.filePath()) > priority(bestMatch)))) {
             QFile candidate(i.absoluteFilePath());
-            if (!candidate.open(QIODevice::ReadOnly) || candidate.size() > 2 * 1024 * 1024
-                || parseLyrics(QString::fromUtf8(candidate.readAll())).isEmpty())
-                continue;
-            bestScore = score;
-            bestMatch = i.absoluteFilePath();
+            if (!candidate.open(QIODevice::ReadOnly) || candidate.size() > 2 * 1024 * 1024) continue;
+            auto parsed = parseLyrics(QString::fromUtf8(candidate.readAll()));
+            if (parsed.isEmpty()) continue;
+            bestScore  = score;
+            bestMatch  = i.absoluteFilePath();
+            bestLyrics = std::move(parsed);
         }
     }
     if (!bestMatch.isEmpty()) {
@@ -234,13 +244,15 @@ void MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file, bool showPlayerU
     }
     PEN_CALL(void*, "_ZN13YMediaManager9playAudioERK18YColumnMediaEntityb", void*, YColumnMediaEntity*, bool)
     (YPointer<YMediaManager>::getInstance(), entity, true);
-    loadLyrics(bestMatch);
+    setLyrics(std::move(bestLyrics));
     // 只有用户主动选曲才把播放页调到前台 —— 宿主也是这个约定（音频页列表选曲后由 QML
     // YYoudaoAudioPageColumnView.qml 自己调 YGlobal::showAudioPlayer）；曲末自动切曲弹页会打断用户当前页面。
     if (showPlayerUi) {
         PEN_CALL(void*, "_ZN7YGlobal15showAudioPlayerEv", void*)(YPointer<YGlobal>::getInstance());
     }
-    delete entity;
+    // 必须调用宿主析构函数以释放 d_ptr 等成员，再用 delete[] 释放原始缓冲区。
+    PEN_CALL(void, "_ZN18YColumnMediaEntityD1Ev", void*)(entity);
+    delete[] memory;
     entity = nullptr; // entity is copied.
     if (*(PlayState*)((uintptr_t*)YPointer<YMediaPlayerManager>::getInstance() + 168) != PlayState::PLAYING) {
         PEN_CALL(void, "_ZN19YMediaPlayerManager13onClickedPlayEv", void*)
@@ -855,6 +867,7 @@ void MusicPlayer::seekToPosition(qint64 position) {
 
 void MusicPlayer::stop() {
     saveProgress();
+    PlaybackProgress::getInstance().flushNow();
     mProgressTimer.stop();
     mResumeTimer.stop();
     cancelOnlineLyrics();

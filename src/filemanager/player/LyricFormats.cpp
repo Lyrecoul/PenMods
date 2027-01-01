@@ -2,8 +2,10 @@
 #include "LyricTimeline.h"
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QRegularExpression>
 #include <QStringList>
+#include <QTextBoundaryFinder>
 #include <QXmlStreamReader>
 #include <algorithm>
 #include <cmath>
@@ -31,6 +33,70 @@ qint64 xmlTime(const QString& text) {
     }
     return std::isfinite(value) && value >= 0 && value <= 604800000 ? qRound64(value) : -1;
 }
+// 直接规范化（排序、按时间戳合并译文、校验时间与字素边界），避免 serialize → reparse 二次开销。
+QVector<LyricLine> normalizeLyrics(const QVector<LyricLine>& input) {
+    QMap<qint64, LyricLine> merged;
+    for (const auto& raw : input) {
+        const qint64 time = qMax<qint64>(0, raw.time);
+        QString      text = raw.text;
+        text.replace(QLatin1Char('\n'), QLatin1Char(' '));
+        text = text.trimmed();
+
+        QVector<LyricCue> cues;
+        cues.reserve(raw.cues.size());
+        int    cursor = 0;
+        qint64 prev   = time;
+        bool   valid  = true;
+        for (const auto& cue : raw.cues) {
+            if (cue.end <= cursor || cue.end > text.size()) continue;
+            const qint64 cTime  = qMax<qint64>(0, cue.time);
+            const qint64 cUntil = cue.until >= 0 ? qMax<qint64>(0, cue.until) : -1;
+            if (cTime < prev || (cUntil >= 0 && cUntil < cTime)) {
+                valid = false;
+                break;
+            }
+            cues.append({cTime, cue.end, cUntil});
+            cursor = cue.end;
+            prev   = cUntil >= 0 ? cUntil : cTime;
+        }
+        if (valid && !cues.isEmpty()) {
+            QTextBoundaryFinder boundaries(QTextBoundaryFinder::Grapheme, text);
+            for (const auto& cue : cues) {
+                boundaries.setPosition(cue.end);
+                if (!boundaries.isAtBoundary()) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if (!valid) cues.clear();
+
+        auto it = merged.find(time);
+        if (it == merged.end()) {
+            merged.insert(time, {time, text, raw.translation, cues});
+        } else {
+            if (it->text.isEmpty() && !text.isEmpty()) {
+                it->text = text;
+                it->cues = cues;
+            } else if (!text.isEmpty() && it->text != text && !it->translation.split('\n').contains(text)) {
+                if (!it->translation.isEmpty()) it->translation += QLatin1Char('\n');
+                it->translation += text;
+            }
+            for (const auto& t : raw.translation.split('\n')) {
+                if (t.isEmpty() || it->text == t || it->translation.split('\n').contains(t)) continue;
+                if (!it->translation.isEmpty()) it->translation += QLatin1Char('\n');
+                it->translation += t;
+            }
+        }
+    }
+    QVector<LyricLine> result;
+    result.reserve(merged.size());
+    for (auto it = merged.constBegin(); it != merged.constEnd(); ++it) {
+        result.append(it.value());
+    }
+    return result;
+}
+
 QVector<LyricLine> parseTtml(const QString& source) {
     QXmlStreamReader xml(source);
     struct Frame {
@@ -111,7 +177,7 @@ QVector<LyricLine> parseTtml(const QString& source) {
     }
     if (xml.hasError() || !valid) return {};
     if (!qrcContent.isEmpty() && qrcContent.trimmed().startsWith('[')) return parseExtendedLyrics(qrcContent);
-    return parseLyrics(serializeLyrics(rows)); // Apply shared ordering and grapheme validation.
+    return normalizeLyrics(rows);
 }
 } // namespace
 bool isLyricSuffix(const QString& suffix) {
@@ -212,6 +278,6 @@ QVector<LyricLine> parseExtendedLyrics(const QString& source) {
         if (!valid) row.cues.clear();
         rows.append(row);
     }
-    return parseLyrics(serializeLyrics(rows));
+    return normalizeLyrics(rows);
 }
 } // namespace mod::filemanager

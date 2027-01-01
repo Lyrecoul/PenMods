@@ -4,6 +4,7 @@
 
 #include "common/service/Singleton.h"
 
+#include <QElapsedTimer>
 #include <QJsonObject>
 #include <QObject>
 
@@ -24,7 +25,7 @@ public:
         bool             operator==(const MediaFile& other) const;
     };
 
-    static constexpr int SaveIntervalMs = 15000;
+    static constexpr int SaveIntervalMs = 90000;
 
     bool   enabled() const { return mEnabled; }
     void   setEnabled(bool enabled);
@@ -32,6 +33,7 @@ public:
     void   save(const MediaFile& media, qint64 position, qint64 duration);
     void   forget(const MediaFile& media);
     void   removePath(const QString& path, bool directory);
+    void   flushNow();
 
 signals:
     void enabledChanged();
@@ -39,14 +41,16 @@ signals:
 private:
     friend Singleton<PlaybackProgress>;
     PlaybackProgress();
+    ~PlaybackProgress() override;
 
     void load();
     void flush();
 
-    bool        mEnabled;
-    bool        mLoaded{false};
-    bool        mDirty{false};
-    QJsonObject mRecords;
+    bool          mEnabled;
+    bool          mLoaded{false};
+    bool          mDirty{false};
+    QElapsedTimer mLastFlush;
+    QJsonObject   mRecords;
 };
 
 } // namespace mod::filemanager

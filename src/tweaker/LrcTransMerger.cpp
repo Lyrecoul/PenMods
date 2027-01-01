@@ -19,12 +19,7 @@ PEN_HOOK(void, _ZN19YMediaPlayerManager15loadLrcFromFileERK7QString, void* self,
         return;
     }
     player.loadLyrics(*path);
-    QFile file(*path);
-    if (!file.open(QIODevice::ReadOnly) || file.size() > 2 * 1024 * 1024) {
-        origin(self, path);
-        return;
-    }
-    const auto lines = mod::filemanager::parseLyrics(QString::fromUtf8(file.readAll()));
+    const auto& lines = player.lyrics();
     if (lines.isEmpty()) {
         origin(self, path);
         return;

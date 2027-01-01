@@ -61,8 +61,10 @@ void LyricLineItem::setPlayedColor(const QColor& value) {
 void LyricLineItem::setPosition(qint64 value) {
     if (mPosition == value) return;
     mPosition = value;
-    updateFocus();
-    if (mActive) update();
+    if (mActive) {
+        updateFocus();
+        update();
+    }
     emit positionChanged();
 }
 void LyricLineItem::setActive(bool value) {

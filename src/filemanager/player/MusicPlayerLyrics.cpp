@@ -21,6 +21,11 @@ void MusicPlayer::clearLyrics() {
     emit lyricsChanged();
 }
 
+void MusicPlayer::setLyrics(QVector<LyricLine> lines) {
+    mLyrics = std::move(lines);
+    emit lyricsChanged();
+}
+
 void MusicPlayer::loadLyrics(const QString& path) {
     QFile file(path);
     mLyrics.clear();

@@ -57,8 +57,10 @@ public:
     QVariantList        lyricRows() const;
     bool                hasTimeline() const { return !mLyrics.isEmpty(); }
     bool                hasLyricTranslation() const;
-    void                loadLyrics(const QString& path);
-    void                clearLyrics();
+    void                        loadLyrics(const QString& path);
+    void                        setLyrics(QVector<LyricLine> lines);
+    const QVector<LyricLine>&   lyrics() const { return mLyrics; }
+    void                        clearLyrics();
     Q_INVOKABLE int     lyricIndex(qint64 position) const { return lyricLineAt(mLyrics, position); }
     Q_INVOKABLE QString lyricText(int index, qint64 position, const QString& played, const QString& pending) const;
     bool                lyricBusy() const { return mLyricReply; }

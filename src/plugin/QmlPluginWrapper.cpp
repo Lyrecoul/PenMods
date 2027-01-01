@@ -45,6 +45,7 @@ QJsonObject QmlPluginWrapper::getPluginInfo(int index) {
 }
 
 bool QmlPluginWrapper::setPluginEnabled(const QString& pluginId, bool enabled) {
+    // pluginsChanged already forwards the completed state to QML.
     return m_pluginManager->togglePlugin(resolvePluginId(pluginId), enabled);
 }
 

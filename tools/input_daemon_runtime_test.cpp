@@ -53,6 +53,7 @@ namespace mod {
 void Logger::_applyLevelFromConfig(const std::string&) {}
 Event::Event() = default;
 HeadsetControls::HeadsetControls() : Logger("HeadsetControls") {}
+HeadsetControls::~HeadsetControls() = default;
 BatteryInfo::BatteryInfo() = default;
 bool    BatteryInfo::isCharging() const { return false; }
 bool    BatteryInfo::isOnExternalPower() const { return false; }
@@ -72,6 +73,9 @@ void AudioDaemon::ensureOutput(const QString&) {}
 void AudioDaemon::recoverOutput(const QString&) {}
 void AudioDaemon::acquireFilePlayback() {}
 void AudioDaemon::releaseFilePlayback() {}
+bool AudioDaemon::acquirePlayback(const QString&) { return false; }
+bool AudioDaemon::releasePlayback(const QString&) { return false; }
+bool AudioDaemon::hasPlayback(const QString&) const { return false; }
 ReadingLoop::ReadingLoop() = default;
 bool   ReadingLoop::active() const { return false; }
 double ReadingLoop::interruptionEpoch() const { return 0; }

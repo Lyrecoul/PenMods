@@ -17,6 +17,7 @@
 #include "mod/Config.h"
 
 #include <QDir>
+#include <QFile>
 #include <QMetaObject>
 #include <QPointer>
 #include <QRunnable>
@@ -26,6 +27,7 @@
 
 #include <fcntl.h>
 #include <linux/input.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -50,7 +52,7 @@ private:
     std::function<void()> mCallback;
 };
 
-constexpr int kScanIntervalMs = 2000;
+constexpr int kHotplugDebounceMs = 200;
 // 单击要等窗口结束才能确定不是双击/三击；380ms 是 Lead 指定的 350–400ms 区间。
 constexpr int kClickWindowMs = 380;
 // 每次按键的 0-100 音量步长（厂商数字耳机脚本内部用 20，偏粗；这里取 5 便于细调）。
@@ -77,7 +79,65 @@ struct HeadsetControls::OpenDevice {
 HeadsetControls::HeadsetControls() : Logger("HeadsetControls") {
     mClickTimer.setSingleShot(true);
     connect(&mClickTimer, &QTimer::timeout, this, &HeadsetControls::_flushClickWindow);
+    mScanTimer.setSingleShot(true);
+    mScanTimer.setInterval(kHotplugDebounceMs);
+    connect(&mScanTimer, &QTimer::timeout, this, [this]() { _scan("hotplug"); });
     connect(&Event::getInstance(), &Event::uiCompleted, this, &HeadsetControls::onUiCompleted);
+}
+
+HeadsetControls::~HeadsetControls() {
+    _cleanupHotplugWatch();
+    _closeDevices();
+}
+
+void HeadsetControls::_setupHotplugWatch() {
+    if (mInotifyFd >= 0) return;
+    mInotifyFd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (mInotifyFd < 0) {
+        warn("耳机线控：inotify_init1 失败（{}）", std::strerror(errno));
+        return;
+    }
+    mInotifyWd = inotify_add_watch(mInotifyFd, "/dev/input", IN_CREATE | IN_DELETE | IN_ATTRIB);
+    if (mInotifyWd < 0) {
+        warn("耳机线控：无法监听 /dev/input（{}）", std::strerror(errno));
+        ::close(mInotifyFd);
+        mInotifyFd = -1;
+        return;
+    }
+    mInotifyNotifier = new QSocketNotifier(mInotifyFd, QSocketNotifier::Read, this);
+    connect(mInotifyNotifier, &QSocketNotifier::activated, this, &HeadsetControls::_onHotplugReadable);
+}
+
+void HeadsetControls::_cleanupHotplugWatch() {
+    if (mInotifyNotifier) {
+        mInotifyNotifier->setEnabled(false);
+        delete mInotifyNotifier;
+        mInotifyNotifier = nullptr;
+    }
+    if (mInotifyFd >= 0) {
+        if (mInotifyWd >= 0) {
+            inotify_rm_watch(mInotifyFd, mInotifyWd);
+            mInotifyWd = -1;
+        }
+        ::close(mInotifyFd);
+        mInotifyFd = -1;
+    }
+}
+
+void HeadsetControls::_onHotplugReadable() {
+    if (mInotifyFd < 0) return;
+    alignas(struct inotify_event) char buf[4096];
+    bool                               hit = false;
+    for (;;) {
+        const ssize_t n = ::read(mInotifyFd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        hit = true;
+    }
+    if (hit) mScanTimer.start();
 }
 
 void HeadsetControls::onUiCompleted() {
@@ -90,21 +150,20 @@ void HeadsetControls::onUiCompleted() {
         }
         if (!mTimerStarted) {
             mTimerStarted = true;
-            mScanTimer.setInterval(kScanIntervalMs);
-            mScanTimer.setSingleShot(false);
-            connect(&mScanTimer, &QTimer::timeout, this, [this]() { _scan("poll"); });
-            mScanTimer.start();
+            _setupHotplugWatch();
         }
         _scan("ui-completed");
     } catch (const std::exception& e) {
         error("耳机线控初始化异常，已按关闭处理（{}）", e.what());
         mEnabled = false;
         mScanTimer.stop();
+        _cleanupHotplugWatch();
         mTimerStarted = false;
     } catch (...) {
         error("耳机线控初始化未知异常，已按关闭处理");
         mEnabled = false;
         mScanTimer.stop();
+        _cleanupHotplugWatch();
         mTimerStarted = false;
     }
 }
@@ -438,11 +497,22 @@ void HeadsetControls::_onVolumeKey(bool up) {
     }
     if (!mVolumeLogOnce) {
         mVolumeLogOnce = true;
-        // 记录厂商脚本是否在跑，供真机日志判断“是否双调”：厂商脚本的 evtest 输出块缓冲，
-        // 正常短按不生效；若未来厂商修复，可把 headset.handle_volume 置 false。
-        // 注意：厂商脚本以 `sh /usr/bin/dig_headset_sevice` 运行，`pidof dig_headset_sevice`
-        // 匹配不到脚本名，必须用 ps 看完整命令行。
-        const std::string vendor = exec("ps w | grep -F 'dig_headset_sevice' | grep -v grep | head -n 1");
+        // Scan /proc/<pid>/cmdline directly instead of spawning ps | grep | head.
+        std::string vendor;
+        QDir        proc(QStringLiteral("/proc"));
+        for (const auto& entry : proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+            bool ok = false;
+            entry.toInt(&ok);
+            if (!ok) continue;
+            QFile cmdline(QStringLiteral("/proc/%1/cmdline").arg(entry));
+            if (!cmdline.open(QIODevice::ReadOnly)) continue;
+            QByteArray raw = cmdline.readAll();
+            if (raw.contains("dig_headset_sevice")) {
+                raw.replace('\0', ' ');
+                vendor = raw.trimmed().toStdString();
+                break;
+            }
+        }
         info(
             "耳机线控：接管音量键（step={}）；厂商 dig_headset_sevice={}",
             kVolumeStep,

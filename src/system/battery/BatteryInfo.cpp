@@ -6,6 +6,7 @@
 
 #include "system/battery/BatteryInfo.h"
 #include "system/input/InputDaemon.h"
+#include "system/input/ScreenManager.h"
 
 #include "base/Hook.h"
 #include "common/Event.h"
@@ -19,6 +20,8 @@
 #include <cstdlib>
 
 #if PL_BUILD_YDP02X
+constexpr auto DESIGN_BATTERY_FULL = 1000.0;
+#else
 constexpr auto DESIGN_BATTERY_FULL = 1000.0;
 #endif
 
@@ -153,6 +156,22 @@ BatteryInfo::BatteryInfo() {
         // 就是正确图标状态；随后开始 2s 轮询。
         _refreshCharging();
         mChargeTimer.start();
+    });
+    connect(&Event::getInstance(), &Event::beforeUiInitialization, this, [this](QQuickView&, QQmlContext*) {
+        connect(
+            &ScreenManager::getInstance(),
+            &ScreenManager::screenStatusChanged,
+            this,
+            [this](bool on) {
+                if (on) {
+                    _refreshCharging();
+                    if (!mChargeTimer.isActive()) mChargeTimer.start();
+                } else {
+                    mChargeTimer.stop();
+                }
+            },
+            Qt::UniqueConnection
+        );
     });
 }
 
@@ -377,6 +396,14 @@ void BatteryInfo::_refreshCharging() {
     bool         nativeCharging      = false;
     nativeChargingKnown              = readNativeCharging(nativeCharging);
 
+    // Fast path: when authoritative native charging state is unchanged and heartbeat
+    // is not due, skip polling 4-5 battery sysfs nodes and every supply directory.
+    if (nativeChargingKnown && nativeCharging == mCharging && mCandidateCharging == mCharging
+        && mLastHeartbeatMs > 0 && (now - mLastHeartbeatMs < kHeartbeatMs)) {
+        mLastRefreshMs = now;
+        return;
+    }
+
     // 1) 采样 + 趋势 + 自校准
     const Sample sample = _takeSample(now);
     _pushSample(sample);
@@ -580,8 +607,8 @@ void BatteryInfo::_refreshCharging() {
               .arg(mVoltageRising ? "↑" : "");
     ev << QString("streak=+%1/-%2").arg(mCurrentChargingStreak).arg(mCurrentDischargingStreak);
     ev << QString("noRecentI=%1").arg(noRecentCurrentEvidence ? "1" : "0");
-    ev << QString("holding=%1s").arg((now - mLastChargingEvidenceMs) / 1000);
-    const QString evidence = ev.join(" ");
+    const QString evidenceCore = ev.join(" ");
+    const QString evidence = evidenceCore + QString(" holding=%1s").arg((now - mLastChargingEvidenceMs) / 1000);
 
     mLastRefreshMs = now;
 
@@ -612,7 +639,9 @@ void BatteryInfo::_refreshCharging() {
         }
     }
 
-    if (evidence != mChargeEvidence) {
+    static QString lastCore;
+    if (evidenceCore != lastCore) {
+        lastCore        = evidenceCore;
         mChargeEvidence = evidence;
         emit chargeEvidenceChanged();
     }
@@ -631,7 +660,9 @@ void BatteryInfo::_applyCharging(bool charging, const QString& evidence) {
         mLastHardOffMs         = QDateTime::currentMSecsSinceEpoch();
         mCurrentChargingStreak = 0; // 熄灭后旧的"连续充电采样"作废
     }
-    if (evidence != mChargeEvidence) {
+    static QString lastCore;
+    if (evidenceCore != lastCore) {
+        lastCore        = evidenceCore;
         mChargeEvidence = evidence;
         emit chargeEvidenceChanged();
     }

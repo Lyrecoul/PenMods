@@ -177,6 +177,7 @@ public:
                 .arg(iaccev)
         );
         if (closed) closed(reason);
+        deleteLater();
     }
 
     void flush() {
@@ -829,7 +830,8 @@ void HfpBattery::onRetryTimer() {
 }
 
 void HfpBattery::idleScan() {
-    if (!mRegistered || bluetooth::activity().adapterOff || bluetooth::activity().reconnectBusy) return;
+    if (!mRegistered || mDevices.isEmpty() || bluetooth::activity().adapterOff || bluetooth::activity().reconnectBusy)
+        return;
     for (const auto& device : mDevices) {
         if (mConnections.contains(device) || mPending.contains(device) || mAttempted.contains(device)) continue;
         if (mSessions.value(device).attempts >= kSessionMaxAttempts) continue; // 预算耗尽：只等事件/用户刷新
@@ -843,9 +845,8 @@ void HfpBattery::Release() {
     ++mEpoch;
     const auto devices = mConnections.keys();
     for (const auto& device : devices) {
-        if (auto* connection = mConnections.value(device)) connection->stop(QStringLiteral("released"));
+        if (auto* connection = mConnections.take(device)) connection->stop(QStringLiteral("released"));
     }
-    qDeleteAll(mConnections);
     mConnections.clear();
     mAttempted.clear();
     mPending.clear();

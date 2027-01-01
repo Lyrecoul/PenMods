@@ -24,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <sstream>
@@ -249,7 +250,12 @@ private:
                     || (!periodic && !rearm && mCurrent.configRevision == mInstalledRevision && !_daemonPids().empty());
                 ok = unchanged || _apply(mCurrent.reason.c_str(), rearm);
                 if (ok && mCurrent.configure) mInstalledRevision = mCurrent.configRevision;
-                ok = syncPause() && ok;
+                std::string known;
+                if (!unchanged) {
+                    std::lock_guard<std::mutex> g(mMutex);
+                    known = mKnownPids;
+                }
+                ok = syncPause(known) && ok;
             } catch (const std::exception& e) {
                 error("input daemon worker failed: {}", e.what());
             } catch (...) {
@@ -270,9 +276,9 @@ private:
         }
     }
 
-    bool syncPause() {
+    bool syncPause(const std::string& knownPids = {}) {
         // Discovery may be slow. Take the latest intent only after it returns.
-        const auto pids = _daemonPids();
+        const auto pids = knownPids.empty() ? _daemonPids() : knownPids;
         std::unique_lock<std::mutex> lock(mMutex);
         if (mClosing || !mDesired.controlPause) return true;
         if (pids.empty()) return false;
@@ -912,7 +918,7 @@ bool InputDaemon::Backend::_waitForDaemonState(bool running, int timeoutMs) {
 }
 
 std::string InputDaemon::Backend::_daemonPids() {
-    // exec() 在 popen 失败时会抛 std::runtime_error；这个值被日志/Qt 槽路径调用，不能外抛。
+#ifdef PENMODS_INPUT_TEST_ROOT
     try {
         auto pids = exec("pidof input-event-daemon");
         std::lock_guard<std::mutex> lock(mMutex);
@@ -922,6 +928,51 @@ std::string InputDaemon::Backend::_daemonPids() {
         warn("pidof input-event-daemon 执行失败：{}", e.what());
         return {};
     }
+#else
+    // Linux truncates /proc/<pid>/comm to TASK_COMM_LEN - 1 (15 bytes), so
+    // "input-event-daemon" (18 bytes) becomes "input-event-dae". Confirm the
+    // full argv[0] basename via /proc/<pid>/cmdline to avoid false matches.
+    constexpr const char* kCommPrefix = "input-event-dae";
+    auto isDaemonPid = [](const std::string& pidStr) -> bool {
+        std::ifstream comm("/proc/" + pidStr + "/comm");
+        std::string   name;
+        if (!comm.good() || !std::getline(comm, name) || name != kCommPrefix) {
+            return false;
+        }
+        std::ifstream cmd("/proc/" + pidStr + "/cmdline", std::ios::binary);
+        std::string   argv0;
+        if (!cmd.good() || !std::getline(cmd, argv0, '\0')) {
+            return false;
+        }
+        const auto slash = argv0.rfind('/');
+        const auto base  = slash == std::string::npos ? argv0 : argv0.substr(slash + 1);
+        return base == kDaemonName;
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (!mKnownPids.empty() && mKnownPids.find(' ') == std::string::npos && isDaemonPid(mKnownPids)) {
+            return mKnownPids;
+        }
+    }
+
+    // Fallback: scan /proc directly instead of spawning /bin/sh + pidof.
+    std::string found;
+    QDir        proc(QStringLiteral("/proc"));
+    for (const auto& entry : proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        bool ok = false;
+        entry.toInt(&ok);
+        if (!ok) continue;
+        const std::string pidStr = entry.toStdString();
+        if (isDaemonPid(pidStr)) {
+            if (!found.empty()) found += ' ';
+            found += pidStr;
+        }
+    }
+    std::lock_guard<std::mutex> lock(mMutex);
+    mKnownPids = found;
+    return found;
+#endif
 }
 
 void InputDaemon::Backend::_logState(const char* phase, const char* reason) {

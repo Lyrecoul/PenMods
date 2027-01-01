@@ -8,6 +8,7 @@
 
 #include "common/service/Logger.h"
 
+#include <QSocketNotifier>
 #include <QTimer>
 
 #include <vector>
@@ -66,6 +67,8 @@ public:
         bool           previous         = false;
     };
 
+    ~HeadsetControls() override;
+
     void onUiCompleted();
 
     bool enabled() const { return mEnabled; }
@@ -118,14 +121,21 @@ private:
 
     void _dispatchPrevious();
 
+    void _setupHotplugWatch();
+    void _cleanupHotplugWatch();
+    void _onHotplugReadable();
+
     bool mEnabled        = false;
     bool mHandleVolume   = true;
     bool mTimerStarted   = false;
     bool mScanInProgress = false;
     bool mVolumeLogOnce  = false;
 
-    QTimer mScanTimer;
-    QTimer mClickTimer;
+    int              mInotifyFd      = -1;
+    int              mInotifyWd      = -1;
+    QSocketNotifier* mInotifyNotifier = nullptr;
+    QTimer           mScanTimer;
+    QTimer           mClickTimer;
     int    mClickCount = 0;
 
     std::vector<DeviceInfo>  mDevices;

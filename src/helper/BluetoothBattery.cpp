@@ -523,6 +523,15 @@ void BluetoothBattery::refreshMeasurements(bool userInitiated) {
 
 void BluetoothBattery::periodicRefresh() {
     cleanupStaleRequests();
+    if (bluetooth::activity().adapterOff) return;
+    bool anyConnected = false;
+    for (auto it = mObjects.cbegin(); it != mObjects.cend(); ++it) {
+        if (it.value().contains(kDevice) && connected(it.key())) {
+            anyConnected = true;
+            break;
+        }
+    }
+    if (!anyConnected) return;
     refreshMeasurements(false);
 }
 

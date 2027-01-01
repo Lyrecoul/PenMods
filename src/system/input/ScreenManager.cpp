@@ -138,13 +138,21 @@ bool ScreenManager::eventFilter(QObject* watched, QEvent* event) {
     case QEvent::TabletPress:
     case QEvent::TabletMove:
     case QEvent::TabletRelease:
-        resetInactivityTimer();
+        mLastActivity.restart();
+        if (mAutoShutdownDuration > 0 && !mInactivityTimer.isActive()) {
+            mInactivityTimer.start(mAutoShutdownDuration * 1000);
+        }
         break;
     case QEvent::MouseMove: {
         // Only treat dragging/scrolling as activity; a bare hover would let touch
         // noise keep the pen awake forever.
         auto* mouseEvent = static_cast<QMouseEvent*>(event);
-        if (mouseEvent->buttons() != Qt::NoButton) resetInactivityTimer();
+        if (mouseEvent->buttons() != Qt::NoButton) {
+            mLastActivity.restart();
+            if (mAutoShutdownDuration > 0 && !mInactivityTimer.isActive()) {
+                mInactivityTimer.start(mAutoShutdownDuration * 1000);
+            }
+        }
         break;
     }
     default:
@@ -234,11 +242,21 @@ void ScreenManager::onScreenOff() {
 }
 
 void ScreenManager::resetInactivityTimer() {
+    mLastActivity.restart();
     if (mAutoShutdownDuration > 0) mInactivityTimer.start(mAutoShutdownDuration * 1000);
     else mInactivityTimer.stop();
 }
 
 void ScreenManager::onInactivityTimeout() {
+    // Check elapsed monotonic time since last high-frequency input event.
+    if (mAutoShutdownDuration > 0 && mLastActivity.isValid()) {
+        const qint64 limitMs   = static_cast<qint64>(mAutoShutdownDuration) * 1000;
+        const qint64 elapsedMs = mLastActivity.elapsed();
+        if (elapsedMs < limitMs) {
+            mInactivityTimer.start(static_cast<int>(limitMs - elapsedMs));
+            return;
+        }
+    }
     // Only inactivity shutdown is deferred by playback. A music sleep timer is
     // an explicit request to stop listening and must still be able to power off.
     if (mAudioLockActive) {

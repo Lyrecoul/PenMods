@@ -93,8 +93,10 @@ AudioDaemon::AudioDaemon() : Logger("AudioDaemon") {
         QDir().mkpath(mWakeLockDir);
         // 初始化 inotify 监控锁目录
         _initInotify();
-        // 启动状态重评估定时器
-        mCleanupTimer->start(15000);
+        // 仅在活跃或存在外部锁时启动重评估定时器，空闲时零唤醒。
+        if (_countWakeLocks() > 0 || mRefCount > 0 || mState != AudioDaemonState::IDLE) {
+            mCleanupTimer->start(15000);
+        }
         info("AudioDaemon 就绪。closeDelayMs={}, wakelock_dir={}", mCloseDelayMs, mWakeLockDir.toStdString());
     });
 }
@@ -327,7 +329,7 @@ int AudioDaemon::_countWakeLocks() {
 
         bool  ok   = false;
         pid_t pid  = pidData.toInt(&ok);
-        if (ok && kill(pid, 0) == 0) {
+        if (ok && pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)) {
             // 进程存活，这是一个有效的锁
             count++;
         } else {
@@ -375,48 +377,53 @@ void AudioDaemon::_onInotifyReady(int fd) {
         return;
     }
 
-    // 使用固定大小缓冲区循环读取（避免 VLA 栈溢出）
-    // sizeof(struct inotify_event) + NAME_MAX + 1 是单个事件的最大尺寸
-    // 乘以 64 足够一次性处理任意批量事件
-    union {
-        char     raw[64 * (sizeof(struct inotify_event) + NAME_MAX + 1)];
-        uint64_t align;
-    } buf;
-    constexpr size_t kBufSize = sizeof(buf.raw);
+    // 固定 4 KiB 缓冲区循环排空 inotify 队列，避免 17 KiB 栈分配。
+    alignas(struct inotify_event) char raw[4096];
+    bool                               dirDeleted = false;
+    bool                               anyEvent   = false;
+    bool                               fatalError = false;
 
-    auto n = read(mInotifyFd, buf.raw, kBufSize);
-    if (n > 0) {
-        // 扫描事件，检查是否有 IN_DELETE_SELF（监控目录被删）
-        bool dirDeleted = false;
+    for (;;) {
+        const ssize_t n = read(mInotifyFd, raw, sizeof(raw));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                error("inotify read 错误: {}", strerror(errno));
+                fatalError = true;
+            }
+            break;
+        }
+        if (n == 0) break;
+        anyEvent = true;
         size_t offset = 0;
         while (offset < static_cast<size_t>(n)) {
-            auto* event = reinterpret_cast<struct inotify_event*>(buf.raw + offset);
+            auto* event = reinterpret_cast<struct inotify_event*>(raw + offset);
             if (event->mask & IN_DELETE_SELF) {
                 dirDeleted = true;
             }
             offset += sizeof(struct inotify_event) + event->len;
         }
+    }
 
+    if (anyEvent) {
         if (dirDeleted) {
-            // 监控目录被删，重新创建并添加 watch
             info("inotify 监控目录被删除，重新创建并添加 watch");
             QDir().mkpath(mWakeLockDir);
             if (mInotifyWd >= 0) {
                 inotify_rm_watch(mInotifyFd, mInotifyWd);
             }
             auto dirPath = mWakeLockDir.toStdString();
-            mInotifyWd = inotify_add_watch(mInotifyFd,
-                                            dirPath.c_str(),
-                                            IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVED_FROM | IN_MOVED_TO);
+            mInotifyWd = inotify_add_watch(
+                mInotifyFd,
+                dirPath.c_str(),
+                IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVED_FROM | IN_MOVED_TO
+            );
             if (mInotifyWd < 0) {
                 error("重新添加 inotify watch 失败: {}", strerror(errno));
             }
         }
-
-        // 防抖：50ms 内的连续事件合并为一次状态检查
         _scheduleWakeLockCheck();
-    } else if (n < 0 && errno != EAGAIN) {
-        error("inotify read 错误: {}", strerror(errno));
+    } else if (fatalError) {
         // 严重的 inotify 错误，重建整个 inotify 实例
         if (mInotifyNotifier) {
             delete mInotifyNotifier;
@@ -435,8 +442,15 @@ void AudioDaemon::_onInotifyReady(int fd) {
 
 void AudioDaemon::_onWakeLockChange(bool refreshExternalOutput) {
     int fileLocks = _countWakeLocks();
-    info("wake lock 目录变更: fileLocks={}, refCount={}, state={}",
-          fileLocks, mRefCount, stateToString(mState));
+    const bool active = fileLocks > 0 || mRefCount > 0 || mState != AudioDaemonState::IDLE;
+    if (active) {
+        info("wake lock 目录变更: fileLocks={}, refCount={}, state={}",
+             fileLocks, mRefCount, stateToString(mState));
+        if (!mCleanupTimer->isActive()) mCleanupTimer->start(15000);
+    } else {
+        debug("wake lock 空闲检查: fileLocks=0, refCount=0, state={}", stateToString(mState));
+        mCleanupTimer->stop();
+    }
 
     if (fileLocks > 0 || mRefCount > 0) {
         // 有新的唤醒锁创建（外部进程 touch 了锁文件），需要确保音频输出已打开

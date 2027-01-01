@@ -5,6 +5,7 @@
  */
 
 #include "system/input/ScreenGrabber.h"
+#include "system/input/ScreenManager.h"
 
 #include "common/Event.h"
 
@@ -37,8 +38,24 @@ ScreenGrabber::ScreenGrabber() : Logger("ScreenGrabber") {
 
     connect(&Event::getInstance(), &Event::uiCompleted, this, [this]() {
         if (!mTimer) return;
-        mTimer->start();
-        info("轮询已启动 {}ms", mTimer->interval());
+        if (ScreenManager::getInstance().isScreenOn()) mTimer->start();
+        info("轮询已就绪 {}ms", mTimer->interval());
+    });
+    connect(&Event::getInstance(), &Event::beforeUiInitialization, this, [this](QQuickView&, QQmlContext*) {
+        connect(
+            &ScreenManager::getInstance(),
+            &ScreenManager::screenStatusChanged,
+            this,
+            [this](bool on) {
+                if (!mTimer) return;
+                if (on) {
+                    if (!mTimer->isActive()) mTimer->start();
+                } else {
+                    mTimer->stop();
+                }
+            },
+            Qt::UniqueConnection
+        );
     });
 
     // 1 秒一次，代价只是两次 stat()。不用 QFileSystemWatcher 是因为设备上

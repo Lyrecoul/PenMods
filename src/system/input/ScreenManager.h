@@ -13,6 +13,7 @@
 
 #include "mod/Config.h"
 
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QTimer>
 
@@ -101,9 +102,10 @@ private:
     json        mCfg;
 
     int  mAutoSleepDuration;
-    int  mAutoShutdownDuration{0};
-    QTimer mInactivityTimer;
-    bool mIntelSleep;
+    int           mAutoShutdownDuration{0};
+    QTimer        mInactivityTimer;
+    QElapsedTimer mLastActivity;
+    bool          mIntelSleep;
     bool mIntelSleepAudioLock;
     bool mAudioLockActive = false;
 

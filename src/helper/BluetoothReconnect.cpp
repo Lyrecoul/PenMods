@@ -83,6 +83,7 @@ BluetoothReconnect::BluetoothReconnect(const QDBusConnection& bus)
     // 注意：打开蓝牙设置页不再重开重连轮次（M12），只有设备重新出现/适配器重新上电才会。
     mIdleTimer.setInterval(kIdleTickMs);
     connect(&mIdleTimer, &QTimer::timeout, this, [this]() {
+        if (bluetooth::activity().adapterOff || mDevices.isEmpty()) return;
         // 已有排程在等待时不要 arm()：否则低频兜底会不断重启单次定时器，导致它永远不到期。
         if (!mTimer.isActive()) arm();
     });

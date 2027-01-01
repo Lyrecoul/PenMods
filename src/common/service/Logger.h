@@ -34,10 +34,7 @@ protected:
 
 private:
     static spdlog::sink_ptr _getLoggingSink() {
-        static spdlog::sink_ptr sink = nullptr;
-        if (!sink) {
-            sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-        }
+        static spdlog::sink_ptr sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
         return sink;
     }
 

@@ -24,7 +24,7 @@ void Logger::_applyLevelFromConfig(const std::string& name) {
         return;
     }
     auto& levels = loggerCfg["levels"];
-    if (!levels.contains(name)) {
+    if (!levels.contains(name) || !levels[name].is_string()) {
         return;
     }
     std::string levelStr = levels[name].get<std::string>();

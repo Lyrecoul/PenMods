@@ -11,21 +11,23 @@
 
 #include <QHash>
 
+#include <shared_mutex>
+#include <string_view>
+
 namespace mod {
 
 class SymDB : public Singleton<SymDB>, private Logger {
 public:
-    size_t count();
+    size_t count() const;
 
-    void* query(const std::string& name);
+    void* query(std::string_view name);
 
 private:
     friend Singleton<SymDB>;
     explicit SymDB();
 
-    uint64 _getImageBase(const std::string& module);
-
-    QHash<uint32, uint64> mDatabase;
+    mutable std::shared_mutex mMutex;
+    QHash<uint64, uint64>     mDatabase;
 };
 
 } // namespace mod

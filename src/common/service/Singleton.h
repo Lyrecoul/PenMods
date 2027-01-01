@@ -14,10 +14,9 @@ template <typename T>
 class Singleton {
 public:
     static inline T& getInstance() {
-        static std::unique_ptr<T> instance = nullptr;
-        if (!instance) {
-            instance.reset(new T());
-        }
+        // C++11 thread-safe Meyers singleton; intentionally leaked to avoid
+        // QObject destruction after QCoreApplication teardown.
+        static T* instance = new T();
         return *instance;
     }
 

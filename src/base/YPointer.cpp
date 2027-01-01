@@ -25,7 +25,11 @@ void instance() {
     std::strcpy(symbol, front);
     std::strcat(symbol, mid);
     std::strcat(symbol, back);
-    YPointer<T>::setInstance(PEN_CALL(T*, symbol)());
+    if (auto fn = PEN_CALL(T*, symbol)) {
+        YPointer<T>::setInstance(fn());
+    } else {
+        spdlog::error("YPointerInitializer: missing symbol {}", symbol);
+    }
     delete[] symbol;
 }
 
@@ -42,12 +46,12 @@ void YPointerInitializer::onBeforeUiCompleted() {
     instance<YWordBookManager>();
     instance<YDictQueryEngine>();
 
-    YPointer<YMediaPlayerManager>::setInstance(
-        reinterpret_cast<YMediaPlayerManager*>(*(uint64**)PEN_SYM("_ZN10YSingletonI19YMediaPlayerManagerE1tE"))
-    );
-    YPointer<YBatteryManager>::setInstance(
-        reinterpret_cast<YBatteryManager*>(*(uint64**)PEN_SYM("_ZN10YSingletonI15YBatteryManagerE1tE"))
-    );
+    if (auto* mediaSlot = reinterpret_cast<uint64**>(PEN_SYM("_ZN10YSingletonI19YMediaPlayerManagerE1tE"))) {
+        YPointer<YMediaPlayerManager>::setInstance(reinterpret_cast<YMediaPlayerManager*>(*mediaSlot));
+    }
+    if (auto* batterySlot = reinterpret_cast<uint64**>(PEN_SYM("_ZN10YSingletonI15YBatteryManagerE1tE"))) {
+        YPointer<YBatteryManager>::setInstance(reinterpret_cast<YBatteryManager*>(*batterySlot));
+    }
 }
 
 } // namespace mod

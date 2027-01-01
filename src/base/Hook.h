@@ -13,7 +13,14 @@
 
 #define PEN_SYM(sym) (::mod::SymDB::getInstance().query(sym))
 
-#define PEN_CALL(ret_t, sym, args_t...) ((ret_t(*)(args_t))(PEN_SYM(sym)))
+#define PEN_CALL(ret_t, sym, args_t...)                                                                                \
+    ([&]() -> ret_t (*)(args_t) {                                                                                      \
+        static ret_t (*cached)(args_t) = nullptr;                                                                      \
+        if (!cached) {                                                                                                 \
+            cached = reinterpret_cast<ret_t (*)(args_t)>(PEN_SYM(sym));                                                \
+        }                                                                                                              \
+        return cached;                                                                                                 \
+    }())
 
 #define PEN_HOOK(ret_t, sym, args_t...) PEN_HOOK_ADDR(ret_t, sym, PEN_SYM(#sym), args_t)
 
@@ -21,8 +28,13 @@
     class HookRegistrar_##name {                                                                                       \
     public:                                                                                                            \
         explicit HookRegistrar_##name() {                                                                              \
-            if (DobbyHook(addr, (dobby_dummy_func_t)detour, (dobby_dummy_func_t*)&origin) != 0) {                      \
-                spdlog::error("Fail to hook: {} ({:#x}).", #name, reinterpret_cast<uint64>(addr));                     \
+            void* target = addr;                                                                                       \
+            if (!target) {                                                                                             \
+                spdlog::error("Fail to hook: {} (null address).", #name);                                              \
+                return;                                                                                                \
+            }                                                                                                          \
+            if (DobbyHook(target, (dobby_dummy_func_t)detour, (dobby_dummy_func_t*)&origin) != 0) {                    \
+                spdlog::error("Fail to hook: {} ({:#x}).", #name, reinterpret_cast<uint64>(target));                   \
             }                                                                                                          \
         }                                                                                                              \
         static ret_t (*origin)(args_t);                                                                                \

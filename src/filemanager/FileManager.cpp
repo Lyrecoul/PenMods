@@ -20,11 +20,10 @@
 #include <QDateTime>
 #include <QFile>
 #include <QHash>
-#include <QMutexLocker>
 #include <QProcess>
 #include <QQmlContext>
+#include <QSaveFile>
 #include <QSet>
-#include <QThread>
 #include <QTimer>
 #include <QUrl>
 
@@ -69,8 +68,11 @@ FileManager::FileManager() : QAbstractListModel(), Logger("FileManager") {
     });
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         context->setContextProperty("fileManager", this);
+        attachInotifyNotifier();
     });
 }
+
+FileManager::~FileManager() { cleanupInotify(); }
 
 int FileManager::rowCount(const QModelIndex& parent) const { return mProxyCount; };
 
@@ -79,27 +81,27 @@ QVariant FileManager::data(const QModelIndex& index, int role) const {
         return {};
     }
 
-    const size_t row = index.row();
-    if (row < 0 || row > (size_t)mProxyCount - 1) {
+    const int row = index.row();
+    if (row < 0 || row >= mProxyCount || static_cast<size_t>(row) >= mEntities.size()) {
         return {};
     }
 
-    auto& entity = mEntities.at(row);
+    auto& entity = mEntities.at(static_cast<size_t>(row));
 
     auto getSizeString = [&]() -> QString {
-        auto size = entity->size();
+        qint64 size = entity->size();
         if (size <= 0) {
-            return "0B";
+            return QStringLiteral("0B");
         }
-        QList<QString> units = {"B", "KB", "MB", "GB"};
-        for (int i = 1; i < units.size() + 1; i++) {
-            auto step = pow(1024, i);
-            if ((double)size <= step) {
-                return QString::number((double)size / step * 1024.0, 'f', 0) + units.at(i - 1);
+        static constexpr const char* kUnits[] = {"B", "KB", "MB", "GB"};
+        double                       value    = static_cast<double>(size);
+        for (int i = 0; i < 4; ++i) {
+            if (value <= 1024.0 || i == 3) {
+                return QString::number(value, 'f', 0) + QLatin1String(kUnits[i]);
             }
-        } // dict pen's largest storage size is 32GB, lol.
-        const_cast<FileManager*>(this)->error("Abnormal file size({}) detected!", size);
-        return "-1B";
+            value /= 1024.0;
+        }
+        return QStringLiteral("-1B");
     };
 
     auto getExtIcon = [&]() -> QString {
@@ -282,8 +284,7 @@ bool FileManager::changeDir(const QString& dir) {
 void FileManager::finishDirectoryChange() {
     mRefreshTimer->stop();
     cancelRemoval();
-    QMutexLocker locker(&mInotifyMutex);
-    addInotifyWatch(mCurrentPath.path());
+    syncInotifyWatch(mCurrentWatchWd, mCurrentPath.path());
     reset();
     _initCurrentDir();
     loadMore();
@@ -461,12 +462,38 @@ void FileManager::setMtpOnoff(bool onoff) {
     if (onoff && shouldHiddenAll()) {
         return;
     }
-    if (onoff) {
-        exec("grep usb_mtp_en /tmp/.usb_config || echo usb_mtp_en >> /tmp/.usb_config");
-    } else {
-        exec("sed -i '/usb_mtp_en/d' /tmp/.usb_config");
+    const QString cfgPath = QStringLiteral("/tmp/.usb_config");
+    QByteArray    data;
+    QFile         in(cfgPath);
+    if (in.open(QIODevice::ReadOnly)) {
+        data = in.readAll();
+        in.close();
     }
-    exec("/etc/init.d/S98usbdevice restart");
+    QList<QByteArray> lines;
+    bool              hasMtp = false;
+    for (const QByteArray& rawLine : data.split('\n')) {
+        const QByteArray trimmed = rawLine.trimmed();
+        if (trimmed.isEmpty()) continue;
+        if (trimmed == "usb_mtp_en") {
+            hasMtp = true;
+            if (!onoff) continue;
+        }
+        lines.append(trimmed);
+    }
+    if (onoff && !hasMtp) {
+        lines.append("usb_mtp_en");
+    }
+    if (onoff != hasMtp) {
+        QSaveFile out(cfgPath);
+        if (out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            for (const QByteArray& line : lines) {
+                out.write(line);
+                out.write("\n", 1);
+            }
+            out.commit();
+        }
+    }
+    QProcess::startDetached(QStringLiteral("/etc/init.d/S98usbdevice"), {QStringLiteral("restart")});
 }
 
 int FileManager::getOrder() const { return mOrder; }
@@ -618,13 +645,16 @@ void FileManager::_initCurrentDir() {
         );
     }
 
-    // 6. 处理同名歌词文件隐藏（先精确匹配，再模糊匹配）
+    // 6. 处理同名歌词文件隐藏（先用哈希表精确匹配，再模糊匹配）
     QSet<QString> filesToHide;
     if (!mRootMode && getHidePairedLyrics()) {
-        // 收集所有支持的侧挂歌词文件。
-        QVector<QFileInfo> lrcFiles;
+        QVector<QFileInfo>           lrcFiles;
+        QHash<QString, QStringList>  lrcByBase;
         for (const auto& i : list) {
-            if (i.isFile() && isLyricSuffix(i.suffix())) lrcFiles.append(i);
+            if (i.isFile() && isLyricSuffix(i.suffix())) {
+                lrcFiles.append(i);
+                lrcByBase[i.completeBaseName()].append(i.absoluteFilePath());
+            }
         }
 
         const QStringList audioExts = {"mp3", "flac", "m4a", "wav", "ogg", "aac"};
@@ -632,18 +662,17 @@ void FileManager::_initCurrentDir() {
             const QString ext = i.suffix().toLower();
             if (!audioExts.contains(ext)) continue;
 
-            const QString baseName  = i.completeBaseName();
-            double        bestScore = 0.0;
-            QString       bestMatch;
+            const QString baseName = i.completeBaseName();
+            const auto    exactIt  = lrcByBase.constFind(baseName);
+            if (exactIt != lrcByBase.constEnd()) {
+                for (const QString& path : exactIt.value()) filesToHide.insert(path);
+                continue;
+            }
 
+            double  bestScore = 0.0;
+            QString bestMatch;
             for (const auto& lrc : lrcFiles) {
-                const QString lrcBase = lrc.completeBaseName();
-                if (lrcBase == baseName) {
-                    bestScore = 1.0;
-                    bestMatch = lrc.absoluteFilePath();
-                    break;
-                }
-                double score = fuzzyLrcMatch(baseName, lrcBase);
+                const double score = fuzzyLrcMatch(baseName, lrc.completeBaseName());
                 if (score > bestScore) {
                     bestScore = score;
                     bestMatch = lrc.absoluteFilePath();
@@ -651,9 +680,6 @@ void FileManager::_initCurrentDir() {
             }
             if (bestScore >= 0.35 && !bestMatch.isEmpty()) {
                 filesToHide.insert(bestMatch);
-                // 同一音频可能同时附带原版 LRC 和逐字歌词，均属于侧挂文件。
-                for (const auto& lyric : lrcFiles)
-                    if (lyric.completeBaseName() == baseName) filesToHide.insert(lyric.absoluteFilePath());
             }
         }
     }
@@ -718,8 +744,7 @@ void FileManager::playFromView(const QString& fileName, bool resume) {
         mCurrentPlayingPath = mCurrentPath;
 
         // 更新 inotify 监视
-        QMutexLocker locker(&mInotifyMutex);
-        addInotifyWatch(mCurrentPlayingPath.path());
+        syncInotifyWatch(mPlayingWatchWd, mCurrentPlayingPath.path());
     }
     size_t idx   = 0;
     bool   valid = false;
@@ -761,13 +786,15 @@ void FileManager::executeFile(const QString& fileName) {
         return;
     }
 
-    QProcess* process = new QProcess(this);
-    process->start(filePath);
-    if (!process->waitForStarted()) {
-        emit exception("启动失败");
-        delete process;
-        return;
-    }
+    auto* process = new QProcess(this);
+    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            emit exception("启动失败");
+            process->deleteLater();
+        }
+    });
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), process, &QObject::deleteLater);
+    process->start(filePath, QStringList{});
 }
 
 bool FileManager::naturalCompare(const QString& a, const QString& b) {
@@ -840,133 +867,102 @@ bool FileManager::naturalCompare(const QString& a, const QString& b) {
 }
 
 void FileManager::setupInotify() {
-    mInotifyFd = inotify_init1(IN_NONBLOCK);
+    mInotifyFd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (mInotifyFd < 0) {
         error("Failed to initialize inotify: {}", strerror(errno));
         return;
     }
 
-    // 监听当前路径
     if (!mCurrentPath.path().isEmpty()) {
-        addInotifyWatch(mCurrentPath.path());
+        syncInotifyWatch(mCurrentWatchWd, mCurrentPath.path());
     }
-
-    // 同时监听播放路径
     if (!mCurrentPlayingPath.path().isEmpty()) {
-        addInotifyWatch(mCurrentPlayingPath.path());
+        syncInotifyWatch(mPlayingWatchWd, mCurrentPlayingPath.path());
     }
-
-    startInotifyThread();
 }
 
-void FileManager::addInotifyWatch(const QString& path) {
-    if (mInotifyFd >= 0) {
-        // 先移除旧的监视
-        if (mWatchFd >= 0) {
-            inotify_rm_watch(mInotifyFd, mWatchFd);
-        }
+void FileManager::attachInotifyNotifier() {
+    if (mInotifyFd < 0 || mInotifyNotifier) return;
+    mInotifyNotifier = new QSocketNotifier(mInotifyFd, QSocketNotifier::Read, this);
+    connect(mInotifyNotifier, &QSocketNotifier::activated, this, &FileManager::onInotifyReady);
+}
 
-        // 添加新的监视
-        mWatchFd = inotify_add_watch(
-            mInotifyFd,
-            path.toLocal8Bit().data(),
-            IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY
-        );
-        if (mWatchFd < 0) {
-            error("Failed to add inotify watch for path {}: {}", path.toStdString(), strerror(errno));
-        } else {
-            debug("Added inotify watch for path: {}", path.toStdString());
+void FileManager::syncInotifyWatch(int& slotWd, const QString& path) {
+    if (mInotifyFd < 0) return;
+
+    if (slotWd >= 0 && mWatchPaths.value(slotWd) == path) return;
+
+    if (slotWd >= 0) {
+        const int otherWd = (&slotWd == &mCurrentWatchWd) ? mPlayingWatchWd : mCurrentWatchWd;
+        if (slotWd != otherWd) {
+            inotify_rm_watch(mInotifyFd, slotWd);
+            mWatchPaths.remove(slotWd);
         }
+        slotWd = -1;
     }
+
+    if (path.isEmpty()) return;
+
+    const int wd = inotify_add_watch(
+        mInotifyFd,
+        path.toLocal8Bit().constData(),
+        IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY
+    );
+    if (wd < 0) {
+        error("Failed to add inotify watch for path {}: {}", path.toStdString(), strerror(errno));
+        return;
+    }
+    slotWd          = wd;
+    mWatchPaths[wd] = path;
+    debug("Added inotify watch for path: {}", path.toStdString());
 }
 
 void FileManager::cleanupInotify() {
-    stopInotifyThread();
-
+    if (mInotifyNotifier) {
+        mInotifyNotifier->setEnabled(false);
+        delete mInotifyNotifier;
+        mInotifyNotifier = nullptr;
+    }
     if (mInotifyFd >= 0) {
-        if (mWatchFd >= 0) {
-            inotify_rm_watch(mInotifyFd, mWatchFd);
-            mWatchFd = -1;
+        for (auto it = mWatchPaths.constBegin(); it != mWatchPaths.constEnd(); ++it) {
+            inotify_rm_watch(mInotifyFd, it.key());
         }
+        mWatchPaths.clear();
+        mCurrentWatchWd = -1;
+        mPlayingWatchWd = -1;
         close(mInotifyFd);
         mInotifyFd = -1;
     }
 }
 
-void FileManager::startInotifyThread() {
-    if (mInotifyThread == nullptr) {
-        mInotifyThread = new QThread(this);
-        // 创建一个辅助对象来运行 inotify 循环
-        QObject* worker = new QObject();
-        worker->moveToThread(mInotifyThread);
+void FileManager::onInotifyReady() {
+    if (mInotifyFd < 0) return;
+    alignas(struct inotify_event) char buffer[4096];
+    bool                               changed = false;
 
-        connect(mInotifyThread, &QThread::started, worker, [this, worker]() {
-            inotifyLoop();
-            worker->deleteLater(); // 确保 worker 对象被删除
-        });
-
-        connect(mInotifyThread, &QThread::finished, worker, []() {
-            // 线程结束时 worker 会被自动删除
-        });
-
-        mInotifyThread->start();
-    }
-}
-
-void FileManager::stopInotifyThread() {
-    if (mInotifyThread != nullptr) {
-        mInotifyThread->quit();
-        mInotifyThread->wait();
-        delete mInotifyThread;
-        mInotifyThread = nullptr;
-    }
-}
-
-void FileManager::inotifyLoop() {
-    char   buffer[4096];
-    fd_set readfds;
-
-    while (true) {
-        FD_ZERO(&readfds);
-        FD_SET(mInotifyFd, &readfds);
-
-        // 使用 select 等待事件，超时时间为 1 秒，以便能够响应线程退出信号
-        struct timeval timeout;
-        timeout.tv_sec  = 1;
-        timeout.tv_usec = 0;
-
-        int ret = select(mInotifyFd + 1, &readfds, nullptr, nullptr, &timeout);
-
-        if (ret < 0) {
-            if (errno != EINTR) {
-                error("Select error: {}", strerror(errno));
+    for (;;) {
+        const ssize_t len = read(mInotifyFd, buffer, sizeof(buffer));
+        if (len < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                error("Inotify read error: {}", strerror(errno));
             }
             break;
-        } else if (ret > 0 && FD_ISSET(mInotifyFd, &readfds)) {
-            ssize_t len = read(mInotifyFd, buffer, sizeof(buffer));
+        }
+        if (len == 0) break;
 
-            if (len > 0) {
-                int i = 0;
-                while (i < len) {
-                    struct inotify_event* event = (struct inotify_event*)&buffer[i];
-
-                    if (event->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY)) {
-                        // 发出目录更改信号
-                        QMetaObject::invokeMethod(this, [this]() { emit directoryChanged(); }, Qt::QueuedConnection);
-                    }
-
-                    i += sizeof(struct inotify_event) + event->len;
-                }
-            } else if (len < 0 && errno != EAGAIN) {
-                error("Read error: {}", strerror(errno));
-                break;
+        ssize_t i = 0;
+        while (i < len) {
+            const auto* event = reinterpret_cast<const struct inotify_event*>(buffer + i);
+            if (event->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY)) {
+                changed = true;
             }
+            i += static_cast<ssize_t>(sizeof(struct inotify_event) + event->len);
         }
+    }
 
-        // 检查线程是否被要求退出
-        if (QThread::currentThread()->isInterruptionRequested()) {
-            break;
-        }
+    if (changed && mShouldNotifyDirChanged) {
+        emit directoryChanged();
     }
 }
 } // namespace mod::filemanager

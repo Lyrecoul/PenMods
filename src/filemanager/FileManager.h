@@ -13,8 +13,8 @@
 #include <QAbstractListModel>
 #include <QDir>
 #include <QFileInfo>
-#include <QMutex>
-#include <QThread>
+#include <QHash>
+#include <QSocketNotifier>
 #include <QTimer>
 
 namespace mod::filemanager {
@@ -36,6 +36,8 @@ class FileManager : public QAbstractListModel, public Singleton<FileManager>, pr
     Q_PROPERTY(bool rootMode READ getRootMode NOTIFY rootModeChanged);
 
 public:
+    ~FileManager() override;
+
     [[nodiscard]] int rowCount(const QModelIndex& parent) const override;
 
     [[nodiscard]] QVariant data(const QModelIndex& index, int role) const override;
@@ -172,11 +174,12 @@ private:
     void          removeEntry(const QString& fileName);
 
     // Inotify variables
-    int               mInotifyFd{-1};
-    int               mWatchFd{-1};
-    QThread*          mInotifyThread{nullptr};
-    mutable QMutex    mInotifyMutex;
-    std::atomic<bool> mShouldNotifyDirChanged{true};
+    int                mInotifyFd{-1};
+    int                mCurrentWatchWd{-1};
+    int                mPlayingWatchWd{-1};
+    QSocketNotifier*   mInotifyNotifier{nullptr};
+    QHash<int, QString> mWatchPaths;
+    bool               mShouldNotifyDirChanged{true};
 
     int  mOrder;
     bool mOrderReversed;
@@ -194,11 +197,10 @@ private:
 
     // Inotify functions
     void setupInotify();
+    void attachInotifyNotifier();
     void cleanupInotify();
-    void startInotifyThread();
-    void stopInotifyThread();
-    void inotifyLoop();
-    void addInotifyWatch(const QString& path);
+    void onInotifyReady();
+    void syncInotifyWatch(int& slotWd, const QString& path);
 
     // MusicPlayer
 

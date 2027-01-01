@@ -4,9 +4,9 @@ Open **更多设置 → 系统 → 系统微调** (More settings → System → 
 
 ## Frequency limits
 
-The controller requests CPU and GPU minimum frequencies on compatible RK3326 devices. The kernel still selects the actual clocks. The controller leaves maximum frequencies, voltage, governors and thermal protection unchanged.
+The controller requests CPU and GPU minimum frequencies on compatible RK3326 devices. It works with the CPU's existing `interactive` or `ondemand` governor and leaves governors, maximum frequencies, voltage and thermal protection unchanged. For each mode, it selects the highest CPU frequency from the kernel's table that does not exceed the target below. For example, a pen whose table tops out at 1200 MHz uses 1200 MHz for scanning.
 
-| State | CPU minimum | GPU minimum | Duration |
+| State | CPU minimum target | GPU minimum | Duration |
 | --- | ---: | ---: | --- |
 | Screen on | 816 MHz | 400 MHz | Between interactions |
 | Touch, drag or key press | 1200 MHz | 520 MHz | About 720 ms after the last event |
@@ -15,7 +15,7 @@ The controller requests CPU and GPU minimum frequencies on compatible RK3326 dev
 
 - Pause if the SoC or GPU reaches 61 °C or the battery reaches 42 °C. Resume when both chip sensors are below 55 °C and the battery is below 39 °C.
 - Pause at 12% charge or less and resume at 16%. Also pause if the kernel caps either clock below the requested minimum.
-- Reject unsupported device layouts, governors and frequency tables. If either minimum is already at or above its screen-on target, leave both alone. If another program changes a minimum later, stop and restore only values that still match the controller's last writes.
+- Reject unsupported device layouts, governors and frequency tables. If either minimum is already at or above its screen-on setting, leave both alone. If a governor changes or another program changes a minimum while the mode is active, stop and restore only values that still match the controller's last writes.
 
 ## Lifecycle and verification
 

@@ -53,11 +53,29 @@ available() {
     done
 }
 
-available "$cpu/scaling_available_frequencies" 816000 1200000 1296000 || exit 1
+read -r cpu_governor <"$cpu/scaling_governor" || exit 1
+case "$cpu_governor" in
+    interactive|ondemand) ;;
+    *) exit 1 ;;
+esac
+
+# Use actual OPPs without exceeding the original boost target for each mode.
+read -r frequencies <"$cpu/scaling_available_frequencies" || exit 1
+cpu_display=0
+cpu_touch=0
+cpu_scan=0
+set -f
+for freq in $frequencies; do
+    case "$freq" in *[!0-9]*|???????????*) exit 1;; esac
+    if [ "$freq" -le 816000 ] && [ "$freq" -gt "$cpu_display" ]; then cpu_display=$freq; fi
+    if [ "$freq" -le 1200000 ] && [ "$freq" -gt "$cpu_touch" ]; then cpu_touch=$freq; fi
+    if [ "$freq" -le 1296000 ] && [ "$freq" -gt "$cpu_scan" ]; then cpu_scan=$freq; fi
+done
+
 available "$gpu/available_frequencies" 400000000 520000000 || exit 1
 matches "$thermal"0/type soc-thermal && matches "$thermal"1/type gpu-thermal &&
     matches "$thermal"2/type battery || exit 1
-number "$cmin" && [ "$n" -gt 0 ] && [ "$n" -lt 816000 ] || exit 1
+number "$cmin" && [ "$n" -gt 0 ] && [ "$n" -lt "$cpu_display" ] || exit 1
 base_c=$n
 number "$gmin" && [ "$n" -lt 400000000 ] || exit 1
 base_g=$n
@@ -118,13 +136,13 @@ while :; do
     state=ready
     case "$mode" in
         sleep) state=sleep ;;
-        display) c=816000;  g=400000000 ;;
-        touch)   c=1200000; g=520000000 ;;
-        scan)    c=1296000; g=400000000 ;;
+        display) c=$cpu_display; g=400000000 ;;
+        touch)   c=$cpu_touch;   g=520000000 ;;
+        scan)    c=$cpu_scan;    g=400000000 ;;
         *) exit 1 ;;
     esac
     if [ "$mode" != sleep ]; then
-        matches "$cpu/scaling_governor" interactive && matches "$gpu/governor" simple_ondemand || exit 1
+        matches "$cpu/scaling_governor" "$cpu_governor" && matches "$gpu/governor" simple_ondemand || exit 1
         check_power || exit 1
         if [ -e /tmp/screen_status ] || ! matches /sys/class/drm/card0-DPI-1/dpms On; then state=dark
         elif [ "$hot" = 1 ]; then state=hot

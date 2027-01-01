@@ -95,6 +95,34 @@ class PerformanceTests(unittest.TestCase):
         self.finish()
         self.expect(600000, 200000000)
 
+    def test_stock_ondemand_profile(self):
+        governor = f"{CPU}/scaling_governor"
+        self.put(governor, "ondemand")
+        self.put(f"{CPU}/scaling_available_frequencies", "408000 600000 816000 1008000 1200000 ")
+        self.put(f"{CPU}/scaling_max_freq", 1200000)
+        self.start()
+        for mode, cpu, gpu in (
+            ("display", 816000, 400000000), ("touch", 1200000, 520000000),
+            ("scan", 1200000, 400000000), ("sleep", 408000, 0),
+        ):
+            self.send(mode)
+            self.expect(cpu, gpu)
+        self.finish()
+        self.assertEqual((self.root / governor).read_text().strip(), "ondemand")
+
+    def test_sparse_frequency_table_never_exceeds_mode_target(self):
+        self.put(f"{CPU}/scaling_available_frequencies", "1416000 1008000 408000 600000")
+        self.put(f"{CPU}/scaling_max_freq", 1416000)
+        self.start()
+        for mode, cpu, gpu in (
+            ("display", 600000, 400000000), ("touch", 1008000, 520000000),
+            ("scan", 1008000, 400000000),
+        ):
+            self.send(mode)
+            self.expect(cpu, gpu)
+        self.finish()
+        self.expect(408000, 0)
+
     def test_guards_and_hysteresis(self):
         self.start()
         self.send("touch")
@@ -147,7 +175,7 @@ class PerformanceTests(unittest.TestCase):
         self.start()
         self.send("display")
         self.expect(816000, 400000000)
-        self.put(f"{CPU}/scaling_governor", "powersave")
+        self.put(f"{CPU}/scaling_governor", "ondemand")
         self.send("touch")
         self.finish(1)
         self.expect(408000, 0)
@@ -158,6 +186,12 @@ class PerformanceTests(unittest.TestCase):
         self.expect(1296000, 400000000)
         self.put(f"{THERMAL}1/temp", "invalid")
         self.send("scan")
+        self.finish(1)
+        self.expect(408000, 0)
+
+    def test_unsupported_governor(self):
+        self.put(f"{CPU}/scaling_governor", "powersave")
+        self.start()
         self.finish(1)
         self.expect(408000, 0)
 

@@ -2,6 +2,7 @@
 
 #include "common/service/Logger.h"
 
+#include <QMutex>
 #include <QQuickImageProvider>
 #include <QQuickPaintedItem>
 #include <QImage>
@@ -21,7 +22,8 @@ public:
     void setCurrentWebPPath(const QString &path);
     
 private:
-    QString m_currentWebPPath;
+    mutable QMutex m_pathMutex;
+    QString        m_currentWebPPath;
 };
 
 // WebP 动画渲染组件
@@ -46,13 +48,18 @@ signals:
     void sourceChanged();
     void runningChanged();
 
+protected:
+    void itemChange(ItemChange change, const ItemChangeData &value) override;
+
 private:
     void load();
     void clear();
     void onTimeout();
+    void updateTimerState();
 
     QString m_source;
     bool m_running = true;
+    bool m_justReset = false;
     
     // WebP 数据与解码器
     QByteArray m_webpData;      // 保位 WebP 数据在内存中
@@ -90,6 +97,7 @@ private:
 
     QString m_openingFileName;
     QString m_absolutePath;
+    bool    m_isAnimatedWebP = false;
     quint64 m_sourceRevision = 0;
     WebPImageProvider* m_webpProvider;
 };

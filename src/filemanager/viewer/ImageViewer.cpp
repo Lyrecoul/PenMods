@@ -5,6 +5,7 @@
 #include "common/Event.h"
 #include "common/service/Logger.h"
 
+#include <QMutexLocker>
 #include <QQmlContext>
 #include <QImage>
 #include <QBuffer>
@@ -12,10 +13,30 @@
 #include <QQuickView>
 #include <QPainter>
 
+#include <cstring>
 #include <webp/decode.h>
-#include <webp/demux.h> 
+#include <webp/demux.h>
 
 namespace mod::filemanager {
+
+namespace {
+
+constexpr qint64 kMaxWebPFileBytes = 16 * 1024 * 1024;
+constexpr qint64 kMaxWebPPixels    = 16 * 1024 * 1024;
+
+// Minimal 30-byte RIFF/WEBP/VP8X header sniff (zero full-file read).
+bool sniffAnimatedWebP(const QString &fullPath) {
+    QFile file(fullPath);
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    const QByteArray header = file.read(30);
+    if (header.size() < 21) return false;
+    if (std::memcmp(header.constData(), "RIFF", 4) != 0) return false;
+    if (std::memcmp(header.constData() + 8, "WEBP", 4) != 0) return false;
+    if (std::memcmp(header.constData() + 12, "VP8X", 4) != 0) return false;
+    return (static_cast<unsigned char>(header.at(20)) & 0x02u) != 0;
+}
+
+} // namespace
 
 // WebP 图像提供者 - 用于 Image 组件的静态预览
 
@@ -24,24 +45,35 @@ WebPImageProvider::WebPImageProvider() : QQuickImageProvider(QQuickImageProvider
 
 QImage WebPImageProvider::requestImage(const QString &id, QSize *size, const QSize &requestedSize) {
     Q_UNUSED(id);
-    Q_UNUSED(requestedSize);
-    
-    if (m_currentWebPPath.isEmpty()) {
+
+    QString pathCopy;
+    {
+        QMutexLocker lock(&m_pathMutex);
+        pathCopy = m_currentWebPPath;
+    }
+    if (pathCopy.isEmpty()) {
         return QImage();
     }
-    
-    const QString fullPath = QFileInfo(m_currentWebPPath).isAbsolute()
-                                 ? m_currentWebPPath
-                                 : FileManager::getInstance().getCurrentPath().filePath(m_currentWebPPath);
-    
+
+    const QString fullPath = QFileInfo(pathCopy).isAbsolute()
+                                 ? pathCopy
+                                 : FileManager::getInstance().getCurrentPath().filePath(pathCopy);
+
     QFile webpFile(fullPath);
     if (!webpFile.open(QIODevice::ReadOnly)) {
         error("Could not open WebP file: {}", fullPath.toStdString());
         return QImage();
     }
-    
-    QByteArray webpData = webpFile.readAll();
+    if (webpFile.size() <= 0 || webpFile.size() > kMaxWebPFileBytes) {
+        error("WebP file exceeds size cap: {}", fullPath.toStdString());
+        return QImage();
+    }
+
+    QByteArray webpData = webpFile.read(kMaxWebPFileBytes + 1);
     webpFile.close();
+    if (webpData.isEmpty() || webpData.size() > kMaxWebPFileBytes) {
+        return QImage();
+    }
 
     // 准备 WebP 数据结构
     WebPData webp_data;
@@ -60,6 +92,11 @@ QImage WebPImageProvider::requestImage(const QString &id, QSize *size, const QSi
     int height = WebPDemuxGetI(demux, WEBP_FF_CANVAS_HEIGHT);
     WebPDemuxDelete(demux);
 
+    if (width <= 0 || height <= 0 || qint64(width) * height > kMaxWebPPixels) {
+        error("WebP dimensions exceed pixel cap: {}x{}", width, height);
+        return QImage();
+    }
+
     QImage resultImage;
 
     if (isAnimation) {
@@ -73,7 +110,7 @@ QImage WebPImageProvider::requestImage(const QString &id, QSize *size, const QSi
             if (decoder) {
                 uint8_t* buf = nullptr;
                 int timestamp = 0;
-                
+
                 if (WebPAnimDecoderGetNext(decoder, &buf, &timestamp)) {
                     QImage frame(buf, width, height, width * 4, QImage::Format_RGBA8888);
                     resultImage = frame.copy();
@@ -86,13 +123,18 @@ QImage WebPImageProvider::requestImage(const QString &id, QSize *size, const QSi
             }
         }
     } else {
-        // 非动画图片，直接解码
+        // 非动画图片：把 WebPFree 作为 QImage cleanup 回调，避免整图 copy()。
         uint8_t* decoded = WebPDecodeRGBA(webp_data.bytes, webp_data.size, &width, &height);
-        
         if (decoded) {
-            QImage image(decoded, width, height, width * 4, QImage::Format_RGBA8888);
-            resultImage = image.copy();
-            WebPFree(decoded);
+            resultImage = QImage(
+                decoded,
+                width,
+                height,
+                width * 4,
+                QImage::Format_RGBA8888,
+                [](void* ptr) { WebPFree(ptr); },
+                decoded
+            );
         } else {
             error("Failed to decode static WebP image via WebPDecodeRGBA: {}", fullPath.toStdString());
         }
@@ -105,11 +147,16 @@ QImage WebPImageProvider::requestImage(const QString &id, QSize *size, const QSi
     if (size) {
         *size = resultImage.size();
     }
-    
+    if (requestedSize.isValid() && requestedSize.width() > 0 && requestedSize.height() > 0
+        && (resultImage.width() > requestedSize.width() || resultImage.height() > requestedSize.height())) {
+        resultImage = resultImage.scaled(requestedSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+
     return resultImage;
 }
 
 void WebPImageProvider::setCurrentWebPPath(const QString &path) {
+    QMutexLocker lock(&m_pathMutex);
     m_currentWebPPath = path;
 }
 
@@ -154,17 +201,25 @@ bool WebPAnimatedImage::running() const {
     return m_running;
 }
 
-void WebPAnimatedImage::setRunning(bool running) {
-    if (m_running == running) return;
-    m_running = running;
-    
-    if (m_running) {
-        if (m_decoder && !m_timer.isActive()) {
-            m_timer.start(0);
-        }
+void WebPAnimatedImage::updateTimerState() {
+    if (m_running && isVisible() && m_decoder) {
+        if (!m_timer.isActive()) m_timer.start(0);
     } else {
         m_timer.stop();
     }
+}
+
+void WebPAnimatedImage::itemChange(ItemChange change, const ItemChangeData &value) {
+    QQuickPaintedItem::itemChange(change, value);
+    if (change == ItemVisibleHasChanged) {
+        updateTimerState();
+    }
+}
+
+void WebPAnimatedImage::setRunning(bool running) {
+    if (m_running == running) return;
+    m_running = running;
+    updateTimerState();
     emit runningChanged();
 }
 
@@ -177,6 +232,7 @@ void WebPAnimatedImage::clear() {
     m_webpData.clear();
     m_currentFrame = QImage();
     m_prevTimestamp = 0;
+    m_justReset = false;
     update();
 }
 
@@ -199,9 +255,17 @@ void WebPAnimatedImage::load() {
         error("Failed to open WebP file: {}", path.toStdString());
         return;
     }
+    if (file.size() <= 0 || file.size() > kMaxWebPFileBytes) {
+        error("Animated WebP exceeds size cap: {}", path.toStdString());
+        return;
+    }
 
-    m_webpData = file.readAll();
+    m_webpData = file.read(kMaxWebPFileBytes + 1);
     file.close();
+    if (m_webpData.isEmpty() || m_webpData.size() > kMaxWebPFileBytes) {
+        m_webpData.clear();
+        return;
+    }
 
     WebPData webp_data;
     webp_data.bytes = reinterpret_cast<const uint8_t*>(m_webpData.constData());
@@ -225,29 +289,34 @@ void WebPAnimatedImage::load() {
     // 设置隐式大小供 QML 使用
     WebPAnimInfo anim_info;
     if (WebPAnimDecoderGetInfo(m_decoder, &anim_info)) {
+        if (anim_info.canvas_width == 0 || anim_info.canvas_height == 0
+            || qint64(anim_info.canvas_width) * anim_info.canvas_height > kMaxWebPPixels) {
+            error("Animated WebP exceeds pixel cap: {}x{}", anim_info.canvas_width, anim_info.canvas_height);
+            clear();
+            return;
+        }
         setImplicitWidth(anim_info.canvas_width);
         setImplicitHeight(anim_info.canvas_height);
-        info("Loaded animated WebP: {}x{}, {} frames, {} loop count", 
-             anim_info.canvas_width, anim_info.canvas_height, 
+        info("Loaded animated WebP: {}x{}, {} frames, {} loop count",
+             anim_info.canvas_width, anim_info.canvas_height,
              anim_info.frame_count, anim_info.loop_count);
     }
 
-    if (m_running) {
-        m_timer.start(0);
-    }
+    updateTimerState();
 }
 
 void WebPAnimatedImage::onTimeout() {
-    if (!m_decoder || !m_running) return;
+    if (!m_decoder || !m_running || !isVisible()) return;
 
     uint8_t* buf = nullptr;
     int timestamp = 0;
 
     if (WebPAnimDecoderGetNext(m_decoder, &buf, &timestamp)) {
+        m_justReset = false;
         WebPAnimInfo anim_info;
         WebPAnimDecoderGetInfo(m_decoder, &anim_info);
 
-        QImage frame(buf, anim_info.canvas_width, anim_info.canvas_height, 
+        QImage frame(buf, anim_info.canvas_width, anim_info.canvas_height,
                      anim_info.canvas_width * 4, QImage::Format_RGBA8888);
         m_currentFrame = frame.copy();
         update();
@@ -258,11 +327,17 @@ void WebPAnimatedImage::onTimeout() {
         if (duration < 20) duration = 20;
         m_prevTimestamp = timestamp;
         m_timer.start(duration);
+    } else if (m_justReset) {
+        // 连续两次失败说明动画文件损坏，停止定时器避免 start(0) 死循环占满 CPU。
+        warn("Corrupt animated WebP stopped after failed reset");
+        m_timer.stop();
+        m_justReset = false;
     } else {
         // 循环播放：重置解码器重新开始
         WebPAnimDecoderReset(m_decoder);
         m_prevTimestamp = 0;
-        m_timer.start(0);
+        m_justReset = true;
+        m_timer.start(20);
     }
 }
 
@@ -303,39 +378,12 @@ bool ImageViewer::isWebP() const {
     return m_openingFileName.toLower().endsWith(".webp");
 }
 
-bool ImageViewer::isAnimatedWebP() const {
-    if (!isWebP()) return false;
-
-    QString fullPath = this->fullPath();
-    QFile webpFile(fullPath);
-    if (!webpFile.open(QIODevice::ReadOnly)) {
-        const_cast<ImageViewer*>(this)->error("Could not open WebP file for animation check: {}", fullPath.toStdString());
-        return false;
-    }
-
-    QByteArray webpData = webpFile.readAll();
-    webpFile.close();
-
-    // 使用 WebPDemux 分析文件头判断是否为动画
-    WebPData webp_data;
-    webp_data.bytes = reinterpret_cast<const uint8_t*>(webpData.constData());
-    webp_data.size = webpData.size();
-
-    WebPDemuxer* demux = WebPDemux(&webp_data);
-    if (!demux) {
-        const_cast<ImageViewer*>(this)->error("Failed to parse WebP headers for animation check: {}", fullPath.toStdString());
-        return false;
-    }
-
-    uint32_t flags = WebPDemuxGetI(demux, WEBP_FF_FORMAT_FLAGS);
-    bool isAnimation = (flags & ANIMATION_FLAG);
-    WebPDemuxDelete(demux);
-    return isAnimation;
-}
+bool ImageViewer::isAnimatedWebP() const { return m_isAnimatedWebP; }
 
 void ImageViewer::open(const QString &path) {
     m_absolutePath.clear();
     m_openingFileName = path;
+    m_isAnimatedWebP  = isWebP() && sniffAnimatedWebP(fullPath());
     ++m_sourceRevision;
     emit sourceChanged();
 }
@@ -347,8 +395,9 @@ bool ImageViewer::openAbsolute(const QString &path) {
         return false;
     }
 
-    m_absolutePath = file.canonicalFilePath();
+    m_absolutePath    = file.canonicalFilePath();
     m_openingFileName = file.fileName();
+    m_isAnimatedWebP  = isWebP() && sniffAnimatedWebP(m_absolutePath);
     ++m_sourceRevision;
     emit sourceChanged();
     return true;

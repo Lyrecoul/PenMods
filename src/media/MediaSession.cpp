@@ -11,6 +11,7 @@
 #include "common/Event.h"
 
 #include "plugin/PluginSDK.h"
+#include "system/input/ScreenManager.h"
 #include "system/sound/AudioDaemon.h"
 
 #include "Version.h"
@@ -111,26 +112,30 @@ void* apiBeginSession(const char* pluginId) {
 }
 
 void apiEndSession(void* handle) {
+    QString ownerId;
     {
         QMutexLocker locker(&state().mutex);
         if (!handleAliveLocked(handle)) {
             return;
         }
+        ownerId               = state().handlePluginId;
         state().currentHandle = 0;
         state().handlePluginId.clear();
     }
-    postToUi([] { MediaSession::getInstance().end(); });
+    postToUi([ownerId] { MediaSession::getInstance().end(ownerId); });
 }
 
 void apiSetTrack(void* handle, const char* title, const char* artist, const char* album, const char* cover) {
     if (!handleAlive(handle)) {
         return;
     }
-    const QString t  = title ? QString::fromUtf8(title) : QString();
-    const QString ar = artist ? QString::fromUtf8(artist) : QString();
-    const QString al = album ? QString::fromUtf8(album) : QString();
-    const QString cv = cover ? QString::fromUtf8(cover) : QString();
-    postToUi([t, ar, al, cv] {
+    const uint64_t token = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+    const QString  t     = title ? QString::fromUtf8(title) : QString();
+    const QString  ar    = artist ? QString::fromUtf8(artist) : QString();
+    const QString  al    = album ? QString::fromUtf8(album) : QString();
+    const QString  cv    = cover ? QString::fromUtf8(cover) : QString();
+    postToUi([token, t, ar, al, cv] {
+        if (!handleAlive(toHandle(token))) return;
         auto& session = MediaSession::getInstance();
         session.setTitle(t);
         session.setArtist(ar);
@@ -139,49 +144,67 @@ void apiSetTrack(void* handle, const char* title, const char* artist, const char
     });
 }
 
-void apiSetPlayState(void* handle, int state) {
-    if (!handleAlive(handle) || state < MediaSession::Stopped || state > MediaSession::Paused) {
+void apiSetPlayState(void* handle, int playState) {
+    if (!handleAlive(handle) || playState < MediaSession::Stopped || playState > MediaSession::Paused) {
         return;
     }
-    postToUi([state] { MediaSession::getInstance().setPlayState(static_cast<MediaSession::PlayState>(state)); });
+    const uint64_t token = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+    postToUi([token, playState] {
+        if (!handleAlive(toHandle(token))) return;
+        MediaSession::getInstance().setPlayState(static_cast<MediaSession::PlayState>(playState));
+    });
 }
 
 void apiSetPosition(void* handle, int64_t positionMs) {
     if (!handleAlive(handle)) {
         return;
     }
-    const int clamped = static_cast<int>(std::clamp<int64_t>(positionMs, 0, std::numeric_limits<int>::max()));
-    postToUi([clamped] { MediaSession::getInstance().setPosition(clamped); });
+    const uint64_t token   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+    const int      clamped = static_cast<int>(std::clamp<int64_t>(positionMs, 0, std::numeric_limits<int>::max()));
+    postToUi([token, clamped] {
+        if (!handleAlive(toHandle(token))) return;
+        MediaSession::getInstance().setPosition(clamped);
+    });
 }
 
 void apiSetDuration(void* handle, int64_t durationMs) {
     if (!handleAlive(handle)) {
         return;
     }
-    const int clamped = static_cast<int>(std::clamp<int64_t>(durationMs, 0, std::numeric_limits<int>::max()));
-    postToUi([clamped] { MediaSession::getInstance().setDuration(clamped); });
+    const uint64_t token   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+    const int      clamped = static_cast<int>(std::clamp<int64_t>(durationMs, 0, std::numeric_limits<int>::max()));
+    postToUi([token, clamped] {
+        if (!handleAlive(toHandle(token))) return;
+        MediaSession::getInstance().setDuration(clamped);
+    });
 }
 
 void apiSetLyrics(void* handle, const char* mainLyric, const char* transLyric) {
     if (!handleAlive(handle)) {
         return;
     }
-    const QString main  = mainLyric ? QString::fromUtf8(mainLyric) : QString();
-    const QString trans = transLyric ? QString::fromUtf8(transLyric) : QString();
-    postToUi([main, trans] { MediaSession::getInstance().setLyrics(main, trans); });
+    const uint64_t token = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+    const QString  main  = mainLyric ? QString::fromUtf8(mainLyric) : QString();
+    const QString  trans = transLyric ? QString::fromUtf8(transLyric) : QString();
+    postToUi([token, main, trans] {
+        if (!handleAlive(toHandle(token))) return;
+        MediaSession::getInstance().setLyrics(main, trans);
+    });
 }
 
 int apiSetCallbacks(void* handle, const PluginMediaCallbacks* callbacks, void* user) {
     if (!handleAlive(handle)) {
         return -1;
     }
+    const uint64_t       token = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
     PluginMediaCallbacks copy{};
     if (callbacks && callbacks->structSize >= sizeof(uint32_t)) {
         std::memcpy(&copy, callbacks, std::min<size_t>(callbacks->structSize, sizeof(PluginMediaCallbacks)));
     }
     const bool has = callbacks != nullptr;
     // 回调状态只在 UI 线程读写（dispatch* 也在 UI 线程）。
-    postToUi([copy, has, user] {
+    postToUi([token, copy, has, user] {
+        if (!handleAlive(toHandle(token))) return;
         state().callbacks    = copy;
         state().callbackUser = user;
         state().hasCallbacks = has;
@@ -279,6 +302,34 @@ MediaSession::MediaSession() : Logger("MediaSession") {
             "MediaSession",
             "Not creatable as it is an enum type."
         );
+        connect(
+            &ScreenManager::getInstance(),
+            &ScreenManager::screenStatusChanged,
+            this,
+            [this](bool on) {
+                mScreenOn = on;
+                if (!on) {
+                    if (mActive && mPlayState == Playing) {
+                        mPausedForScreenOff = true;
+                        mScreenOffTimer.start();
+                    }
+                } else if (mPausedForScreenOff) {
+                    mPausedForScreenOff = false;
+                    if (mActive && mPlayState == Playing) {
+                        const qint64 elapsed = mScreenOffTimer.elapsed();
+                        if (elapsed > 0) {
+                            mPosition = static_cast<int>(
+                                std::min<qint64>(static_cast<qint64>(mPosition) + elapsed, std::numeric_limits<int>::max())
+                            );
+                            if (mDuration > 0) mPosition = std::min(mPosition, mDuration);
+                            emit positionChanged();
+                        }
+                    }
+                }
+                syncPositionTimer();
+            },
+            Qt::UniqueConnection
+        );
     });
 }
 
@@ -306,7 +357,7 @@ void MediaSession::reset() {
 }
 
 void MediaSession::syncPositionTimer() {
-    if (mActive && mPlayState == Playing) {
+    if (mActive && mPlayState == Playing && mScreenOn) {
         if (!mPositionTimer.isActive()) {
             mPositionTimer.start();
         }

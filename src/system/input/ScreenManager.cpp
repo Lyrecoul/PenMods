@@ -158,6 +158,7 @@ void ScreenManager::onScreenOn() {
     mScreenOn              = true;
     InputDaemon::getInstance().onScreenStateChanged(true);
     if (!wasScreenOn) {
+        emit screenStatusChanged(true);
         const auto sequence = ++mScreenStateSeq;
         // Power-key wake bypasses [Idle] reset. Finish the vendor off/on pair
         // after onScreenOn returns, otherwise its screen_off press can leave
@@ -218,8 +219,12 @@ void ScreenManager::onScreenOn() {
 
 void ScreenManager::onScreenOff() {
     ++mScreenStateSeq;
-    mScreenOn = false;
+    const bool wasScreenOn = mScreenOn;
+    mScreenOn              = false;
     InputDaemon::getInstance().onScreenStateChanged(false);
+    if (wasScreenOn) {
+        emit screenStatusChanged(false);
+    }
     info(
         "screen off：charging={} external_power={}（重置关机计时）",
         BatteryInfo::getInstance().isCharging(),

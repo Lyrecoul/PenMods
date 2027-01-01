@@ -73,6 +73,7 @@ public:
     // screen-on event is the only reliable "wake" notification.
     void onScreenOn();
     void onScreenOff();
+    bool isScreenOn() const { return mScreenOn; }
 
 signals:
 
@@ -82,6 +83,8 @@ signals:
     void intelSleepChanged();
 
     void intelSleepAudioLockChanged();
+
+    void screenStatusChanged(bool screenOn);
 
 private:
     friend Singleton<ScreenManager>;

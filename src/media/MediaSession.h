@@ -8,6 +8,7 @@
 
 #include "common/service/Logger.h"
 
+#include <QElapsedTimer>
 #include <QTimer>
 
 struct PluginMediaAPI;
@@ -128,10 +129,13 @@ private:
     void syncPositionTimer();
     void syncAudioWakeLock();
 
-    bool    mActive{false};
-    bool    mRevoking{false};
-    bool    mHoldingAudioLock{false};
-    QString mOwnerPluginId;
+    bool          mActive{false};
+    bool          mRevoking{false};
+    bool          mHoldingAudioLock{false};
+    bool          mScreenOn{true};
+    bool          mPausedForScreenOff{false};
+    QElapsedTimer mScreenOffTimer;
+    QString       mOwnerPluginId;
 
     QString   mTitle;
     QString   mArtist;

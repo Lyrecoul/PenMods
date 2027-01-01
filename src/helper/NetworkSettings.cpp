@@ -9,7 +9,9 @@
 #include "common/Event.h"
 
 #include <QFile>
+#include <QHostAddress>
 #include <QJsonDocument>
+#include <QNetworkInterface>
 #include <QNetworkProxy>
 #include <QQmlContext>
 #include <QSaveFile>
@@ -128,7 +130,7 @@ void NetworkSettings::_refreshApplicationProxy() {
     }());
     proxy.setHostName(mProxyHostName);
     proxy.setPort(mProxyPort);
-    if (mProxyUserName.isEmpty()) {
+    if (!mProxyUserName.isEmpty()) {
         proxy.setUser(mProxyUserName);
         proxy.setPassword(mProxyPassword);
     }
@@ -136,18 +138,49 @@ void NetworkSettings::_refreshApplicationProxy() {
 }
 
 QString NetworkSettings::getLocalIpAddress() const {
-    auto ip = exec("/sbin/ifconfig -a|grep inet|grep -v 127.0.0.1|grep -v inet6|awk '{print $2}'|tr -d 'addr:'");
-    return QString::fromStdString(ip.empty() ? "不可用" : ip);
+    for (const QHostAddress& addr : QNetworkInterface::allAddresses()) {
+        if (addr.protocol() == QAbstractSocket::IPv4Protocol && !addr.isLoopback()) {
+            return addr.toString();
+        }
+    }
+    return QStringLiteral("不可用");
 }
 
 QString NetworkSettings::getNetGateway() const {
-    auto gateway = exec("ip route | grep default | awk '{print $3}'");
-    return QString::fromStdString(gateway.empty() ? "不可用" : gateway);
+    QFile route(QStringLiteral("/proc/net/route"));
+    if (route.open(QIODevice::ReadOnly)) {
+        const QList<QByteArray> lines = route.readAll().split('\n');
+        for (int i = 1; i < lines.size(); ++i) {
+            const QList<QByteArray> cols = lines[i].simplified().split(' ');
+            if (cols.size() < 3 || cols[1] != "00000000") continue;
+            bool          ok  = false;
+            const quint32 raw = cols[2].toUInt(&ok, 16);
+            if (!ok || raw == 0) continue;
+            // /proc/net/route stores IPv4 gateway in host byte order on little-endian ARM64.
+            const quint32 b0 = raw & 0xFFu;
+            const quint32 b1 = (raw >> 8) & 0xFFu;
+            const quint32 b2 = (raw >> 16) & 0xFFu;
+            const quint32 b3 = (raw >> 24) & 0xFFu;
+            return QStringLiteral("%1.%2.%3.%4").arg(b0).arg(b1).arg(b2).arg(b3);
+        }
+    }
+    return QStringLiteral("不可用");
 }
 
 QString NetworkSettings::getDNS() const {
-    auto dns = exec("grep \"nameserver\" /etc/resolv.conf | awk '{print $2}'");
-    return QString::fromStdString(dns.empty() ? "不可用" : dns);
+    QFile resolv(QStringLiteral("/etc/resolv.conf"));
+    if (resolv.open(QIODevice::ReadOnly)) {
+        QStringList servers;
+        for (const QByteArray& rawLine : resolv.readAll().split('\n')) {
+            const QByteArray line = rawLine.simplified();
+            if (line.startsWith("nameserver ")) {
+                const QByteArray ip = line.mid(11).section(' ', 0, 0);
+                if (!ip.isEmpty()) servers.append(QString::fromLatin1(ip));
+            }
+        }
+        if (!servers.isEmpty()) return servers.join(QLatin1Char('\n'));
+    }
+    return QStringLiteral("不可用");
 }
 
 QStringList NetworkSettings::savedWifiNetworks() const { return mSavedWifiPasswords.keys(); }

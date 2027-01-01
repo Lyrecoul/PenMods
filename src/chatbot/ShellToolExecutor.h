@@ -59,13 +59,13 @@ struct ActiveShellExec {
     int       timeoutMs  = 0;
     QProcess* process    = nullptr;
     QTimer*   timer      = nullptr;
-    // 边读边截断，避免子进程输出无上限占用内存
-    QString stdoutBuf;
-    QString stderrBuf;
-    int     stdoutBytes     = 0;
-    int     stderrBytes     = 0;
-    bool    stdoutTruncated = false;
-    bool    stderrTruncated = false;
+    // 边读边截断的原始 UTF-8 字节缓冲；仅在收尾时解码，避免截断或跨包拆开多字节字符。
+    QByteArray stdoutRaw;
+    QByteArray stderrRaw;
+    int        stdoutBytes     = 0;
+    int        stderrBytes     = 0;
+    bool       stdoutTruncated = false;
+    bool       stderrTruncated = false;
 };
 
 // Pure helpers (host-testable without Qt Widgets or mod::Config).

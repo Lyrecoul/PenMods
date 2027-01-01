@@ -13,17 +13,17 @@ namespace mod::chatbot {
 namespace {
 
 struct ThinkTag {
-    const char* open;
-    const char* close;
+    QLatin1String open;
+    QLatin1String close;
 };
 
 const ThinkTag kThinkTags[] = {
-    {"<thinking>",             "</thinking>"            },
-    {"<think>",                "</think>"               },
-    {"<reasoning>",            "</reasoning>"           },
-    {"<reasoning_scratchpad>", "</reasoning_scratchpad>"},
-    {"<thought>",              "</thought>"             },
-    {"<analysis>",             "</analysis>"            },
+    {QLatin1String("<thinking>"),             QLatin1String("</thinking>")            },
+    {QLatin1String("<think>"),                QLatin1String("</think>")               },
+    {QLatin1String("<reasoning>"),            QLatin1String("</reasoning>")           },
+    {QLatin1String("<reasoning_scratchpad>"), QLatin1String("</reasoning_scratchpad>")},
+    {QLatin1String("<thought>"),              QLatin1String("</thought>")             },
+    {QLatin1String("<analysis>"),             QLatin1String("</analysis>")            },
 };
 
 struct ThinkAlias {
@@ -31,18 +31,29 @@ struct ThinkAlias {
     const char* to;
 };
 
-const ThinkAlias kThinkAliases[] = {
-    {"<|thinking|>",                   "<thinking>" },
-    {"<|/thinking|>",                  "</thinking>"},
-    {"<|think|>",                      "<think>"    },
-    {"<|/think|>",                     "</think>"   },
-    {"<think >",                       "<think>"    },
-    {"<thinking >",                    "<thinking>" },
-    {"\xe2\x97\x81think\xe2\x96\xb7",  "<think>"    },
-    {"\xe2\x97\x81/think\xe2\x96\xb7", "</think>"   },
-    {"\xef\xbd\x9cthink\xef\xbd\x9c",  "<think>"    },
-    {"\xef\xbd\x9c/think\xef\xbd\x9c", "</think>"   },
-};
+const QVector<QPair<QString, QString>>& thinkAliases() {
+    static const QVector<QPair<QString, QString>> aliases = []() {
+        static const ThinkAlias kRaw[] = {
+            {"<|thinking|>",                   "<thinking>" },
+            {"<|/thinking|>",                  "</thinking>"},
+            {"<|think|>",                      "<think>"    },
+            {"<|/think|>",                     "</think>"   },
+            {"<think >",                       "<think>"    },
+            {"<thinking >",                    "<thinking>" },
+            {"\xe2\x97\x81think\xe2\x96\xb7",  "<think>"    },
+            {"\xe2\x97\x81/think\xe2\x96\xb7", "</think>"   },
+            {"\xef\xbd\x9cthink\xef\xbd\x9c",  "<think>"    },
+            {"\xef\xbd\x9c/think\xef\xbd\x9c", "</think>"   },
+        };
+        QVector<QPair<QString, QString>> list;
+        list.reserve(static_cast<int>(sizeof(kRaw) / sizeof(kRaw[0])));
+        for (const auto& entry : kRaw) {
+            list.append({QString::fromUtf8(entry.from), QString::fromUtf8(entry.to)});
+        }
+        return list;
+    }();
+    return aliases;
+}
 
 // 尾部保留字符数，不小于最长标签长度
 constexpr int kTagRetainChars = 32;
@@ -57,10 +68,9 @@ QString normalizeThinkTags(const QString& text) {
     if (!text.contains(QLatin1Char('<')) && !text.contains(QChar(0x25C1)) && !text.contains(QChar(0xFF5C))) return text;
 
     QString normalized = text;
-    for (const auto& alias : kThinkAliases) {
-        const QString from = QString::fromUtf8(alias.from);
-        if (!normalized.contains(from, Qt::CaseInsensitive)) continue;
-        normalized.replace(from, QString::fromUtf8(alias.to), Qt::CaseInsensitive);
+    for (const auto& alias : thinkAliases()) {
+        if (!normalized.contains(alias.first, Qt::CaseInsensitive)) continue;
+        normalized.replace(alias.first, alias.second, Qt::CaseInsensitive);
     }
     return normalized;
 }
@@ -68,8 +78,8 @@ QString normalizeThinkTags(const QString& text) {
 TagMatch findEarliestThinkTag(const QString& buffer, bool closing) {
     TagMatch best;
     for (const auto& tag : kThinkTags) {
-        const QString needle = QString::fromLatin1(closing ? tag.close : tag.open);
-        const int     pos    = buffer.indexOf(needle, 0, Qt::CaseInsensitive);
+        const QLatin1String needle = closing ? tag.close : tag.open;
+        const int           pos    = buffer.indexOf(needle, 0, Qt::CaseInsensitive);
         if (pos < 0) continue;
         // 同一位置取更长的标签
         if (best.pos < 0 || pos < best.pos || (pos == best.pos && needle.size() > best.length)) {
@@ -92,8 +102,8 @@ bool couldExtendThinkTag(const QString& tag) {
     if (tag.isEmpty()) return false;
     const QString stem = tag.left(tag.size() - 1);
     for (const auto& candidate : kThinkTags) {
-        const QString open = QString::fromLatin1(candidate.open);
-        if (open.size() > tag.size() && open.startsWith(stem, Qt::CaseInsensitive)) return true;
+        if (candidate.open.size() > tag.size() && QString(candidate.open).startsWith(stem, Qt::CaseInsensitive))
+            return true;
     }
     return false;
 }
@@ -101,8 +111,7 @@ bool couldExtendThinkTag(const QString& tag) {
 bool isTruncatedThinkTag(const QString& text) {
     if (text.isEmpty()) return false;
     for (const auto& tag : kThinkTags) {
-        const QString open = QString::fromLatin1(tag.open);
-        if (text.size() < open.size() && open.startsWith(text, Qt::CaseInsensitive)) return true;
+        if (text.size() < tag.open.size() && QString(tag.open).startsWith(text, Qt::CaseInsensitive)) return true;
     }
     return false;
 }

@@ -85,19 +85,34 @@ PrefixDiff PromptPrefixTracker::observe(
     const QJsonValue& tools
 ) {
     PrefixDiff diff;
-    diff.totalCount  = messages.size();
-    diff.totalTokens = estimateContextTokens(QJsonValue(messages)) + estimateContextTokens(tools);
+    diff.totalCount = messages.size();
 
-    // 只有首条 system / developer 消息参与"system prompt 是否变化"的判定。Responses 协议下
-    // system 也是一条 type=message 的输入项，role 同样可读。
+    // Single pass: compute per-message digest and estimated token count together.
+    QVector<QByteArray> currentDigests;
+    QVector<qint64>     currentTokens;
+    currentDigests.reserve(messages.size());
+    currentTokens.reserve(messages.size());
+    qint64     messagesTokens = 0;
     QByteArray systemDigest;
-    for (const auto& message : messages) {
-        const QString role = message.toObject().value(QLatin1String("role")).toString();
-        if (role != QLatin1String("system") && role != QLatin1String("developer")) continue;
-        systemDigest = digestOf(message);
-        break;
+    bool       foundSystem = false;
+    for (int i = 0; i < messages.size(); ++i) {
+        const QJsonValue msg    = messages.at(i);
+        const QByteArray digest = digestOf(msg);
+        const qint64     tokens = estimateContextTokens(msg);
+        currentDigests.append(digest);
+        currentTokens.append(tokens);
+        messagesTokens += tokens;
+        if (!foundSystem) {
+            const QString role = msg.toObject().value(QLatin1String("role")).toString();
+            if (role == QLatin1String("system") || role == QLatin1String("developer")) {
+                systemDigest = digest;
+                foundSystem  = true;
+            }
+        }
     }
+    const qint64     toolsTokens = estimateContextTokens(tools);
     const QByteArray toolsDigest = tools.isArray() && !tools.toArray().isEmpty() ? digestOf(tools) : QByteArray();
+    diff.totalTokens             = messagesTokens + toolsTokens;
 
     diff.systemHash         = shortHash(systemDigest);
     diff.toolsHash          = shortHash(toolsDigest);
@@ -110,8 +125,8 @@ PrefixDiff PromptPrefixTracker::observe(
         diff.systemChanged = m_systemDigest != systemDigest;
         diff.toolsChanged  = m_toolsDigest != toolsDigest;
         diff.appendOnly    = true;
-        for (int i = 0; i < messages.size() && i < m_messageDigests.size(); ++i) {
-            if (digestOf(messages.at(i)) != m_messageDigests.at(i)) {
+        for (int i = 0; i < currentDigests.size() && i < m_messageDigests.size(); ++i) {
+            if (currentDigests.at(i) != m_messageDigests.at(i)) {
                 diff.firstBreak = i;
                 break;
             }
@@ -129,22 +144,20 @@ PrefixDiff PromptPrefixTracker::observe(
         }
         if (diff.reusableCount > 0) {
             qint64 tokens = 0;
-            for (int i = 0; i < diff.reusableCount; ++i) tokens += estimateContextTokens(messages.at(i));
-            if (!diff.toolsChanged) tokens += estimateContextTokens(tools);
+            for (int i = 0; i < diff.reusableCount; ++i) tokens += currentTokens.at(i);
+            if (!diff.toolsChanged) tokens += toolsTokens;
             diff.reusableTokens = tokens;
         }
     }
 
     diff.totalTokens = qMax(diff.totalTokens, diff.reusableTokens);
 
-    m_valid        = true;
-    m_sessionId    = sessionId;
-    m_route        = route;
-    m_systemDigest = systemDigest;
-    m_toolsDigest  = toolsDigest;
-    m_messageDigests.clear();
-    m_messageDigests.reserve(messages.size());
-    for (const auto& message : messages) m_messageDigests.append(digestOf(message));
+    m_valid          = true;
+    m_sessionId      = sessionId;
+    m_route          = route;
+    m_systemDigest   = systemDigest;
+    m_toolsDigest    = toolsDigest;
+    m_messageDigests = std::move(currentDigests);
     return diff;
 }
 

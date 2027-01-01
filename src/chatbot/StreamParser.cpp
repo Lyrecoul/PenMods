@@ -14,18 +14,6 @@
 
 namespace mod::chatbot {
 
-namespace {
-
-QJsonObject makeEmptyToolCall(const QString& id = QString()) {
-    return QJsonObject{
-        {"id",       id},
-        {"type",     "function"},
-        {"function", QJsonObject{{"name", ""}, {"arguments", ""}}}
-    };
-}
-
-} // namespace
-
 // HTTP 错误体里可展示的信息：DeepSeek 与 OpenAI 兼容格式都是 {"error":{"message":...}}，
 // 也兼容 {"error":"..."}、{"message":"..."}、{"detail":"..."}；都取不到才退回原文。
 // 单行化并截断到 200 字：绝不把整段响应体直接弹给用户。
@@ -143,50 +131,48 @@ QVector<StreamEvent> StreamParser::feed(const QByteArray& chunk) {
     QVector<StreamEvent> events;
     if (chunk.isEmpty()) return events;
 
-    m_buffer += QString::fromUtf8(chunk);
-    const bool        hasTrailingNewline = m_buffer.endsWith('\n');
-    const QStringList lines              = m_buffer.split("\n", Qt::KeepEmptyParts);
+    // Frame lines in raw UTF-8 bytes so multi-byte characters split across TCP chunks
+    // are never corrupted into U+FFFD replacement characters.
+    m_buffer.append(chunk);
+    const bool              hasTrailingNewline = m_buffer.endsWith('\n');
+    const QList<QByteArray> lines              = m_buffer.split('\n');
     m_buffer.clear();
 
     for (int lineIndex = 0; lineIndex < lines.size(); ++lineIndex) {
-        const QString& line          = lines.at(lineIndex);
-        const QString  trimmedLine   = line.trimmed();
-        const bool     isPartialLine = !hasTrailingNewline && lineIndex == lines.size() - 1;
-        if (isPartialLine) {
-            if (!trimmedLine.startsWith("data: ")) {
-                m_buffer = line;
+        const QByteArray& rawLine       = lines.at(lineIndex);
+        const QByteArray  trimmedLine   = rawLine.trimmed();
+        const bool        isPartialLine = !hasTrailingNewline && lineIndex == lines.size() - 1;
+        if (!trimmedLine.startsWith("data:")) {
+            if (isPartialLine && !trimmedLine.isEmpty()) {
+                m_buffer = rawLine;
                 break;
             }
-            const QString candidate = trimmedLine.mid(6);
-            if (candidate.trimmed() != "[DONE]") {
-                QJsonParseError partialError;
-                QJsonDocument::fromJson(candidate.toUtf8(), &partialError);
-                if (partialError.error != QJsonParseError::NoError) {
-                    m_buffer = line;
-                    break;
-                }
-            }
+            continue;
         }
-        if (!trimmedLine.startsWith("data: ")) continue;
+        QByteArray payload = trimmedLine.mid(5);
+        if (payload.startsWith(' ')) payload.remove(0, 1);
+        const QByteArray candidate = payload.trimmed();
+        if (candidate == "[DONE]") {
+            StreamEvent ev;
+            ev.type = StreamEventType::Done;
+            events.append(ev);
+            continue;
+        }
 
-        parseLine(trimmedLine.mid(6), events);
+        QJsonParseError parseError;
+        const QJsonDocument doc = QJsonDocument::fromJson(candidate, &parseError);
+        if (isPartialLine && (parseError.error != QJsonParseError::NoError || !doc.isObject())) {
+            m_buffer = rawLine;
+            break;
+        }
+        if (parseError.error != QJsonParseError::NoError || !doc.isObject()) continue;
+        parseObject(doc.object(), events);
     }
 
     return events;
 }
 
-void StreamParser::parseLine(const QString& jsonData, QVector<StreamEvent>& out) {
-    if (jsonData.trimmed() == "[DONE]") {
-        StreamEvent ev;
-        ev.type = StreamEventType::Done;
-        out.append(ev);
-        return;
-    }
-
-    const QJsonDocument doc = QJsonDocument::fromJson(jsonData.toUtf8());
-    if (!doc.isObject()) return;
-
-    const QJsonObject obj = doc.object();
+void StreamParser::parseObject(const QJsonObject& obj, QVector<StreamEvent>& out) {
     if (obj["usage"].isObject()) {
         StreamEvent ev;
         ev.type    = StreamEventType::Usage;
@@ -247,21 +233,16 @@ void StreamParser::parseResponsesEvent(const QJsonObject& obj, QVector<StreamEve
         if (!callId.isEmpty()) {
             int index = m_responseToolItemIndexes.value(callId, m_toolCalls.size());
             for (auto it = m_toolCalls.constBegin(); it != m_toolCalls.constEnd(); ++it) {
-                if (it.value().value("id").toString() == callId) index = it.key();
+                if (it.value().id == callId) index = it.key();
             }
-            if (!m_toolCalls.contains(index)) {
-                m_toolCalls[index] = makeEmptyToolCall(callId);
-            }
-            QJsonObject call = m_toolCalls[index];
-            QJsonObject fn   = call["function"].toObject();
-            fn["arguments"]  = fn["arguments"].toString() + content;
-            call["function"] = fn;
-            m_toolCalls[index] = call;
+            auto& call = m_toolCalls[index];
+            if (call.id.isEmpty()) call.id = callId;
+            call.arguments += content;
 
             StreamEvent ev;
             ev.type      = StreamEventType::ToolCallUpdate;
             ev.toolIndex = index;
-            ev.payload   = call;
+            ev.payload   = call.toJson();
             out.append(ev);
         }
     } else if (eventType == "response.output_item.added") {
@@ -270,18 +251,17 @@ void StreamParser::parseResponsesEvent(const QJsonObject& obj, QVector<StreamEve
         if (itemType == "function_call") {
             const int index = m_responseToolItemIndexes.value(item["id"].toString(), m_toolCalls.size());
             m_responseToolItemIndexes[item["id"].toString()] = index;
-            const QJsonObject call{
-                {"id",       item["call_id"].toString()},
-                {"type",     "function"},
-                {"function",
-                 QJsonObject{{"name", item["name"].toString()}, {"arguments", item["arguments"].toString()}}}
+            PendingToolCall call{
+                item["call_id"].toString(),
+                item["name"].toString(),
+                item["arguments"].toString(),
             };
             m_toolCalls[index] = call;
 
             StreamEvent ev;
             ev.type      = StreamEventType::ToolCallUpdate;
             ev.toolIndex = index;
-            ev.payload   = call;
+            ev.payload   = call.toJson();
             out.append(ev);
         } else if (itemType.endsWith("_call")) {
             StreamEvent ev;
@@ -299,18 +279,15 @@ void StreamParser::parseResponsesEvent(const QJsonObject& obj, QVector<StreamEve
         if (itemType == "function_call") {
             const int index = m_responseToolItemIndexes.value(item["id"].toString(), -1);
             if (index >= 0) {
-                QJsonObject call = m_toolCalls[index];
-                call["id"]       = item["call_id"].toString();
-                QJsonObject fn   = call["function"].toObject();
-                fn["name"]       = item["name"].toString();
-                fn["arguments"]  = item["arguments"].toString();
-                call["function"] = fn;
-                m_toolCalls[index] = call;
+                auto& call     = m_toolCalls[index];
+                call.id        = item["call_id"].toString();
+                call.name      = item["name"].toString();
+                call.arguments = item["arguments"].toString();
 
                 StreamEvent ev;
                 ev.type      = StreamEventType::ToolCallUpdate;
                 ev.toolIndex = index;
-                ev.payload   = call;
+                ev.payload   = call.toJson();
                 out.append(ev);
             }
         }
@@ -429,30 +406,24 @@ void StreamParser::parseChatCompletionsEvent(const QJsonObject& obj, QVector<Str
         for (const auto& tcVal : delta["tool_calls"].toArray()) {
             const QJsonObject tc    = tcVal.toObject();
             const int         index = tc["index"].toInt(0);
-            if (!m_toolCalls.contains(index)) {
-                m_toolCalls[index] = makeEmptyToolCall();
-            }
-            QJsonObject call = m_toolCalls[index];
+            auto&             call  = m_toolCalls[index];
             if (tc.contains("id") && !tc["id"].toString().isEmpty()) {
-                call["id"] = tc["id"].toString();
+                call.id = tc["id"].toString();
             }
             if (tc.contains("function") && tc["function"].isObject()) {
-                const QJsonObject fn     = tc["function"].toObject();
-                QJsonObject       callFn = call["function"].toObject();
+                const QJsonObject fn = tc["function"].toObject();
                 if (fn.contains("name") && !fn["name"].toString().isEmpty()) {
-                    callFn["name"] = callFn["name"].toString() + fn["name"].toString();
+                    call.name += fn["name"].toString();
                 }
                 if (fn.contains("arguments")) {
-                    callFn["arguments"] = callFn["arguments"].toString() + fn["arguments"].toString();
+                    call.arguments += fn["arguments"].toString();
                 }
-                call["function"] = callFn;
             }
-            m_toolCalls[index] = call;
 
             StreamEvent ev;
             ev.type      = StreamEventType::ToolCallUpdate;
             ev.toolIndex = index;
-            ev.payload   = call;
+            ev.payload   = call.toJson();
             out.append(ev);
         }
     }

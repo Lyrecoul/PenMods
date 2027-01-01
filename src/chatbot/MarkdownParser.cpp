@@ -82,6 +82,9 @@ QJsonArray inlineSegments(const QString& text) {
         bool strike;
     };
     QVector<Scope> scopes;
+    // Track delimiters with no closing match anywhere after pos so unmatched `*`/`_` cannot trigger O(n^2) scans.
+    int failedEmphasis[2][3] = {{-1, -1, -1}, {-1, -1, -1}};
+    int failedStrike         = -1;
 
     const auto flushPlain = [&]() {
         if (plain.isEmpty()) return;
@@ -126,11 +129,12 @@ QJsonArray inlineSegments(const QString& text) {
 
         // ── 公式 ──
         if (!escaped && (ch == '$' || ch == '\\')) {
-            const QString two    = text.mid(pos, 2);
-            const bool    paren  = two == "\\(";
-            const bool    square = two == "\\[";
-            const bool    dbl    = two == "$$";
-            const bool    single = ch == '$' && !dbl;
+            const bool  hasTwo = pos + 1 < text.size();
+            const QChar next   = hasTwo ? text.at(pos + 1) : QChar();
+            const bool  paren  = ch == '\\' && next == '(';
+            const bool  square = ch == '\\' && next == '[';
+            const bool  dbl    = ch == '$' && next == '$';
+            const bool  single = ch == '$' && !dbl;
 
             if (paren || square || dbl || single) {
                 const int     openLength = single ? 1 : 2;
@@ -143,7 +147,7 @@ QJsonArray inlineSegments(const QString& text) {
                     for (int scan = bodyStart; scan < text.size();) {
                         const int found = text.indexOf('$', scan);
                         if (found < 0) break;
-                        if (text.mid(found, 2) == "$$") {
+                        if (found + 1 < text.size() && text.at(found + 1) == '$') {
                             scan = found + 2;
                             continue;
                         }
@@ -177,7 +181,10 @@ QJsonArray inlineSegments(const QString& text) {
 
             const int length    = run >= 3 ? 3 : run;
             const int bodyStart = pos + length;
-            if (!intraword && bodyStart < text.size() && !text.at(bodyStart).isSpace()) {
+            const int markerIdx = ch == '*' ? 0 : 1;
+            const int lenIdx    = length - 1;
+            if (!intraword && bodyStart < text.size() && !text.at(bodyStart).isSpace()
+                && failedEmphasis[markerIdx][lenIdx] < 0) {
                 const int closeAt = matchEmphasis(text, bodyStart, ch, length);
                 if (closeAt > bodyStart) {
                     flushPlain();
@@ -187,10 +194,11 @@ QJsonArray inlineSegments(const QString& text) {
                     pos = bodyStart;
                     continue;
                 }
+                failedEmphasis[markerIdx][lenIdx] = pos;
             }
         }
 
-        if (!escaped && ch == '~' && text.mid(pos, 2) == "~~") {
+        if (!escaped && ch == '~' && pos + 1 < text.size() && text.at(pos + 1) == '~' && failedStrike < 0) {
             const int closeAt = text.indexOf("~~", pos + 2);
             if (closeAt > pos + 2) {
                 flushPlain();
@@ -199,6 +207,7 @@ QJsonArray inlineSegments(const QString& text) {
                 pos    += 2;
                 continue;
             }
+            failedStrike = pos;
         }
 
         plain.append(ch);
@@ -407,8 +416,10 @@ QJsonArray MarkdownParser::parse(const QString& text) {
 
         if (trimmed.startsWith('>')) {
             QStringList quote;
-            while (i < lines.size() && lines[i].trimmed().startsWith('>')) {
-                quote.append(lines[i].trimmed().mid(1).trimmed());
+            while (i < lines.size()) {
+                const QString qTrim = lines[i].trimmed();
+                if (!qTrim.startsWith('>')) break;
+                quote.append(qTrim.mid(1).trimmed());
                 ++i;
             }
             appendBlock(
@@ -428,7 +439,8 @@ QJsonArray MarkdownParser::parse(const QString& text) {
             while (i < lines.size()) {
                 // 松散列表（列表项之间有空行）仍属于同一个列表。若把空行当成列表结束，
                 // 每一项都会落进独立的 list_block，渲染时的序号就全是 1。
-                if (lines[i].trimmed().isEmpty()) {
+                const QString itemTrim = lines[i].trimmed();
+                if (itemTrim.isEmpty()) {
                     int probe = i + 1;
                     while (probe < lines.size() && lines[probe].trimmed().isEmpty()) ++probe;
                     if (probe < lines.size() && marker.match(lines[probe].trimmed()).hasMatch()) {
@@ -437,7 +449,7 @@ QJsonArray MarkdownParser::parse(const QString& text) {
                     }
                     break;
                 }
-                const auto match = marker.match(lines[i].trimmed());
+                const auto match = marker.match(itemTrim);
                 if (!match.hasMatch()) break;
                 items.append(inlineSegments(match.captured(1)));
                 ++i;
@@ -494,10 +506,13 @@ QJsonArray MarkdownParser::parse(const QString& text) {
         }
         );
     }
-    for (int i = 0; i < blocks.size(); ++i) {
-        auto block = blocks[i].toObject();
-        block["sourceEnd"] = i + 1 < blocks.size() ? blocks[i + 1].toObject()["sourceStart"].toInt() : text.size();
-        blocks[i] = block;
+    int prevEnd = text.size();
+    for (int i = blocks.size() - 1; i >= 0; --i) {
+        auto       block = blocks[i].toObject();
+        const int  start = block.value(QStringLiteral("sourceStart")).toInt();
+        block.insert(QStringLiteral("sourceEnd"), prevEnd);
+        blocks.replace(i, block);
+        prevEnd = start;
     }
     return blocks;
 }

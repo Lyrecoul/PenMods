@@ -43,6 +43,46 @@ QString restrictedShellWorkspace() {
     return work;
 }
 
+void appendShellOutputBytes(
+    QByteArray&       buffer,
+    int&              storedBytes,
+    bool&             truncated,
+    int               cap,
+    const QByteArray& chunk
+) {
+    if (chunk.isEmpty()) return;
+    if (storedBytes >= cap) {
+        truncated = true;
+        return;
+    }
+    const int remaining = cap - storedBytes;
+    if (chunk.size() <= remaining) {
+        buffer.append(chunk);
+        storedBytes += chunk.size();
+    } else {
+        buffer.append(chunk.constData(), remaining);
+        storedBytes += remaining;
+        truncated = true;
+    }
+}
+
+QString decodeUtf8Safe(const QByteArray& raw, bool truncated) {
+    int len = raw.size();
+    if (truncated && len > 0) {
+        int i = len - 1;
+        while (i >= 0 && (static_cast<unsigned char>(raw.at(i)) & 0xC0) == 0x80) --i;
+        if (i >= 0) {
+            const unsigned char lead   = static_cast<unsigned char>(raw.at(i));
+            int                 needed = 1;
+            if ((lead & 0xE0) == 0xC0) needed = 2;
+            else if ((lead & 0xF0) == 0xE0) needed = 3;
+            else if ((lead & 0xF8) == 0xF0) needed = 4;
+            if (len - i < needed) len = i;
+        }
+    }
+    return QString::fromUtf8(raw.constData(), len);
+}
+
 } // namespace
 
 ShellEnqueueAction decideShellEnqueue(
@@ -618,12 +658,21 @@ void ShellToolExecutor::wireProcessSignals(ActiveShellExec* exec) {
         [this, id](int exitCode, QProcess::ExitStatus status) {
             auto* e = m_active.value(id);
             if (!e) return;
+            if (e->process) {
+                appendStdout(id, e->process->readAllStandardOutput());
+                appendStderr(id, e->process->readAllStandardError());
+            }
             const bool crashed = (status != QProcess::NormalExit);
             const bool success = (exitCode == 0 && !crashed);
             QString    resultText;
             resultText += QStringLiteral("Exit code: %1\n").arg(exitCode);
             if (crashed) resultText += QStringLiteral("（进程崩溃）\n");
-            resultText            += formatShellResultText(e->stdoutBuf, e->stdoutTruncated, e->stderrBuf, e->stderrTruncated);
+            resultText += formatShellResultText(
+                decodeUtf8Safe(e->stdoutRaw, e->stdoutTruncated),
+                e->stdoutTruncated,
+                decodeUtf8Safe(e->stderrRaw, e->stderrTruncated),
+                e->stderrTruncated
+            );
             const QString summary  = success
                 ? QStringLiteral("执行成功")
                 : crashed ? QStringLiteral("进程崩溃")
@@ -649,7 +698,12 @@ void ShellToolExecutor::startTimeoutTimer(ActiveShellExec* exec) {
         if (!e) return;
         emitWarn("Shell 命令超时 [" + id.toStdString() + "]: " + e->command.toStdString());
         QString resultText  = QStringLiteral("命令超时（%1ms）。\n").arg(e->timeoutMs);
-        resultText         += formatShellResultText(e->stdoutBuf, e->stdoutTruncated, e->stderrBuf, e->stderrTruncated);
+        resultText         += formatShellResultText(
+            decodeUtf8Safe(e->stdoutRaw, e->stdoutTruncated),
+            e->stdoutTruncated,
+            decodeUtf8Safe(e->stderrRaw, e->stderrTruncated),
+            e->stderrTruncated
+        );
         finalize(id, resultText, false, QStringLiteral("执行超时"), -1);
     });
     exec->timer->start(exec->timeoutMs);
@@ -658,14 +712,14 @@ void ShellToolExecutor::startTimeoutTimer(ActiveShellExec* exec) {
 void ShellToolExecutor::appendStdout(const QString& toolCallId, const QByteArray& chunk) {
     auto* e = m_active.value(toolCallId);
     if (!e) return;
-    appendShellOutput(e->stdoutBuf, e->stdoutBytes, e->stdoutTruncated, m_config.maxOutput, chunk);
+    appendShellOutputBytes(e->stdoutRaw, e->stdoutBytes, e->stdoutTruncated, m_config.maxOutput, chunk);
 }
 
 void ShellToolExecutor::appendStderr(const QString& toolCallId, const QByteArray& chunk) {
     auto* e = m_active.value(toolCallId);
     if (!e) return;
     const int cap = std::max(512, m_config.maxOutput / 2);
-    appendShellOutput(e->stderrBuf, e->stderrBytes, e->stderrTruncated, cap, chunk);
+    appendShellOutputBytes(e->stderrRaw, e->stderrBytes, e->stderrTruncated, cap, chunk);
 }
 
 void ShellToolExecutor::finalize(
@@ -713,15 +767,18 @@ void ShellToolExecutor::cleanup(const QString& toolCallId) {
     }
 
     if (e->process) {
-        const qint64 pid = e->process->processId();
-        e->process->disconnect(this);
-        if (e->process->state() != QProcess::NotRunning) {
-            // setsid 包装后 sh 是进程组组长：整组 kill，避免留下 curl/head 等子进程。
+        QProcess*    proc = e->process;
+        const qint64 pid  = proc->processId();
+        proc->disconnect(this);
+        if (proc->state() != QProcess::NotRunning) {
+            // setsid 包装后 sh 是进程组组长：整组 kill，并异步回收避免阻塞 UI 线程。
             if (pid > 0) ::kill(static_cast<pid_t>(-pid), SIGKILL);
-            e->process->kill();
-            e->process->waitForFinished(300);
+            proc->kill();
+            connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), proc, &QObject::deleteLater);
+            QTimer::singleShot(2000, proc, &QObject::deleteLater);
+        } else {
+            proc->deleteLater();
         }
-        e->process->deleteLater();
     }
 
     delete e;
@@ -734,6 +791,11 @@ void ShellToolExecutor::abortPending(const QString& reason) {
     while (!m_pending.isEmpty()) {
         const PendingShellExec pending = m_pending.takeFirst();
         if (m_callbacks.onFinished) m_callbacks.onFinished(pending.toolCallId, false, reason, pending.command);
+    }
+
+    while (!m_queued.isEmpty()) {
+        const QueuedShellExec request = m_queued.takeFirst();
+        if (m_callbacks.onFinished) m_callbacks.onFinished(request.toolCallId, false, reason, request.command);
     }
 }
 

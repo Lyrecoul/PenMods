@@ -10,6 +10,8 @@
 #include "chatbot/ToolCallTracker.h"
 #include "chatbot/ToolRegistry.h"
 
+#include <QElapsedTimer>
+#include <QHash>
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
@@ -69,8 +71,14 @@ public:
     void setCallbacks(Callbacks callbacks) { m_callbacks = std::move(callbacks); }
 
     void beginRequest();
-    void clearStates() { m_tracker.clearStates(); }
-    void clearAll() { m_tracker.clearAll(); }
+    void clearStates() {
+        m_tracker.clearStates();
+        m_prepareThrottle.clear();
+    }
+    void clearAll() {
+        m_tracker.clearAll();
+        m_prepareThrottle.clear();
+    }
     void setFlushScheduled(bool scheduled) { m_tracker.setFlushScheduled(scheduled); }
 
     bool                hasStates() const { return m_tracker.hasStates(); }
@@ -81,7 +89,7 @@ public:
     QVariantList collectToolStates(const QVector<MessageData>& messages, bool hasForegroundReplies) const;
 
     void publishTool(QVariantMap state);
-    void prepareTool(int index, const QJsonObject& call);
+    void prepareTool(int index, const QJsonObject& call, bool force = false);
     void updateTool(
         const QString& callId,
         const QString& status,
@@ -112,8 +120,16 @@ private:
     int     reasoningBufferLength() const;
     bool    syncStatesToMessage() const;
 
-    ToolCallTracker m_tracker;
-    Callbacks       m_callbacks;
+    struct PrepareThrottleEntry {
+        QString       callId;
+        QString       name;
+        int           argLen = 0;
+        QElapsedTimer timer;
+    };
+
+    ToolCallTracker                  m_tracker;
+    QHash<int, PrepareThrottleEntry> m_prepareThrottle;
+    Callbacks                        m_callbacks;
 };
 
 } // namespace mod::chatbot

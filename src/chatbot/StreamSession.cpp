@@ -378,14 +378,17 @@ void StreamSession::handleFinished(const ReplyOutcome& outcome) {
         flushEmbeddedContent();
         if (!isCancelled()) reclassifyFinalAnswer();
         if (!m_toolCallsBuffer.isEmpty()) {
-            const QString toolCallsJson = serializeBufferedToolCalls();
             if (!isCancelled()) {
+                const QString toolCallsJson = serializeBufferedToolCalls();
                 commitAssistantMessage(m_currentStreamBuffer, m_currentReasoningBuffer, toolCallsJson);
+                if (m_callbacks.onDispatchToolCalls) m_callbacks.onDispatchToolCalls(toolCallsJson);
             }
-            if (m_callbacks.onDispatchToolCalls) m_callbacks.onDispatchToolCalls(toolCallsJson);
         } else if (!m_currentStreamBuffer.isEmpty() || !m_currentReasoningBuffer.isEmpty() || hasToolStates()) {
             if (!isCancelled()) commitAssistantMessage(m_currentStreamBuffer, m_currentReasoningBuffer);
         }
+        m_currentStreamBuffer.clear();
+        m_currentReasoningBuffer.clear();
+        m_toolCallsBuffer.clear();
         if (m_serverToolCallActive) {
             if (m_callbacks.onToolCallProgress) {
                 m_callbacks.onToolCallProgress(QStringLiteral("服务器工具执行未完成"), true);
@@ -518,8 +521,10 @@ void StreamSession::handleNonStreamChatCompletions(const QJsonObject& obj, const
     if (message.contains(QStringLiteral("tool_calls")) && message[QStringLiteral("tool_calls")].isArray()) {
         const QJsonDocument tcDoc(message[QStringLiteral("tool_calls")].toArray());
         const QString       toolCallsJson = QString::fromUtf8(tcDoc.toJson(QJsonDocument::Compact));
-        if (!isCancelled()) commitAssistantMessage(embedded.answer, reasoning, toolCallsJson);
-        if (m_callbacks.onDispatchToolCalls) m_callbacks.onDispatchToolCalls(toolCallsJson);
+        if (!isCancelled()) {
+            commitAssistantMessage(embedded.answer, reasoning, toolCallsJson);
+            if (m_callbacks.onDispatchToolCalls) m_callbacks.onDispatchToolCalls(toolCallsJson);
+        }
     } else if (message.contains(QStringLiteral("content")) && message[QStringLiteral("content")].isString()) {
         const QString content = sanitizeAnswer(embedded.answer);
         if (!isCancelled()) {

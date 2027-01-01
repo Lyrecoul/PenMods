@@ -64,18 +64,32 @@ public:
     void setParseNativeTitle(bool enabled) { m_parseNativeTitle = enabled; }
 
     QVector<StreamEvent> feed(const QByteArray& chunk);
-    QString              pendingBuffer() const { return m_buffer; }
+    QString              pendingBuffer() const { return QString::fromUtf8(m_buffer); }
 
 private:
-    void parseLine(const QString& jsonData, QVector<StreamEvent>& out);
+    struct PendingToolCall {
+        QString id;
+        QString name;
+        QString arguments;
+
+        QJsonObject toJson() const {
+            return QJsonObject{
+                {"id",       id},
+                {"type",     "function"},
+                {"function", QJsonObject{{"name", name}, {"arguments", arguments}}}
+            };
+        }
+    };
+
+    void parseObject(const QJsonObject& obj, QVector<StreamEvent>& out);
     void parseResponsesEvent(const QJsonObject& obj, QVector<StreamEvent>& out);
     void parseChatCompletionsEvent(const QJsonObject& obj, QVector<StreamEvent>& out);
 
-    StreamProtocol         m_protocol         = StreamProtocol::ChatCompletions;
-    bool                   m_parseNativeTitle = false;
-    QString                m_buffer;
-    QMap<int, QJsonObject> m_toolCalls;
-    QHash<QString, int>    m_responseToolItemIndexes;
+    StreamProtocol             m_protocol         = StreamProtocol::ChatCompletions;
+    bool                       m_parseNativeTitle = false;
+    QByteArray                 m_buffer;
+    QMap<int, PendingToolCall> m_toolCalls;
+    QHash<QString, int>        m_responseToolItemIndexes;
 };
 
 } // namespace mod::chatbot

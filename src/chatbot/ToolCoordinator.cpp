@@ -46,18 +46,23 @@ bool ToolCoordinator::syncStatesToMessage() const {
 void ToolCoordinator::beginRequest() {
     m_tracker.clearStates();
     m_tracker.setFlushScheduled(false);
+    m_prepareThrottle.clear();
 }
 
 QVariantList ToolCoordinator::collectToolStates(const QVector<MessageData>& messages, bool hasForegroundReplies) const {
     QVariantList states;
     for (const auto& message : messages) states += message.toolStates;
     if (responseSessionId() == currentSessionId() && (hasForegroundReplies || m_tracker.hasBatch())) {
+        QSet<QString> existingKeys;
+        for (const auto& stored : states) {
+            existingKeys.insert(stored.toMap().value(QStringLiteral("key")).toString());
+        }
         for (const auto& value : m_tracker.states()) {
-            bool found = false;
-            for (const auto& stored : states) {
-                found |= stored.toMap().value(QStringLiteral("key")) == value.toMap().value(QStringLiteral("key"));
+            const QString key = value.toMap().value(QStringLiteral("key")).toString();
+            if (!existingKeys.contains(key)) {
+                existingKeys.insert(key);
+                states.append(value);
             }
-            if (!found) states.append(value);
         }
     }
     return states;
@@ -84,11 +89,23 @@ void ToolCoordinator::publishTool(QVariantMap state) {
     if (m_callbacks.onToolStatesChanged) m_callbacks.onToolStatesChanged();
 }
 
-void ToolCoordinator::prepareTool(int index, const QJsonObject& call) {
+void ToolCoordinator::prepareTool(int index, const QJsonObject& call, bool force) {
     const QJsonObject fn        = call.value(QStringLiteral("function")).toObject();
     const QString     name      = fn.value(QStringLiteral("name")).toString();
     const QString     arguments = fn.value(QStringLiteral("arguments")).toString();
     const QString     callId    = call.value(QStringLiteral("id")).toString();
+    if (!force) {
+        auto it = m_prepareThrottle.find(index);
+        if (it != m_prepareThrottle.end() && it->callId == callId && it->name == name
+            && (it->timer.isValid() && it->timer.elapsed() < 100) && (arguments.size() - it->argLen < 64)) {
+            return;
+        }
+    }
+    auto& entry  = m_prepareThrottle[index];
+    entry.callId = callId;
+    entry.name   = name;
+    entry.argLen = arguments.size();
+    entry.timer.start();
     publishTool(m_tracker.buildPreparedState(index, callId, name, arguments, responseMessageId(), currentSessionId()));
 }
 
@@ -208,7 +225,7 @@ void ToolCoordinator::dispatchToolCalls(
     for (int i = 0; i < calls.size(); ++i) {
         const auto call = calls[i].toObject();
         const auto id   = call[QStringLiteral("id")].toString();
-        prepareTool(i, call);
+        prepareTool(i, call, true);
         m_tracker.registerBatchEntry(id, call[QStringLiteral("function")].toObject()[QStringLiteral("name")].toString());
     }
     // Store repaired IDs only locally and in the API's own tool_calls field.

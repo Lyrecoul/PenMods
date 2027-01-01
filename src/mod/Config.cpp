@@ -14,6 +14,8 @@
 
 #include <QSaveFile>
 
+#include <mutex>
+
 namespace fs = std::filesystem;
 
 namespace mod {
@@ -313,27 +315,38 @@ Config::Config() : Logger("Config") {
 }
 
 json Config::read(const std::string& name) {
-    if (!mData.contains(name)) {
+    std::shared_lock<std::shared_mutex> lock(mMutex);
+    const auto it = mData.find(name);
+    if (it == mData.end()) {
         return {};
     }
-    return mData.at(name);
+    return *it;
 }
 
 bool Config::write(const std::string& name, json content, bool saveImmediately) {
-    if (mData.find(name) == mData.end()) {
+    std::unique_lock<std::shared_mutex> lock(mMutex);
+    auto it = mData.find(name);
+    if (it == mData.end()) {
         return false;
     }
-    auto previous = std::move(mData[name]);
-    mData[name]   = std::move(content);
-    if (saveImmediately && !_save()) {
-        mData[name] = std::move(previous);
+    // Skip no-op writes to avoid unnecessary eMMC flash wear.
+    if (*it == content) {
+        return true;
+    }
+    auto previous = std::move(*it);
+    *it           = std::move(content);
+    if (saveImmediately && !_saveLocked()) {
+        *it = std::move(previous);
         return false;
     }
     return true;
 }
 
 bool Config::_update(json& data) {
-    if (!data.contains("version") || data.at("version") == VERSION_CONFIG) {
+    if (!data.contains("version") || !data.at("version").is_number_integer()) {
+        return false;
+    }
+    if (data.at("version").get<int>() == VERSION_CONFIG) {
         return false;
     }
     info("Configuration file is being updated...");
@@ -431,29 +444,38 @@ bool Config::_update(json& data) {
         return false;
     }
 
+    data["version"] = VERSION_CONFIG;
     return true;
 }
 
 bool Config::_load() {
+    std::unique_lock<std::shared_mutex> lock(mMutex);
+    return _loadLocked();
+}
+
+bool Config::_loadLocked() {
     info("Loading configuration...");
     auto path = get_config_path();
     if (!fs::exists(path)) {
         warn("Configuration not found, creating...");
-        return _save() ? _load() : false;
+        mData = mDefaults;
+        return _saveLocked();
     }
     json tmp;
     try {
         tmp = json::parse(readFile(path.c_str()));
     } catch (...) {}
-    if (tmp.empty() || !tmp.contains("version")) {
+    if (!tmp.is_object() || tmp.empty() || !tmp.contains("version") || !tmp["version"].is_number_integer()) {
         warn("Configuration error, being repaired...");
-        return _save() ? _load() : false;
+        mData = mDefaults;
+        return _saveLocked();
     }
-    if (tmp["version"] != VERSION_CONFIG) {
+    bool migrated = false;
+    if (tmp["version"].get<int>() != VERSION_CONFIG) {
         if (!_update(tmp)) {
             return false;
         }
-        info("Saving configuration...");
+        migrated = true;
     }
     mData                       = std::move(tmp);
     const bool legacyAiUpgraded = _upgrade_legacy_ai_defaults(mData);
@@ -472,10 +494,10 @@ bool Config::_load() {
         capture["region_defaults_version"] = 1;
         captureCropUpgraded = true;
     }
-    if (_fill_missing_defaults(mData, mDefaults) || legacyAiUpgraded || captureCropUpgraded
+    if (migrated || _fill_missing_defaults(mData, mDefaults) || legacyAiUpgraded || captureCropUpgraded
         || scanBehaviorUpgraded) {
-        info("Filling missing default keys, saving...");
-        _save();
+        info("Saving updated/default-filled configuration...");
+        _saveLocked();
     }
     info("Successfully loaded configuration.");
     return true;
@@ -534,6 +556,11 @@ bool Config::_upgrade_legacy_ai_defaults(json& data) {
 }
 
 bool Config::_save() {
+    std::unique_lock<std::shared_mutex> lock(mMutex);
+    return _saveLocked();
+}
+
+bool Config::_saveLocked() {
     const auto bytes = QByteArray::fromStdString(mData.dump(4));
     QSaveFile  file(QString::fromStdString(get_config_path()));
     return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
@@ -574,9 +601,10 @@ void Config::_strip_unknown_keys(json& target, const json& reference) {
 }
 
 bool Config::sanitize() {
+    std::unique_lock<std::shared_mutex> lock(mMutex);
     _strip_unknown_keys(mData, mDefaults);
     _fill_missing_defaults(mData, mDefaults);
-    return _save();
+    return _saveLocked();
 }
 
 } // namespace mod

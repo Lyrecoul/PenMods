@@ -10,6 +10,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <shared_mutex>
+
 using json = nlohmann::json;
 
 namespace mod {
@@ -30,10 +32,13 @@ private:
 
     json mData;
     json mDefaults;
+    mutable std::shared_mutex mMutex;
 
     bool _save();
+    bool _saveLocked();
 
     bool _load();
+    bool _loadLocked();
 
     bool _update(json&);
 

@@ -22,6 +22,7 @@
 #include "helper/BluetoothBattery.h"
 #include "helper/BluetoothStorage.h"
 #include "helper/CaCertificates.h"
+#include "common/util/Runnable.h"
 #include "tweaker/ReadingLoop.h"
 
 #include "Version.h"
@@ -33,7 +34,6 @@
 #include <QProcessEnvironment>
 #include <QQmlContext>
 #include <QQuickView>
-#include <QRunnable>
 #include <QSaveFile>
 #include <QThreadPool>
 #include <QTimer>
@@ -245,28 +245,25 @@ void Mod::onUiCompleted() const {
 
     // AutoFix vendor_storage off the GUI thread so startup stays responsive.
 #if PL_BUILD_YDP02X
-    struct VendorStorageTask final : public QRunnable {
-        void run() override {
-            struct StoragedItem {
-                QString mName;
-                QString mType;
-                QString mDefaultValue;
-            };
-            const std::vector<StoragedItem> list = {
-                {"VENDOR_COMPANY_ID",   "string", "COMPANY_HZ"             },
-                // YDP021/022 满分版 16G
-                {"VENDOR_CUSTOM_ID_0E", "string", "OVERHEAD_D2_SKU_EXA_ADV"}
-            };
-            for (const auto& i : list) {
-                if (exec(QString("vendor_storage -r %1 -t %2").arg(i.mName, i.mType)).find("vendor read error -1")
-                    != std::string::npos) {
-                    spdlog::warn("Automatically repairing vendor_storage: {}", i.mName.toStdString());
-                    exec(QString("vendor_storage -w %1 -t %2 -i %3").arg(i.mName, i.mType, i.mDefaultValue));
-                }
+    QThreadPool::globalInstance()->start(util::makeRunnable([]() {
+        struct StoragedItem {
+            QString mName;
+            QString mType;
+            QString mDefaultValue;
+        };
+        const std::vector<StoragedItem> list = {
+            {"VENDOR_COMPANY_ID",   "string", "COMPANY_HZ"             },
+            // YDP021/022 满分版 16G
+            {"VENDOR_CUSTOM_ID_0E", "string", "OVERHEAD_D2_SKU_EXA_ADV"}
+        };
+        for (const auto& i : list) {
+            if (exec(QString("vendor_storage -r %1 -t %2").arg(i.mName, i.mType)).find("vendor read error -1")
+                != std::string::npos) {
+                spdlog::warn("Automatically repairing vendor_storage: {}", i.mName.toStdString());
+                exec(QString("vendor_storage -w %1 -t %2 -i %3").arg(i.mName, i.mType, i.mDefaultValue));
             }
         }
-    };
-    QThreadPool::globalInstance()->start(new VendorStorageTask());
+    }));
 #endif
 
     // Set default read-write file system.

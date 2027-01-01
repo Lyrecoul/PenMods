@@ -2,22 +2,11 @@
 #include "RimeRuntime.h"
 #include "RimeWrapper.h"
 #include "common/Event.h"
+#include "common/util/Runnable.h"
 
-#include <QRunnable>
 #include <nlohmann/json.hpp>
 
 namespace mod::rime {
-namespace {
-template <typename Function>
-class RunnableTask final : public QRunnable {
-public:
-    explicit RunnableTask(Function function) : m_function(std::move(function)) {}
-    void run() override { m_function(); }
-
-private:
-    Function m_function;
-};
-} // namespace
 
 Backend::Backend() : Logger("Rime") {
     m_workerPool.setMaxThreadCount(1);
@@ -134,7 +123,7 @@ void Backend::startMaintenance(Maintenance operation) {
         emit deployingChanged();
     }
 
-    m_workerPool.start(new RunnableTask([this, api, operation, sync] {
+    m_workerPool.start(mod::util::makeRunnable([this, api, operation, sync] {
         // start_maintenance also performs synchronous filesystem work. Keep
         // its entire invocation and join off the UI thread, with APIs gated.
         // sync_user_data clears sessions itself; ordinary deploy does not.

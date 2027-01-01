@@ -6,6 +6,8 @@
 
 #include "chatbot/PdfAttachmentResolver.h"
 
+#include "common/util/Runnable.h"
+
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -15,7 +17,6 @@
 #include <QJsonDocument>
 #include <QMetaObject>
 #include <QPointer>
-#include <QRunnable>
 #include <QThreadPool>
 #include <QUrl>
 
@@ -24,17 +25,6 @@
 namespace mod::chatbot {
 
 namespace {
-
-class PdfReadTask final : public QRunnable {
-public:
-    explicit PdfReadTask(std::function<void()> fn) : m_fn(std::move(fn)) {}
-    void run() override {
-        if (m_fn) m_fn();
-    }
-
-private:
-    std::function<void()> m_fn;
-};
 
 QByteArray buildPdfCacheKeyFromDigest(const QString& apiKey, const QByteArray& sha256) {
     QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -195,7 +185,7 @@ void PdfAttachmentResolver::loadPdfAsync(
     }
 
     QPointer<QObject> guard(context);
-    QThreadPool::globalInstance()->start(new PdfReadTask([guard, worker = std::move(worker), onLoaded = std::move(onLoaded)]() mutable {
+    QThreadPool::globalInstance()->start(mod::util::makeRunnable([guard, worker = std::move(worker), onLoaded = std::move(onLoaded)]() mutable {
         auto [bytes, cacheKey, inlinePart, err] = worker();
         if (!guard) return;
         QMetaObject::invokeMethod(

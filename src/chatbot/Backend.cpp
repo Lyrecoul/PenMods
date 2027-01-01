@@ -30,6 +30,7 @@
 #include "common/Event.h"
 #include "common/Utils.h"
 #include "common/service/Logger.h"
+#include "common/util/Runnable.h"
 #include "common/util/System.h"
 #include "mod/Config.h"
 #include "shell/ShellCommandPolicy.h"
@@ -47,7 +48,6 @@
 #include <QNetworkReply>
 #include <QPointer>
 #include <QQmlContext>
-#include <QRunnable>
 #include <QTextDocument>
 #include <QTextStream>
 #include <QTimer>
@@ -60,26 +60,6 @@
 #include <utility>
 
 namespace mod::chatbot {
-namespace {
-
-template <typename Function>
-class MarkdownTask final : public QRunnable {
-public:
-    explicit MarkdownTask(Function function) : m_function(std::move(function)) {}
-
-    void run() override { m_function(); }
-
-private:
-    Function m_function;
-};
-
-template <typename Function>
-QRunnable* makeMarkdownTask(Function&& function) {
-    using Task = MarkdownTask<std::decay_t<Function>>;
-    return new Task(std::forward<Function>(function));
-}
-
-} // namespace
 
 // -----------------------------------------------------------------------
 // Markdown → HTML
@@ -162,7 +142,7 @@ void ChatBot::parseMarkdownAsync(const QString& markdown, const QString& request
 
     QPointer<ChatBot> guard(this);
     m_markdownPool.start(
-        makeMarkdownTask([guard, markdown, requestId]() {
+        mod::util::makeRunnable([guard, markdown, requestId]() {
             if (!guard) return;
             {
                 QMutexLocker lock(&guard->m_markdownRequestsMutex);
@@ -710,7 +690,7 @@ void ChatBot::flushSessions() {
     if (!m_sessionManager.beginAsyncSave(&snapshot, &activeId)) return;
     // Qt containers are implicitly shared: no JSON conversion or history walk on the UI thread.
     const auto path = sessionsFilePath();
-    m_sessionSavePool.start(new MarkdownTask([this, snapshot, activeId, path] {
+    m_sessionSavePool.start(mod::util::makeRunnable([this, snapshot, activeId, path] {
         const bool ok = m_sessionManager.writeSnapshot(snapshot, activeId, path);
         QMetaObject::invokeMethod(
             this,

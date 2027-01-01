@@ -8,6 +8,7 @@
 
 #include "common/Event.h"
 #include "common/Utils.h"
+#include "common/util/Runnable.h"
 #include "common/util/System.h"
 
 #include <QCryptographicHash>
@@ -17,7 +18,6 @@
 #include <QMetaObject>
 #include <QPointer>
 #include <QQmlContext>
-#include <QRunnable>
 #include <QSaveFile>
 
 #include <cerrno>
@@ -46,15 +46,6 @@ constexpr quint32 FDT_END_NODE   = 0x2;
 constexpr quint32 FDT_PROP       = 0x3;
 constexpr quint32 FDT_NOP        = 0x4;
 constexpr quint32 FDT_END        = 0x9;
-
-class VpuTask : public QRunnable {
-public:
-    explicit VpuTask(std::function<void()> fn) : mFn(std::move(fn)) {}
-    void run() override { mFn(); }
-
-private:
-    std::function<void()> mFn;
-};
 
 /// 大端读取（FDT 全部是大端）
 quint32 readBe32(const QByteArray& data, qsizetype offset) {
@@ -270,7 +261,7 @@ void VpuUnlock::setEnabled(bool value) {
 
     const QString         partition = bootPartition();
     QPointer<VpuUnlock>   self(this);
-    mPool.start(new VpuTask([self, this, value, partition]() {
+    mPool.start(util::makeRunnable([self, this, value, partition]() {
         QString error;
         bool    ok = false;
 

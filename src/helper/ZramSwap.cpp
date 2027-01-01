@@ -8,6 +8,7 @@
 
 #include "common/Event.h"
 #include "common/Utils.h"
+#include "common/util/Runnable.h"
 #include "common/util/System.h"
 #include "mod/Config.h"
 
@@ -44,18 +45,6 @@ constexpr int kZramPriority   = 100; // eMMC swap gets -1 from the kernel
 constexpr int kDefaultSizeMb = 192;
 constexpr int kMinSizeMb     = 64;
 constexpr int kMaxSizeMb     = 512;
-
-class ApplyTask : public QRunnable {
-public:
-    explicit ApplyTask(std::function<void()> fn) : m_fn(std::move(fn)) {}
-
-    void run() override {
-        if (m_fn) m_fn();
-    }
-
-private:
-    std::function<void()> m_fn;
-};
 
 bool writeSysfs(const char* name, const QByteArray& value) {
     QFile file(QString::fromLatin1(kSysfsDir) + QLatin1Char('/') + QString::fromLatin1(name));
@@ -281,7 +270,7 @@ void ZramSwap::scheduleApply(bool enable, bool rollback) {
     const quint64       seq        = ++m_requestSeq;
     const int           wantedSize = sizeMb();
     QPointer<ZramSwap>  self(this);
-    m_pool.start(new ApplyTask([self, enable, rollback, seq, wantedSize]() {
+    m_pool.start(util::makeRunnable([self, enable, rollback, seq, wantedSize]() {
         QString    error;
         const bool ok = enable ? bringUpZram(wantedSize, error) : takeDownZram(error);
         if (!self) return;

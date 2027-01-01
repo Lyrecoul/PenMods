@@ -9,12 +9,12 @@
 #include "base/YPointer.h"
 
 #include "common/Event.h"
+#include "common/util/Runnable.h"
 
 #include <QDirIterator>
 #include <QFile>
 #include <QMetaObject>
 #include <QPointer>
-#include <QRunnable>
 #include <QThreadPool>
 
 #include <algorithm>
@@ -36,17 +36,6 @@ bool isSafeBookId(const QString& id) {
     }
     return true;
 }
-
-class UnzipTask final : public QRunnable {
-public:
-    explicit UnzipTask(std::function<void()> fn) : mFn(std::move(fn)) {}
-    void run() override {
-        if (mFn) mFn();
-    }
-
-private:
-    std::function<void()> mFn;
-};
 
 } // namespace
 
@@ -113,7 +102,7 @@ void TextBookHelper::onUiCompleted() {
                 continue;
             }
             info("Try to install offline textbook, Id ==> {}.", id.toStdString());
-            QThreadPool::globalInstance()->start(new UnzipTask([self, dbPriv, zipPath, id]() {
+            QThreadPool::globalInstance()->start(util::makeRunnable([self, dbPriv, zipPath, id]() {
                 PEN_CALL(void, "_ZN18YTextBookDbPrivate12unzipPackageERK7QString", uint64, const QString&)
                 (dbPriv, zipPath);
                 if (!self) return;

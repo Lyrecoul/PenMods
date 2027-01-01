@@ -7,6 +7,7 @@
 #include "capture/CameraCapture.h"
 
 #include "common/Event.h"
+#include "common/util/Runnable.h"
 #include "tweaker/KeyBoard.h"
 
 #include <QBuffer>
@@ -19,7 +20,6 @@
 #include <QPainter>
 #include <QQmlContext>
 #include <QQuickView>
-#include <QRunnable>
 #include <QThreadPool>
 
 #include <cstring>
@@ -46,23 +46,6 @@ struct ImageProcessResult {
     QString data;
     QString error;
 };
-
-template <typename Function>
-class ImageTask final : public QRunnable {
-public:
-    explicit ImageTask(Function function) : mFunction(std::move(function)) {}
-
-    void run() override { mFunction(); }
-
-private:
-    Function mFunction;
-};
-
-template <typename Function>
-QRunnable* makeImageTask(Function&& function) {
-    using Task = ImageTask<std::decay_t<Function>>;
-    return new Task(std::forward<Function>(function));
-}
 
 ImageProcessResult decodeImage(const QString& base64Data, QImage& image) {
     if (base64Data.isEmpty()) {
@@ -856,7 +839,7 @@ void CameraCapture::dispatchScanFrame(
     }
 
     mPendingScanBytes.fetch_add(frameBytes, std::memory_order_relaxed);
-    mScanPool.start(makeImageTask([this,
+    mScanPool.start(mod::util::makeRunnable([this,
                                    seq,
                                    rawData       = std::move(rawData),
                                    cropRect,
@@ -1008,7 +991,7 @@ QString CameraCapture::stitchImages(const QStringList& imageList, const QString&
 }
 
 void CameraCapture::cropImageAsync(quint64 requestId, const QString& base64Data, int x, int y, int w, int h) {
-    QThreadPool::globalInstance()->start(makeImageTask([this, requestId, base64Data, x, y, w, h]() {
+    QThreadPool::globalInstance()->start(mod::util::makeRunnable([this, requestId, base64Data, x, y, w, h]() {
         auto result = cropImageImpl(base64Data, x, y, w, h);
         QMetaObject::invokeMethod(
             this,
@@ -1021,7 +1004,7 @@ void CameraCapture::cropImageAsync(quint64 requestId, const QString& base64Data,
 }
 
 void CameraCapture::stitchImagesAsync(quint64 requestId, const QStringList& imageList, const QString& direction) {
-    QThreadPool::globalInstance()->start(makeImageTask([this, requestId, imageList, direction]() {
+    QThreadPool::globalInstance()->start(mod::util::makeRunnable([this, requestId, imageList, direction]() {
         auto result = stitchImagesImpl(imageList, direction);
         QMetaObject::invokeMethod(
             this,

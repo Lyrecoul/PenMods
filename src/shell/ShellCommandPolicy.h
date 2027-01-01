@@ -32,7 +32,6 @@ inline constexpr std::size_t kMaxCommandBytes   = 8192; // 单条命令最大字
 inline constexpr std::size_t kMaxListItems      = 8;    // ; / & 分隔的命令项上限
 inline constexpr std::size_t kMaxPipelineStages = 8;    // 单个管道的段数上限
 inline constexpr std::size_t kMaxArguments      = 32;   // 单条命令的 argv 上限
-inline constexpr std::size_t kMaxNesting        = 4;    // 展开/嵌套解析深度上限
 
 // ---------------------------------------------------------------------------
 // 模式
@@ -46,7 +45,7 @@ enum class ToolMode {
     Full,       // 无逐条确认，以应用权限执行
 };
 
-const char* toolModeName(ToolMode mode); // "off" / "confirm" / "automatic"
+const char* toolModeName(ToolMode mode); // "off" / "confirm" / "automatic" / "restricted" / "full"
 bool        toolModeFromName(const std::string& name, ToolMode& out);
 
 // ---------------------------------------------------------------------------

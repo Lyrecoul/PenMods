@@ -38,5 +38,21 @@ int main(int argc, char** argv) {
     cfg.mode = ToolMode::Automatic;
     assert(evaluateCommand("curl https://example.com | head -n 5", cfg).allowed);
     assert(!evaluateCommand("cat /etc/passwd", cfg).allowed);
+    // SSRF & curl globbing regressions
+    assert(!evaluateCommand("curl http://0x7f.0.0.1/", cfg).allowed);
+    assert(!evaluateCommand("curl http://0x0a.0.0.1/", cfg).allowed);
+    assert(!evaluateCommand("curl http://012.1.1.1/", cfg).allowed);
+    assert(!evaluateCommand("curl http://172.037.0.1/", cfg).allowed);
+    assert(!evaluateCommand("curl \"https://example.com/{a,b}\"", cfg).allowed);
+    // Single-quote escape & path-qualified risky command regressions
+    const auto auditSq = auditCommand("echo ${x:-'\\'}; rm -rf / # '}");
+    assert(auditSq.commands.size() >= 2);
+    cfg.mode = ToolMode::Confirm;
+    const auto confirmRm = auditCommand("/bin/rm -rf /tmp/x");
+    bool       foundRisky = false;
+    for (const auto& w : confirmRm.warnings) {
+        if (w.find("/bin/rm") != std::string::npos) foundRisky = true;
+    }
+    assert(foundRisky);
     std::cout << "Shell policy checks passed\n";
 }

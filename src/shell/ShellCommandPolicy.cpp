@@ -846,7 +846,14 @@ private:
                 i += 2;
                 continue;
             }
-            if (c == '\'' || c == '"' || c == '`') {
+            if (c == '\'') {
+                // Inside single quotes, POSIX sh treats backslash as a literal character.
+                ++i;
+                while (i < in_.size() && in_[i] != '\'') ++i;
+                if (i < in_.size()) ++i;
+                continue;
+            }
+            if (c == '"' || c == '`') {
                 const char quote = c;
                 ++i;
                 while (i < in_.size() && in_[i] != quote) {
@@ -880,7 +887,14 @@ private:
                 i += 2;
                 continue;
             }
-            if (c == '\'' || c == '"' || c == '`') {
+            if (c == '\'') {
+                // Inside single quotes, POSIX sh treats backslash as a literal character.
+                ++i;
+                while (i < in_.size() && in_[i] != '\'') ++i;
+                if (i < in_.size()) ++i;
+                continue;
+            }
+            if (c == '"' || c == '`') {
                 const char quote = c;
                 ++i;
                 while (i < in_.size() && in_[i] != quote) {
@@ -1208,7 +1222,9 @@ std::vector<std::string> confirmWarnings(const ParseResult& parsed) {
                     if (!command.argv.empty()) {
                         const Word&       first = command.argv.front();
                         const std::string name  = first.isFullyLiteral() ? first.value() : first.render();
-                        if (riskyCommandNames().count(name)) risky.insert(name);
+                        const std::size_t slash = name.rfind('/');
+                        const std::string base  = slash == std::string::npos ? name : name.substr(slash + 1);
+                        if (riskyCommandNames().count(base)) risky.insert(name);
                         if (reservedWords().count(name)) reserved.insert(name);
                     }
                     for (const Redirection& redir : command.redirections) {
@@ -1273,7 +1289,7 @@ bool isPrivateIpv4(const unsigned parts[4]) {
 
 // 只允许 http/https、公网（非字面内网地址）、无 userinfo 的 URL。
 // 注意：这是尽力而为的检查，DNS 解析结果/HTTP 重定向到内网不在本函数覆盖范围内。
-bool isSafeHttpUrl(const std::string& url, std::string& why) {
+bool isSafeHttpUrl(const std::string& url, std::string& why, bool allowGlob = false) {
     if (url.empty()) {
         why = "URL 为空";
         return false;
@@ -1286,6 +1302,10 @@ bool isSafeHttpUrl(const std::string& url, std::string& why) {
         const auto c = static_cast<unsigned char>(raw);
         if (c <= 0x20 || c == 0x7f) {
             why = "URL 含空白或控制字符";
+            return false;
+        }
+        if (!allowGlob && (raw == '{' || raw == '}' || raw == '[' || raw == ']')) {
+            why = "URL 含 curl glob 字符（{ } [ ]）";
             return false;
         }
     }
@@ -1372,11 +1392,38 @@ bool isSafeHttpUrl(const std::string& url, std::string& why) {
         }
     }
 
-    bool ipv4Candidate = true;
+    auto isHexOrDecLabel = [](const std::string& label) -> bool {
+        if (label.empty()) return false;
+        if (label.size() >= 3 && label[0] == '0' && label[1] == 'x') {
+            for (std::size_t k = 2; k < label.size(); ++k) {
+                const char c = label[k];
+                if (!isDigitChar(c) && !(c >= 'a' && c <= 'f')) return false;
+            }
+            return true;
+        }
+        return isDigitsOnly(label);
+    };
+
+    bool ipv4Candidate    = true;
+    bool allNumericOrHex  = true;
     for (char c : checkHost) {
         if (!isDigitChar(c) && c != '.') {
             ipv4Candidate = false;
             break;
+        }
+    }
+    {
+        std::size_t start = 0;
+        for (;;) {
+            const std::size_t dot   = checkHost.find('.', start);
+            const std::string label =
+                checkHost.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+            if (!isHexOrDecLabel(label)) {
+                allNumericOrHex = false;
+                break;
+            }
+            if (dot == std::string::npos) break;
+            start = dot + 1;
         }
     }
     if (ipv4Candidate) {
@@ -1391,8 +1438,8 @@ bool isSafeHttpUrl(const std::string& url, std::string& why) {
             const std::size_t dot = checkHost.find('.', start);
             const std::string segment =
                 checkHost.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
-            if (segment.empty() || segment.size() > 3) {
-                why = "非法 IPv4 地址";
+            if (segment.empty() || segment.size() > 3 || (segment.size() > 1 && segment[0] == '0')) {
+                why = "非法 IPv4 地址（不允许前导零八进制段）";
                 return false;
             }
             unsigned value = 0;
@@ -1413,6 +1460,9 @@ bool isSafeHttpUrl(const std::string& url, std::string& why) {
             why = "不允许访问内网/保留 IPv4 地址";
             return false;
         }
+    } else if (allNumericOrHex) {
+        why = "不允许非标准数值/十六进制 IPv4 地址";
+        return false;
     } else if (checkHost.find('.') == std::string::npos) {
         why = "不允许单段主机名（可能解析到内网主机）";
         return false;
@@ -1647,142 +1697,163 @@ struct FilterSpec {
     bool                                   allowLegacyCount = false;
 };
 
-FilterSpec headTailSpec() {
-    FilterSpec spec;
-    spec.shortNoValue = {'q', 'v'};
-    spec.shortValue   = {
-        {'n', FilterValueKind::Index},
-        {'c', FilterValueKind::Index}
-    };
-    spec.longNoValue = {"--quiet", "--verbose"};
-    spec.longValue   = {
-        {"--lines", FilterValueKind::Index},
-        {"--bytes", FilterValueKind::Index}
-    };
-    spec.allowLegacyCount = true;
+const FilterSpec& headTailSpec() {
+    static const FilterSpec spec = [] {
+        FilterSpec s;
+        s.shortNoValue = {'q', 'v'};
+        s.shortValue   = {
+            {'n', FilterValueKind::Index},
+            {'c', FilterValueKind::Index}
+        };
+        s.longNoValue = {"--quiet", "--verbose"};
+        s.longValue   = {
+            {"--lines", FilterValueKind::Index},
+            {"--bytes", FilterValueKind::Index}
+        };
+        s.allowLegacyCount = true;
+        return s;
+    }();
     return spec;
 }
 
-FilterSpec grepSpec() {
-    FilterSpec spec;
-    spec.shortNoValue = {'i', 'v', 'c', 'n', 'H', 'h', 'o', 'E', 'F', 'G', 'P', 'w',
-                         'x', 's', 'q', 'a', 'b', 'l', 'L', 'I', 'U', 'Z', 'z'};
-    spec.shortValue   = {
-        {'e', FilterValueKind::Text  },
-        {'m', FilterValueKind::Number},
-        {'A', FilterValueKind::Number},
-        {'B', FilterValueKind::Number},
-        {'C', FilterValueKind::Number}
-    };
-    spec.longNoValue = {
-        "--ignore-case",
-        "--invert-match",
-        "--count",
-        "--line-number",
-        "--with-filename",
-        "--no-filename",
-        "--only-matching",
-        "--extended-regexp",
-        "--fixed-strings",
-        "--word-regexp",
-        "--line-regexp",
-        "--silent",
-        "--quiet",
-        "--text",
-        "--byte-offset",
-        "--files-with-matches",
-        "--files-without-match"
-    };
-    spec.longValue = {
-        {"--regexp",         FilterValueKind::Text  },
-        {"--max-count",      FilterValueKind::Number},
-        {"--after-context",  FilterValueKind::Number},
-        {"--before-context", FilterValueKind::Number},
-        {"--context",        FilterValueKind::Number}
-    };
+const FilterSpec& grepSpec() {
+    static const FilterSpec spec = [] {
+        FilterSpec s;
+        s.shortNoValue = {'i', 'v', 'c', 'n', 'H', 'h', 'o', 'E', 'F', 'G', 'P', 'w',
+                          'x', 's', 'q', 'a', 'b', 'l', 'L', 'I', 'U', 'Z', 'z'};
+        s.shortValue   = {
+            {'e', FilterValueKind::Text  },
+            {'m', FilterValueKind::Number},
+            {'A', FilterValueKind::Number},
+            {'B', FilterValueKind::Number},
+            {'C', FilterValueKind::Number}
+        };
+        s.longNoValue = {
+            "--ignore-case",
+            "--invert-match",
+            "--count",
+            "--line-number",
+            "--with-filename",
+            "--no-filename",
+            "--only-matching",
+            "--extended-regexp",
+            "--fixed-strings",
+            "--word-regexp",
+            "--line-regexp",
+            "--silent",
+            "--quiet",
+            "--text",
+            "--byte-offset",
+            "--files-with-matches",
+            "--files-without-match"
+        };
+        s.longValue = {
+            {"--regexp",         FilterValueKind::Text  },
+            {"--max-count",      FilterValueKind::Number},
+            {"--after-context",  FilterValueKind::Number},
+            {"--before-context", FilterValueKind::Number},
+            {"--context",        FilterValueKind::Number}
+        };
+        return s;
+    }();
     return spec;
 }
 
-FilterSpec cutSpec() {
-    FilterSpec spec;
-    spec.shortNoValue = {'s'};
-    spec.shortValue   = {
-        {'b', FilterValueKind::Text},
-        {'c', FilterValueKind::Text},
-        {'f', FilterValueKind::Text},
-        {'d', FilterValueKind::Text}
-    };
-    spec.longNoValue = {"--complement"};
-    spec.longValue   = {
-        {"--output-delimiter", FilterValueKind::Text}
-    };
+const FilterSpec& cutSpec() {
+    static const FilterSpec spec = [] {
+        FilterSpec s;
+        s.shortNoValue = {'s'};
+        s.shortValue   = {
+            {'b', FilterValueKind::Text},
+            {'c', FilterValueKind::Text},
+            {'f', FilterValueKind::Text},
+            {'d', FilterValueKind::Text}
+        };
+        s.longNoValue = {"--complement"};
+        s.longValue   = {
+            {"--output-delimiter", FilterValueKind::Text}
+        };
+        return s;
+    }();
     return spec;
 }
 
-FilterSpec sortSpec() {
-    FilterSpec spec;
-    spec.shortNoValue = {'n', 'r', 'u', 'f', 'i', 'b', 'M', 'h', 'V', 's', 'g', 'c', 'C', 'z'};
-    spec.shortValue   = {
-        {'k', FilterValueKind::Text},
-        {'t', FilterValueKind::Text}
-    };
-    spec.longNoValue = {
-        "--numeric-sort",
-        "--reverse",
-        "--unique",
-        "--ignore-case",
-        "--ignore-leading-blanks",
-        "--month-sort",
-        "--human-numeric-sort",
-        "--version-sort",
-        "--stable",
-        "--general-numeric-sort",
-        "--check",
-        "--zero-terminated"
-    };
-    spec.longValue = {
-        {"--key",             FilterValueKind::Text},
-        {"--field-separator", FilterValueKind::Text}
-    };
+const FilterSpec& sortSpec() {
+    static const FilterSpec spec = [] {
+        FilterSpec s;
+        s.shortNoValue = {'n', 'r', 'u', 'f', 'i', 'b', 'M', 'h', 'V', 's', 'g', 'c', 'C', 'z'};
+        s.shortValue   = {
+            {'k', FilterValueKind::Text},
+            {'t', FilterValueKind::Text}
+        };
+        s.longNoValue = {
+            "--numeric-sort",
+            "--reverse",
+            "--unique",
+            "--ignore-case",
+            "--ignore-leading-blanks",
+            "--month-sort",
+            "--human-numeric-sort",
+            "--version-sort",
+            "--stable",
+            "--general-numeric-sort",
+            "--check",
+            "--zero-terminated"
+        };
+        s.longValue = {
+            {"--key",             FilterValueKind::Text},
+            {"--field-separator", FilterValueKind::Text}
+        };
+        return s;
+    }();
     return spec;
 }
 
-FilterSpec uniqSpec() {
-    FilterSpec spec;
-    spec.shortNoValue = {'c', 'd', 'u', 'i', 'z'};
-    spec.shortValue   = {
-        {'w', FilterValueKind::Number},
-        {'s', FilterValueKind::Number},
-        {'f', FilterValueKind::Number}
-    };
-    spec.longNoValue = {"--count", "--repeated", "--unique", "--ignore-case", "--zero-terminated"};
-    spec.longValue   = {
-        {"--skip-fields", FilterValueKind::Number},
-        {"--skip-chars",  FilterValueKind::Number},
-        {"--check-chars", FilterValueKind::Number}
-    };
+const FilterSpec& uniqSpec() {
+    static const FilterSpec spec = [] {
+        FilterSpec s;
+        s.shortNoValue = {'c', 'd', 'u', 'i', 'z'};
+        s.shortValue   = {
+            {'w', FilterValueKind::Number},
+            {'s', FilterValueKind::Number},
+            {'f', FilterValueKind::Number}
+        };
+        s.longNoValue = {"--count", "--repeated", "--unique", "--ignore-case", "--zero-terminated"};
+        s.longValue   = {
+            {"--skip-fields", FilterValueKind::Number},
+            {"--skip-chars",  FilterValueKind::Number},
+            {"--check-chars", FilterValueKind::Number}
+        };
+        return s;
+    }();
     return spec;
 }
 
-FilterSpec wcSpec() {
-    FilterSpec spec;
-    spec.shortNoValue = {'l', 'w', 'c', 'm', 'L'};
-    spec.longNoValue  = {"--lines", "--words", "--bytes", "--chars", "--max-line-length"};
+const FilterSpec& wcSpec() {
+    static const FilterSpec spec = [] {
+        FilterSpec s;
+        s.shortNoValue = {'l', 'w', 'c', 'm', 'L'};
+        s.longNoValue  = {"--lines", "--words", "--bytes", "--chars", "--max-line-length"};
+        return s;
+    }();
     return spec;
 }
 
-FilterSpec catSpec() {
-    FilterSpec spec;
-    spec.shortNoValue = {'n', 'b', 's', 'v', 'E', 'T', 'A', 'e', 't', 'u'};
-    spec.longNoValue  = {
-        "--number",
-        "--number-nonblank",
-        "--squeeze-blank",
-        "--show-nonprinting",
-        "--show-ends",
-        "--show-tabs",
-        "--show-all"
-    };
+const FilterSpec& catSpec() {
+    static const FilterSpec spec = [] {
+        FilterSpec s;
+        s.shortNoValue = {'n', 'b', 's', 'v', 'E', 'T', 'A', 'e', 't', 'u'};
+        s.longNoValue  = {
+            "--number",
+            "--number-nonblank",
+            "--squeeze-blank",
+            "--show-nonprinting",
+            "--show-ends",
+            "--show-tabs",
+            "--show-all"
+        };
+        return s;
+    }();
     return spec;
 }
 
@@ -2056,18 +2127,18 @@ Decision evaluateAutomatic(const ParseResult& parsed) {
                     if (result == ArgAuditResult::BadArguments) return makeDeny(DecisionCode::DeniedArguments, why);
                     continue;
                 }
-                FilterSpec spec;
-                if (name == "head" || name == "tail") spec = headTailSpec();
-                else if (name == "grep") spec = grepSpec();
-                else if (name == "cut") spec = cutSpec();
-                else if (name == "sort") spec = sortSpec();
-                else if (name == "uniq") spec = uniqSpec();
-                else if (name == "wc") spec = wcSpec();
-                else if (name == "cat") spec = catSpec();
+                const FilterSpec* spec = nullptr;
+                if (name == "head" || name == "tail") spec = &headTailSpec();
+                else if (name == "grep") spec = &grepSpec();
+                else if (name == "cut") spec = &cutSpec();
+                else if (name == "sort") spec = &sortSpec();
+                else if (name == "uniq") spec = &uniqSpec();
+                else if (name == "wc") spec = &wcSpec();
+                else if (name == "cat") spec = &catSpec();
                 else return makeDeny(DecisionCode::DeniedCommandNotAllowed, "命令不在允许列表内，已拒绝");
 
                 FilterParseOutcome outcome;
-                if (!auditFilterArguments(name, spec, args, outcome, why)) {
+                if (!auditFilterArguments(name, *spec, args, outcome, why)) {
                     return makeDeny(DecisionCode::DeniedArguments, why);
                 }
             }

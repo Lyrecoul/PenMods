@@ -286,7 +286,6 @@ PEN_HOOK(bool, license_verify) { return true; }
 #include "base/SymDB.h"
 #include "base/YPointer.h"
 
-#include "common/Downloader.h"
 #include "common/Event.h"
 #include "common/Resource.h"
 
@@ -388,7 +387,6 @@ __attribute__((constructor)) static void BeforeMain() {
     INSTANCE(UpdateCenter);
 
     // common
-    INSTANCE(Downloader);
     INSTANCE(Event);
     INSTANCE(Resource);
 

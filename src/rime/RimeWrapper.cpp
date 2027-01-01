@@ -100,6 +100,7 @@ bool RimeWrapper::ensureSession() {
 }
 
 bool RimeWrapper::processKey(const QString& key) {
+    if (key.isEmpty()) return false;
     int keycode = 0;
     if (key == " " || key == "space") keycode = 0x20; // XK_space, not XK_Multi_key (0xff20).
     else if (key == "\b" || key == "BackSpace" || key == "backspace") keycode = 0xff08;
@@ -160,11 +161,12 @@ void RimeWrapper::updateContext(bool deliverCommit) {
         if (context.composition.preedit) preedit = QString::fromUtf8(context.composition.preedit);
         if (context.menu.page_no >= 0 && context.menu.page_size > 0)
             m_candidateOffset = static_cast<size_t>(context.menu.page_no) * static_cast<size_t>(context.menu.page_size);
-        if (context.menu.candidates) {
-            for (int i = 0; i < context.menu.num_candidates; ++i)
-                candidates.append(
-                    QString::fromUtf8(context.menu.candidates[i].text ? context.menu.candidates[i].text : "")
-                );
+        if (context.menu.candidates && context.menu.num_candidates > 0) {
+            candidates.reserve(context.menu.num_candidates);
+            for (int i = 0; i < context.menu.num_candidates; ++i) {
+                const char* text = context.menu.candidates[i].text;
+                candidates.append(text && text[0] != '\0' ? QString::fromUtf8(text) : QString());
+            }
         }
         api->free_context(&context);
     }

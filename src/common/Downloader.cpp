@@ -85,6 +85,7 @@ void Downloader::_clearTask(TaskId id) { mTasks.remove(id); }
 
 } // namespace mod
 
+#ifdef PENMODS_ENABLE_VENDOR_DOWNLOADER_HOOKS
 PEN_HOOK(
     uint64,
     _ZN11YDownloader14downloadFinishEybN12YEnumWrapper19Download_Error_TypeE,
@@ -114,3 +115,4 @@ PEN_HOOK(
     mod::Downloader::getInstance().handleDownloadProgress(id, prog);
     return origin(self, id, prog, a4, a5);
 }
+#endif

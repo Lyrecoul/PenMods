@@ -193,11 +193,24 @@ bool CustomDict::scanEntries() {
     QString            stamp;
     std::vector<Entry> entries;
     for (const QFileInfo& fileInfo : files) {
+        const QString fileName = fileInfo.fileName();
+        const QString preStamp =
+            QStringLiteral("%1:%2").arg(fileInfo.size()).arg(fileInfo.lastModified().toMSecsSinceEpoch());
         bool    isV2  = false;
         QString name  = fileInfo.completeBaseName();
         int     words = 0;
-        if (!readHeader(fileInfo.absoluteFilePath(), isV2, name, words)) {
-            debug("skip {}: not a localdict container", fileInfo.fileName().toStdString());
+        bool    hit   = false;
+        for (const Entry& cached : mEntries) {
+            if (cached.file == fileName && cached.stamp == preStamp) {
+                isV2  = cached.v2;
+                name  = cached.name;
+                words = cached.words;
+                hit   = true;
+                break;
+            }
+        }
+        if (!hit && !readHeader(fileInfo.absoluteFilePath(), isV2, name, words)) {
+            debug("skip {}: not a localdict container", fileName.toStdString());
             continue;
         }
 
@@ -235,9 +248,11 @@ bool CustomDict::scanEntries() {
             continue;
         }
 
-        const QFileInfo current(file);
-        const QString   entryStamp =
-            QStringLiteral("%1:%2").arg(current.size()).arg(current.lastModified().toMSecsSinceEpoch());
+        const bool changedFile = (file != fileInfo.absoluteFilePath());
+        const QFileInfo current = changedFile ? QFileInfo(file) : fileInfo;
+        const QString   entryStamp = changedFile
+                                         ? QStringLiteral("%1:%2").arg(current.size()).arg(current.lastModified().toMSecsSinceEpoch())
+                                         : preStamp;
         stamp += current.fileName() + QLatin1Char('=') + entryStamp + QLatin1Char(';');
         entries.push_back(Entry{current.fileName(), base, name, entryStamp, words, isV2});
     }

@@ -174,7 +174,9 @@ QString NetworkSettings::getDNS() const {
         for (const QByteArray& rawLine : resolv.readAll().split('\n')) {
             const QByteArray line = rawLine.simplified();
             if (line.startsWith("nameserver ")) {
-                const QByteArray ip = line.mid(11).section(' ', 0, 0);
+                const QByteArray rest = line.mid(11);
+                const int        sp   = rest.indexOf(' ');
+                const QByteArray ip   = sp >= 0 ? rest.left(sp) : rest;
                 if (!ip.isEmpty()) servers.append(QString::fromLatin1(ip));
             }
         }

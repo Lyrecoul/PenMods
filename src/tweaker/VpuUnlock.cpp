@@ -41,6 +41,12 @@ constexpr int  IO_CHUNK_SIZE = 64 * 1024;
 constexpr auto DT_VPU_NODE   = "/proc/device-tree/vpu_combo";
 constexpr auto DT_VPU_STATUS = "/proc/device-tree/vpu_combo/status";
 
+constexpr quint32 FDT_BEGIN_NODE = 0x1;
+constexpr quint32 FDT_END_NODE   = 0x2;
+constexpr quint32 FDT_PROP       = 0x3;
+constexpr quint32 FDT_NOP        = 0x4;
+constexpr quint32 FDT_END        = 0x9;
+
 class VpuTask : public QRunnable {
 public:
     explicit VpuTask(std::function<void()> fn) : mFn(std::move(fn)) {}
@@ -358,9 +364,9 @@ bool VpuUnlock::backupFactoryImage(const QString& partition, QString& error) con
     }
     const QByteArray md5Hex = hash.result().toHex();
     if (!writeStockMeta(partition, md5Hex, total)) {
-        warn("Failed to write stock boot backup metadata: {}", STOCK_META);
+        spdlog::warn("VpuUnlock: Failed to write stock boot backup metadata: {}", STOCK_META);
     }
-    info("Backed up factory boot image to {} ({} bytes)", STOCK_IMAGE, total);
+    spdlog::info("VpuUnlock: Backed up factory boot image to {} ({} bytes)", STOCK_IMAGE, total);
     return true;
 }
 
@@ -397,7 +403,7 @@ bool VpuUnlock::makePatchedImage(QString& error) const {
         return false;
     }
 
-    info("Patched {} device tree status propert{} in {} ({} bytes)",
+    spdlog::info("VpuUnlock: Patched {} device tree status propert{} in {} ({} bytes)",
          patched, patched == 1 ? "y" : "ies", PATCHED_IMAGE, image.size());
     return true;
 }
@@ -481,7 +487,7 @@ bool VpuUnlock::flashImage(const QString& partition, const QString& image, QStri
 
     // Drop kernel page cache so readback actually reads from eMMC.
     if (::ioctl(dstFd, BLKFLSBUF, 0) != 0) {
-        warn("BLKFLSBUF failed on {}: {}", partition.toStdString(), std::strerror(errno));
+        spdlog::warn("VpuUnlock: BLKFLSBUF failed on {}: {}", partition.toStdString(), std::strerror(errno));
     }
     if (::lseek(dstFd, 0, SEEK_SET) != 0) {
         ::close(dstFd);

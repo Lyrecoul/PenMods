@@ -81,8 +81,9 @@ jobs:
           # 但装在容器里成本几乎为零，手动构建时不必再来一次 "no extractor found"
           # python-pip/python-setuptools/python-wheel 让 xmake-repo 的 python/fetch.lua 直接复用系统 python3，
           # 避免从源码编 python（开启 PGO 的 CPython 在容器里会卡死或失败，从而连带卡死配置）
+          # libatomic：Arch Linux 拆分 gcc-libs 后不再随基础镜像/gcc 预装，而仓库内 xmake-git 包未声明 runtime depend
           pacman -S --noconfirm \
-            base-devel git zig wget curl \
+            base-devel git zig wget curl libatomic \
             python3 python-pip python-setuptools python-wheel \
             ninja cmake nasm libxcrypt lame opencc qt5-tools qt5-base qt6-declarative \
             unzip perl openssl python-certifi

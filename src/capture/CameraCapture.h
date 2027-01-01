@@ -10,6 +10,7 @@
 
 #include <QByteArray>
 #include <QHash>
+#include <QImage>
 #include <QList>
 #include <QMutex>
 #include <QPair>
@@ -99,20 +100,6 @@ private:
     // decoded/cropped/re-encoded on mScanPool. Every result walks through
     // emitScanResult() so imageCaptured/captureFailed stay in scan order even if a
     // frame had to be processed inline.
-    struct ScanResult {
-        QString data;
-        QString error;
-        QString ocrData;
-        QString ocrError;
-        int     ocrWidth{0};
-        int     ocrHeight{0};
-        int     pass{0};
-        bool    ocrEnabled{false};
-        // 只为推进输出序号而补的空结果：捕获开关在扫描结束时恰好关闭，
-        // 不向任一接收方发图/错误。
-        bool    suppressOutput{false};
-    };
-
     struct LineImage {
         QString data;
         int     width{0};
@@ -120,23 +107,48 @@ private:
         int     pass{0};
     };
 
+    struct ScanResult {
+        QString          data;
+        QString          error;
+        QString          ocrData;
+        QString          ocrError;
+        int              ocrWidth{0};
+        int              ocrHeight{0};
+        int              pass{0};
+        bool             ocrEnabled{false};
+        // 只为推进输出序号而补的空结果：捕获开关在扫描结束时恰好关闭，
+        // 不向任一接收方发图/错误。
+        bool             suppressOutput{false};
+        QList<LineImage> extraOcrLines;
+    };
+
+    ~CameraCapture() override;
+
     void dispatchScanFrame(
-        quint64 seq,
-        QByteArray rawData,
-        const QRect& cropRect,
-        const QRect& ocrCropRect,
-        int pass,
-        bool ocrEnabled
+        quint64          seq,
+        QByteArray       rawData,
+        const QRect&     cropRect,
+        const QRect&     ocrCropRect,
+        int              pass,
+        bool             ocrEnabled,
+        QList<LineImage> extraOcrLines = {}
     );
     void processScanFrame(
-        quint64 seq,
+        quint64          seq,
         const QByteArray& rawData,
-        const QRect& cropRect,
-        const QRect& ocrCropRect,
-        int pass,
-        bool ocrEnabled
+        const QRect&     cropRect,
+        const QRect&     ocrCropRect,
+        int              pass,
+        bool             ocrEnabled,
+        QList<LineImage> extraOcrLines = {}
     );
-    void postScanResult(quint64 seq, const QString& data, const QString& error, int pass = 0);
+    void postScanResult(
+        quint64          seq,
+        const QString&   data,
+        const QString&   error,
+        int              pass          = 0,
+        QList<LineImage> extraOcrLines = {}
+    );
     void postScanResult(quint64 seq, const ScanResult& result);
     void emitScanResult(quint64 seq, const ScanResult& result);
 
@@ -158,9 +170,9 @@ private:
     // 捕获线程：本次手势中每行识别完成时抓到的图，onScanComplete 时统一发出并清空。
     QList<LineImage> mLineImages;
     QSet<QByteArray> mLineImageHashes;
-    // OCR_capture 返回时的图只作为末行后备；手势结束时 all_result 可能已被清空，
-    // 届时用它补最后一行，避免漏行。正常情况不上传，避免增量图重复。
-    LineImage mPendingLastLine;
+    // OCR_capture 返回时的图只作为末行后备；保留原始灰度 QImage，仅在兜底命中时延迟编码 JPEG+Base64。
+    QImage     mPendingLastLine;
+    int        mPendingLastLinePass{0};
     QByteArray mPendingLastLineHash;
     bool      mHasPendingLastLine{false};
     QMutex mLinesMutex;

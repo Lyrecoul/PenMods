@@ -6,6 +6,8 @@
 
 #include "chatbot/StreamParser.h"
 
+#include "common/ai/AiHttpErrors.h"
+
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QStringList>
@@ -18,22 +20,7 @@ namespace mod::chatbot {
 // 也兼容 {"error":"..."}、{"message":"..."}、{"detail":"..."}；都取不到才退回原文。
 // 单行化并截断到 200 字：绝不把整段响应体直接弹给用户。
 QString extractHttpErrorMessage(const QByteArray& body) {
-    if (body.isEmpty()) return QString();
-    QString             message;
-    const QJsonDocument doc = QJsonDocument::fromJson(body);
-    if (doc.isObject()) {
-        const QJsonObject object = doc.object();
-        const QJsonValue  error  = object.value("error");
-        if (error.isObject()) message = error.toObject().value("message").toString();
-        else if (error.isString()) message = error.toString();
-        if (message.isEmpty()) message = object.value("message").toString();
-        if (message.isEmpty()) message = object.value("detail").toString();
-    }
-    if (message.isEmpty()) message = QString::fromUtf8(body);
-    message = message.simplified();
-    if (message.isEmpty()) return QString();
-    if (message.size() > 200) message = message.left(200) + QStringLiteral("…");
-    return message;
+    return mod::ai::extractHttpErrorDetail(body, 200, true);
 }
 
 // 会话标题在响应里的位置（官方指南的表格）：

@@ -6,6 +6,8 @@
 
 #include "tweaker/DeepSeekAsr.h"
 
+#include "common/ai/AiHttpErrors.h"
+
 #include <QHttpMultiPart>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -23,24 +25,6 @@ constexpr int  kMaxResponseBytes = 256 * 1024;
 constexpr int  kMinTimeoutMs     = 3000;
 constexpr int  kMaxTimeoutMs     = 120000;
 constexpr auto kAsrEndpoint      = "https://api.deepseek.com/v1/tools/asr";
-
-/// 从错误响应体里捞一句可读的说明。字段没有文档化，按常见形式依次尝试。
-QString errorDetail(const QByteArray& body) {
-    if (body.isEmpty()) return {};
-    QString    detail;
-    const auto document = QJsonDocument::fromJson(body);
-    if (document.isObject()) {
-        const auto root = document.object();
-        if (root.value(QStringLiteral("error")).isObject())
-            detail = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("message")).toString();
-        if (detail.isEmpty()) detail = root.value(QStringLiteral("error")).toString();
-        if (detail.isEmpty()) detail = root.value(QStringLiteral("message")).toString();
-        if (detail.isEmpty()) detail = root.value(QStringLiteral("msg")).toString();
-        if (detail.isEmpty()) detail = root.value(QStringLiteral("detail")).toString();
-    }
-    if (detail.isEmpty()) detail = QString::fromUtf8(body); // 网关的纯文本/HTML 错误页
-    return detail.simplified().left(200);
-}
 
 } // namespace
 
@@ -208,7 +192,7 @@ QString DeepSeekAsr::describeFailure(int status, const QByteArray& body) {
         reason = QStringLiteral("语音识别接口返回 HTTP %1").arg(status);
         break;
     }
-    const QString detail = errorDetail(body);
+    const QString detail = mod::ai::extractHttpErrorDetail(body);
     if (!detail.isEmpty()) reason += QStringLiteral("：") + detail;
     return reason.left(200);
 }

@@ -6,6 +6,8 @@
 
 #include "chatbot/WebSearchService.h"
 
+#include "common/ai/AiHttpErrors.h"
+
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStringList>
@@ -180,13 +182,11 @@ QUrl resolveDeepSeekSearchUrl(const QString& baseUrl) {
 }
 
 bool isRetryableSearchStatus(int httpStatus) {
-    return httpStatus == 408 || httpStatus == 429 || httpStatus >= 500;
+    return mod::ai::isRetryableHttpStatus(httpStatus);
 }
 
 QString extractDeepSeekSearchError(int httpStatus, const QByteArray& body, const QString& netErrorString) {
-    QString           errMsg;
-    const QJsonObject errObj = QJsonDocument::fromJson(body).object()[QLatin1String("error")].toObject();
-    if (errObj.contains(QLatin1String("message"))) errMsg = errObj[QLatin1String("message")].toString();
+    QString errMsg = mod::ai::extractJsonErrorMessage(body);
     if (errMsg.isEmpty()) {
         if (httpStatus == 401) errMsg = QStringLiteral("DeepSeek API Key 无效");
         else if (httpStatus == 402) errMsg = QStringLiteral("DeepSeek 账户余额不足，请充值后重试");

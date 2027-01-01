@@ -6,6 +6,8 @@
 
 #include "tweaker/DeepSeekOcr.h"
 
+#include "common/ai/AiHttpErrors.h"
+
 #include <QHttpMultiPart>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -26,23 +28,6 @@ constexpr int  kMaxResponseBytes = 4 * 1024 * 1024;
 constexpr int  kMinTimeoutMs     = 3000;
 constexpr int  kMaxTimeoutMs     = 180000; ///< 接口从上传算起总时长上限 180 秒
 constexpr auto kOcrEndpoint      = "https://api.deepseek.com/v1/tools/ocr";
-
-QString errorDetail(const QByteArray& body) {
-    if (body.isEmpty()) return {};
-    QString    detail;
-    const auto document = QJsonDocument::fromJson(body);
-    if (document.isObject()) {
-        const auto root = document.object();
-        if (root.value(QStringLiteral("error")).isObject())
-            detail = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("message")).toString();
-        if (detail.isEmpty()) detail = root.value(QStringLiteral("error")).toString();
-        if (detail.isEmpty()) detail = root.value(QStringLiteral("message")).toString();
-        if (detail.isEmpty()) detail = root.value(QStringLiteral("msg")).toString();
-        if (detail.isEmpty()) detail = root.value(QStringLiteral("detail")).toString();
-    }
-    if (detail.isEmpty()) detail = QString::fromUtf8(body);
-    return detail.simplified().left(200);
-}
 
 } // namespace
 
@@ -191,7 +176,7 @@ void DeepSeekOcr::_finish(QNetworkReply* reply) {
     const auto root = document.object();
     if (root.contains(QStringLiteral("error"))) {
         // 识别开始后状态码已经是 200，失败会以 error 对象返回。
-        const QString detail = errorDetail(body);
+        const QString detail = mod::ai::extractHttpErrorDetail(body);
         emit          failed(
             (QStringLiteral("OCR 识别失败") + (detail.isEmpty() ? QString() : QStringLiteral("：") + detail)).left(200)
         );
@@ -275,7 +260,7 @@ QString DeepSeekOcr::describeFailure(int status, const QByteArray& body) {
         reason = QStringLiteral("OCR 接口返回 HTTP %1").arg(status);
         break;
     }
-    const QString detail = errorDetail(body);
+    const QString detail = mod::ai::extractHttpErrorDetail(body);
     if (!detail.isEmpty()) reason += QStringLiteral("：") + detail;
     return reason.left(200);
 }

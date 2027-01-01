@@ -193,7 +193,7 @@ bool hasValidBackup(qint64 inputMTime) {
 }
 
 // rootfs 反正是 rw 的（Mod::onUiCompleted 也会 remount），只有真写不进去时才重挂一次。
-void remountRootReadWrite() { exec("mount -o remount,rw /"); }
+void remountRootReadWrite() { util::remountRootRw(); }
 
 bool isWritableFailure(int error) { return error == EROFS || error == EACCES || error == EPERM; }
 
@@ -233,10 +233,12 @@ FontCache::FontCache() : Logger("FontCache") {
 void FontCache::_install() {
     static std::once_flag once;
     std::call_once(once, [this] {
-        if (!fontDirLooksUsable()) {
+        bool usable = fontDirLooksUsable();
+        if (!usable) {
             mFontDirRepaired = _linkFontDir();
+            usable           = fontDirLooksUsable();
         }
-        if (!fontDirLooksUsable()) {
+        if (!usable) {
             // 目录不可用时宁可什么都不做：扫一个空目录只会写出一份"没有字体"的缓存，
             // 之后 fontconfig 还会拿它当有效缓存用。
             warn("{} is unusable, skipping fontconfig cache build", kFontDir);

@@ -12,6 +12,7 @@
 
 #include "common/Event.h"
 #include "common/Utils.h"
+#include "common/util/System.h"
 
 #include <QByteArray>
 #include <QDir>
@@ -136,18 +137,7 @@ std::string filterListeners(const std::string& rendered, std::vector<std::string
 // QSaveFile commit（也避免在 /etc 留下临时文件）。
 // 注意：不能对 procfs 用 QFile::atEnd()（st_size==0 会立刻 EOF），必须 readAll + split。
 bool isMountPoint(const std::string& path) {
-    QFile file("/proc/self/mountinfo");
-    if (!file.open(QIODevice::ReadOnly)) {
-        return false;
-    }
-    const QByteArray data = file.readAll();
-    for (const QByteArray& line : data.split('\n')) {
-        const auto fields = line.split(' ');
-        if (fields.size() > 4 && fields[4] == QByteArray::fromStdString(path)) {
-            return true;
-        }
-    }
-    return false;
+    return util::isMountPoint(QString::fromStdString(path));
 }
 
 } // namespace
@@ -1003,7 +993,7 @@ void InputDaemon::Backend::_logState(const char* phase, const char* reason) {
 }
 
 InputDaemon::Backend::Config InputDaemon::Backend::_getConfig() {
-    auto pcba = exec("get_pcba_version");
+    const auto pcba = util::getPcbaVersion();
     if (pcba == "Dictpen2.0_V4") {
         return {"V4", kConfigRoot + "/input-event-daemon_V4.conf", kEffectiveConfigPath, _getRawConfigure("V4")};
     }

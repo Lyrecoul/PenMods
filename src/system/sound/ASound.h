@@ -21,7 +21,7 @@ public:
         float max;
     };
 
-    bool setDb(VoiceDb);
+    bool setDb(VoiceDb val, bool* changed = nullptr);
 
     VoiceDb getDb();
 
@@ -36,7 +36,7 @@ private:
 
     VoiceDb mVoiceDb{};
 
-    bool _resetConfig();
+    bool _resetConfig(bool* changed = nullptr);
 
     Config _getConfig();
 

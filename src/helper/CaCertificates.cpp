@@ -7,6 +7,7 @@
 #include "helper/CaCertificates.h"
 
 #include "common/Event.h"
+#include "common/util/System.h"
 
 #include <QQmlContext>
 #include <QQuickView>
@@ -147,21 +148,7 @@ int publishedCertificateCount() {
 }
 
 bool isMounted(const char* target) {
-    QFile mountinfo(QStringLiteral("/proc/self/mountinfo"));
-    if (!mountinfo.open(QIODevice::ReadOnly)) {
-        return false;
-    }
-    // 不能用 atEnd()/readLine() 循环：procfs 文件的 st_size 是 0，QFile::atEnd() 会立刻返回 true，
-    // 循环一句都不执行（这个坑让"复用上一个进程挂好的挂载"静默失效）。
-    const auto content = mountinfo.readAll();
-    for (const auto& line : content.split('\n')) {
-        // 第 5 个字段是挂载点；我们的路径里没有需要转义的空格。
-        const auto fields = line.split(' ');
-        if (fields.size() > 4 && fields[4] == target) {
-            return true;
-        }
-    }
-    return false;
+    return util::isMountPoint(QString::fromUtf8(target));
 }
 
 // 清空目录内容但**不删除目录本身**：目录可能就是当前 bind mount 的源，
@@ -208,16 +195,21 @@ QString publishStagingDir(const QByteArray& pem, spdlog::logger& log) {
                 log.error("Cannot prepare CA staging directory {}", candidate);
                 continue;
             }
+            bool writeFailed = false;
             for (int i = 0; i < blocks.size(); ++i) {
                 QFile cert(dir.filePath(QString::fromLatin1(certs::kCaBundleHashes[i]) + QStringLiteral(".0")));
                 if (!cert.open(QIODevice::WriteOnly | QIODevice::Truncate)
                     || cert.write(blocks[i]) != blocks[i].size()) {
                     log.error("Cannot write {} ({})", cert.fileName().toStdString(), cert.errorString().toStdString());
-                    return {};
+                    writeFailed = true;
+                    break;
                 }
                 const auto name = cert.fileName();
                 cert.close();
                 ::chmod(name.toUtf8().constData(), 0644);
+            }
+            if (writeFailed) {
+                continue;
             }
             if (!marker.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
                 log.error(
@@ -225,7 +217,7 @@ QString publishStagingDir(const QByteArray& pem, spdlog::logger& log) {
                     marker.fileName().toStdString(),
                     marker.errorString().toStdString()
                 );
-                return {};
+                continue;
             }
             marker.write(digest);
             marker.close();

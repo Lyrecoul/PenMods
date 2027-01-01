@@ -34,6 +34,8 @@ class ZramSwap : public QObject, public Singleton<ZramSwap>, private Logger {
     Q_PROPERTY(bool supported READ supported NOTIFY stateChanged)
 
 public:
+    ~ZramSwap() override;
+
     /// 配置开关（持久化意图），不代表此刻 zram 是否已经挂载
     [[nodiscard]] bool enabled() const;
 

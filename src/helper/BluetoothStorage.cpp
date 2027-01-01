@@ -2,6 +2,7 @@
 #include "helper/BluetoothStorage.h"
 
 #include "common/Event.h"
+#include "common/util/System.h"
 #include "helper/BluetoothReconnect.h"
 
 #include <QFile>
@@ -9,6 +10,9 @@
 #include <QQmlContext>
 #include <QQuickView>
 #include <QSaveFile>
+
+#include <linux/magic.h>
+#include <sys/statfs.h>
 
 namespace mod {
 namespace {
@@ -85,13 +89,20 @@ void BluetoothStorage::install() {
         };
         if (!writeScript()) {
             // Some firmware mounts the rootfs read-only until uiCompleted.
-            QProcess::execute(QStringLiteral("/bin/mount"), {"-o", "remount,rw", "/"});
+            util::remountRootRw();
             if (!writeScript()) {
                 error("Cannot install {}", kInitPath);
                 return;
             }
         }
         info("Installed early-boot Bluetooth storage mount");
+    }
+
+    // Skip spawning /bin/sh when /var/lib/bluetooth is already on persistent storage.
+    struct statfs st {};
+    if (::statfs("/var/lib/bluetooth", &st) == 0
+        && st.f_type != TMPFS_MAGIC && st.f_type != RAMFS_MAGIC) {
+        return;
     }
 
     // First installation preserves the current boot's pairings immediately. Later boots

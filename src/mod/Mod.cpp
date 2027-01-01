@@ -33,7 +33,9 @@
 #include <QProcessEnvironment>
 #include <QQmlContext>
 #include <QQuickView>
+#include <QRunnable>
 #include <QSaveFile>
+#include <QThreadPool>
 #include <QTimer>
 
 #include <cstdio>
@@ -241,36 +243,34 @@ void Mod::setPendingAiFollowupContext(const QString& context) {
 
 void Mod::onUiCompleted() const {
 
-    // AutoFix vendor_storage.
-
-    struct StoragedItem {
-        QString mName;
-        QString mType;
-        QString mDefaultValue;
-    };
-
-    std::vector<StoragedItem> list = {
+    // AutoFix vendor_storage off the GUI thread so startup stays responsive.
 #if PL_BUILD_YDP02X
-        {"VENDOR_COMPANY_ID",   "string", "COMPANY_HZ"             },
-        // YDP021/022 满分版 16G
-        {"VENDOR_CUSTOM_ID_0E", "string", "OVERHEAD_D2_SKU_EXA_ADV"}
-    // YDP022 经典版 16G:   OVERHEAD_D2_SKU_CLA_ADV
-    // YDP032 X3S 16G:     OVERHEAD_X3S_SKU_CHN_STD
-    // YDP035 HLK STD:     OVERHEAD_D3_SKU_HILINK_STD
-#endif
-    };
-
-    for (auto i : list) {
-        if (exec(QString("vendor_storage -r %1 -t %2").arg(i.mName, i.mType)).find("vendor read error -1")
-            != std::string::npos) {
-            spdlog::warn("Automatically repairing vendor_storage: {}", i.mName.toStdString());
-            exec(QString("vendor_storage -w %1 -t %2 -i %3").arg(i.mName, i.mType, i.mDefaultValue));
+    struct VendorStorageTask final : public QRunnable {
+        void run() override {
+            struct StoragedItem {
+                QString mName;
+                QString mType;
+                QString mDefaultValue;
+            };
+            const std::vector<StoragedItem> list = {
+                {"VENDOR_COMPANY_ID",   "string", "COMPANY_HZ"             },
+                // YDP021/022 满分版 16G
+                {"VENDOR_CUSTOM_ID_0E", "string", "OVERHEAD_D2_SKU_EXA_ADV"}
+            };
+            for (const auto& i : list) {
+                if (exec(QString("vendor_storage -r %1 -t %2").arg(i.mName, i.mType)).find("vendor read error -1")
+                    != std::string::npos) {
+                    spdlog::warn("Automatically repairing vendor_storage: {}", i.mName.toStdString());
+                    exec(QString("vendor_storage -w %1 -t %2 -i %3").arg(i.mName, i.mType, i.mDefaultValue));
+                }
+            }
         }
-    }
+    };
+    QThreadPool::globalInstance()->start(new VendorStorageTask());
+#endif
 
     // Set default read-write file system.
-
-    exec("mount -o remount,rw /");
+    util::remountRootRw();
 }
 
 } // namespace mod

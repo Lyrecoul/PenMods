@@ -21,6 +21,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QProcess>
 #include <QQmlContext>
 
 namespace mod {
@@ -39,16 +40,20 @@ AntiEmbs::AntiEmbs() {
     mBootMute = mCfg.contains("boot_mute") ? mCfg["boot_mute"].get<bool>() : false;
 
     connect(this, &AntiEmbs::lowVoiceModeChanged, [&]() {
-        mLowVoiceMode ? ASound::getInstance().setDb({-80.0, -20.0}) : ASound::getInstance().setDb({-50.0, 0.0});
-        exec("killall SoundPlayer");
+        bool changed = false;
+        mLowVoiceMode ? ASound::getInstance().setDb({-80.0, -20.0}, &changed)
+                      : ASound::getInstance().setDb({-50.0, 0.0}, &changed);
+        if (changed) {
+            QProcess::startDetached(QStringLiteral("killall"), {QStringLiteral("SoundPlayer")});
+        }
     });
 
     connect(this, &AntiEmbs::autoPronLockChanged, [&]() {
         if (mAutoPronLocked) {
-            PEN_CALL(void*, "_ZN15YSettingManager16setAutoPronounceEb", void*, bool)
-            (YPointer<YSettingManager>::getInstance(), false);
-            PEN_CALL(void*, "_ZN15YSettingManager20setIsWbAutoPronounceEb", void*, bool)
-            (YPointer<YSettingManager>::getInstance(), false);
+            if (auto* setting = YPointer<YSettingManager>::getInstance()) {
+                PEN_CALL(void*, "_ZN15YSettingManager16setAutoPronounceEb", void*, bool)(setting, false);
+                PEN_CALL(void*, "_ZN15YSettingManager20setIsWbAutoPronounceEb", void*, bool)(setting, false);
+            }
         }
     });
 
@@ -200,8 +205,9 @@ void AntiEmbs::setBootMute(bool val) {
 
 PEN_HOOK(uint64, _ZN17YBlueToothManager17onBtStatusChangedEb, uint64 self, bool a2) {
     if (!a2 && mod::AntiEmbs::getInstance().getAutoMute()) {
-        PEN_CALL(void*, "_ZN15YSettingManager12setSpkVolumeEi", void*, int)
-        (mod::YPointer<YSettingManager>::getInstance(), 0);
+        if (auto* setting = mod::YPointer<YSettingManager>::getInstance()) {
+            PEN_CALL(void*, "_ZN15YSettingManager12setSpkVolumeEi", void*, int)(setting, 0);
+        }
     }
     return origin(self, a2);
 }

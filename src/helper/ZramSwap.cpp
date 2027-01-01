@@ -8,10 +8,12 @@
 
 #include "common/Event.h"
 #include "common/Utils.h"
+#include "common/util/System.h"
 #include "mod/Config.h"
 
 #include <QByteArray>
 #include <QFile>
+#include <QPointer>
 #include <QProcess>
 #include <QQmlContext>
 #include <QQuickView>
@@ -204,7 +206,7 @@ bool ZramSwap::installInitScript() {
     };
     if (!writeScript()) {
         // Some firmware mounts the rootfs read-only.
-        QProcess::execute(QStringLiteral("/bin/mount"), {QStringLiteral("-o"), QStringLiteral("remount,rw"), QStringLiteral("/")});
+        util::remountRootRw();
         if (!writeScript()) {
             error("Cannot install {}", kInitPath);
             return false;
@@ -218,7 +220,7 @@ bool ZramSwap::removeInitScript() {
     const QString path = QString::fromLatin1(kInitPath);
     if (!QFile::exists(path)) return true;
     if (!QFile::remove(path)) {
-        QProcess::execute(QStringLiteral("/bin/mount"), {QStringLiteral("-o"), QStringLiteral("remount,rw"), QStringLiteral("/")});
+        util::remountRootRw();
         if (!QFile::remove(path)) {
             error("Cannot remove {}", kInitPath);
             return false;
@@ -272,34 +274,41 @@ void ZramSwap::reconcile() {
     }
 }
 
+ZramSwap::~ZramSwap() { m_pool.waitForDone(); }
+
 void ZramSwap::scheduleApply(bool enable, bool rollback) {
     // Serialized on a one-thread pool; a newer request supersedes older rollbacks.
-    const quint64 seq        = ++m_requestSeq;
-    const int     wantedSize = sizeMb();
-    m_pool.start(new ApplyTask([this, enable, rollback, seq, wantedSize]() {
+    const quint64       seq        = ++m_requestSeq;
+    const int           wantedSize = sizeMb();
+    QPointer<ZramSwap>  self(this);
+    m_pool.start(new ApplyTask([self, enable, rollback, seq, wantedSize]() {
         QString    error;
         const bool ok = enable ? bringUpZram(wantedSize, error) : takeDownZram(error);
+        if (!self) return;
         QMetaObject::invokeMethod(
-            this,
-            [this, enable, rollback, seq, ok, error, wantedSize]() {
+            self.data(),
+            [self, enable, rollback, seq, ok, error, wantedSize]() {
+                if (!self) return;
                 if (ok) {
-                    if (enable) info("zram swap enabled ({} MB logical)", wantedSize);
-                    else info("zram swap disabled");
-                    if (seq == m_requestSeq) emit stateChanged();
+                    if (enable) self->info("zram swap enabled ({} MB logical)", wantedSize);
+                    else self->info("zram swap disabled");
+                    if (seq == self->m_requestSeq) emit self->stateChanged();
                     return;
                 }
-                warn("zram {} failed: {}", enable ? "enable" : "disable", error.toStdString());
-                if (!rollback || seq != m_requestSeq) return;
+                self->warn("zram {} failed: {}", enable ? "enable" : "disable", error.toStdString());
+                if (!rollback || seq != self->m_requestSeq) return;
 
                 // Put the persisted preference back to what is still in effect.
-                mCfg["enabled"] = !enable;
+                self->mCfg["enabled"] = !enable;
+                auto& mCfg            = self->mCfg;
+                auto& mClassName      = self->mClassName;
                 WRITE_CFG;
                 if (enable) {
-                    removeInitScript();
+                    self->removeInitScript();
                 } else {
-                    installInitScript();
+                    self->installInitScript();
                 }
-                emit stateChanged();
+                emit self->stateChanged();
                 showToast(QStringLiteral("ZRAM 切换失败：%1").arg(error).toStdString(), "#E9900C");
             },
             Qt::QueuedConnection

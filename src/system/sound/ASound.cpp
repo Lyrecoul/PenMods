@@ -8,6 +8,10 @@
 
 #include "common/Event.h"
 #include "common/Utils.h"
+#include "common/util/System.h"
+
+#include <QFile>
+#include <QSaveFile>
 
 #include <dlfcn.h>
 
@@ -22,51 +26,61 @@ ASound::ASound() : Logger("ASound") {
 
 void ASound::onUiCompleted() { setDb(mVoiceDb); }
 
-bool ASound::setDb(VoiceDb val) {
+bool ASound::setDb(VoiceDb val, bool* changed) {
     mVoiceDb = val;
-    return _resetConfig();
+    return _resetConfig(changed);
 }
 
 ASound::VoiceDb ASound::getDb() { return mVoiceDb; }
 
-bool ASound::_resetConfig() {
+bool ASound::_resetConfig(bool* changed) {
+    if (changed) *changed = false;
     auto cfg     = _getConfig();
     auto content = QString::fromStdString(cfg.mContent)
                        .replace("{mindb}", QString::number(mVoiceDb.min, 'f', 1))
                        .replace("{maxdb}", QString::number(mVoiceDb.max, 'f', 1))
-                       .toStdString();
+                       .toUtf8();
 
-    auto writeConfig = [&content](const std::string& path) -> bool {
-        std::ofstream ofile(path);
-        if (!ofile.good()) {
-            return false;
+    auto writeIfChanged = [&content](const QString& path, bool& didWrite) -> bool {
+        QFile existing(path);
+        if (existing.open(QIODevice::ReadOnly) && existing.readAll() == content) {
+            return true;
         }
-        ofile << content;
-        ofile.flush();
-        return ofile.good();
+        existing.close();
+
+        auto writeAtomic = [&]() -> bool {
+            QSaveFile file(path);
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                && file.write(content) == content.size() && file.commit();
+        };
+        if (!writeAtomic()) {
+            util::remountRootRw();
+            if (!writeAtomic()) {
+                return false;
+            }
+        }
+        didWrite = true;
+        return true;
     };
 
-    bool ok = writeConfig(cfg.mPath);
-    if (!ok) {
-        exec("mount -o remount,rw /");
-        ok = writeConfig(cfg.mPath);
-    }
-    if (!ok) {
+    bool anyChanged = false;
+    const QString cfgPath = QString::fromStdString(cfg.mPath);
+    if (!writeIfChanged(cfgPath, anyChanged)) {
         warn("ASound: failed to write {}", cfg.mPath);
         return false;
     }
 
     if (cfg.mPath != "/etc/asound.conf") {
-        bool etcOk = writeConfig("/etc/asound.conf");
-        if (!etcOk) {
-            exec("mount -o remount,rw /");
-            etcOk = writeConfig("/etc/asound.conf");
-        }
-        if (!etcOk) {
+        if (!writeIfChanged(QStringLiteral("/etc/asound.conf"), anyChanged)) {
             warn("ASound: failed to write /etc/asound.conf");
             return false;
         }
     }
+
+    if (!anyChanged) {
+        return true;
+    }
+    if (changed) *changed = true;
 
     // 设备端 libasound 1.1.5 的 snd_config_update_r() 只检查 /usr/share/alsa/alsa.conf
     // 的时间戳，不会感知 /etc/asound.conf 被重写，导致同进程内的 FFmpegPlayer 继续使用
@@ -1187,7 +1201,7 @@ pcm.ladspa_plug {
 }
 
 ASound::Config ASound::_getConfig() {
-    auto pcba = exec("get_pcba_version");
+    const auto pcba = util::getPcbaVersion();
     if (pcba == "Dictpen2.0_V4") {
         return {"/etc/asound.conf.V4", _getRawConfigure("V4")};
     }

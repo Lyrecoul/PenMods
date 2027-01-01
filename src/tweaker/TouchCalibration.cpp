@@ -8,6 +8,7 @@
 
 #include "common/Event.h"
 #include "common/Utils.h"
+#include "common/util/System.h"
 
 #include <QDir>
 #include <QFile>
@@ -102,7 +103,7 @@ void TouchCalibration::fail(const QString& message) {
 void TouchCalibration::rebootSystem() {
     // udevd 只在开机时解析规则、libinput 只在设备打开时读取该属性，所以只能重启整机；
     // reboot 会杀掉本进程，因此放到后台子 shell 里延迟一秒执行，先让 UI 与日志收尾。
-    exec("sync; (sleep 1; reboot) >/dev/null 2>&1 &");
+    util::rebootSystemAsync();
 }
 
 } // namespace mod

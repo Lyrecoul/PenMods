@@ -111,6 +111,19 @@ std::string exec(const char* command) {
     else throw std::runtime_error(std::string("unexpected shell command: ") + command);
     return {};
 }
+namespace util {
+bool isMountPoint(const QString& path) {
+    QFile file(QStringLiteral("/proc/self/mountinfo"));
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    const QByteArray target = path.toUtf8();
+    for (const QByteArray& line : file.readAll().split('\n')) {
+        const auto fields = line.split(' ');
+        if (fields.size() > 4 && fields[4] == target) return true;
+    }
+    return false;
+}
+std::string getPcbaVersion() { return exec("get_pcba_version"); }
+} // namespace util
 } // namespace mod
 static void* testSymbol(const char* name) {
     if (!std::strcmp(name, "start_auto_screen_off") || !std::strcmp(name, "stop_auto_screen_off"))

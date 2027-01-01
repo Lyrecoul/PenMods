@@ -397,12 +397,11 @@ void AsrService::_finishSession() {
     }
     mSessionDeadline.stop();
 
-    const int        rate   = mCapture->sampleRate();
-    const QByteArray pcm    = mCapture->stop(); // 已取左声道、单声道
+    const QByteArray wav    = mCapture->stopWav(); // 已取左声道、原地填好 RIFF 头
     QObject*         target = mSessionManager.data();
     mSessionManager.clear();
 
-    if (pcm.isEmpty()) {
+    if (wav.size() <= 44) {
         warn("语音接管结束：没有录到声音");
         _setVoiceState(VoiceState::Idle, QStringLiteral("没有录到声音"));
         _toast(QStringLiteral("没有录到声音，请重试"));
@@ -418,8 +417,7 @@ void AsrService::_finishSession() {
 
     mPendingManager = target;
     _setVoiceState(VoiceState::Recognizing, QStringLiteral("正在识别…"));
-    const auto wav = asr::buildWav(pcm, rate, 1);
-    info("语音接管结束：上传 {} 字节 WAV（PCM {} 字节）", wav.size(), pcm.size());
+    info("语音接管结束：上传 {} 字节 WAV（PCM {} 字节）", wav.size(), wav.size() - 44);
     // 失败会在 mVoiceClient 的 failed 回调里统一处理（气泡 + 复位状态）
     mVoiceClient->upload(wav, QStringLiteral("wav"), _apiKey(), mTimeoutMs);
 }

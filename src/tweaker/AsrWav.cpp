@@ -8,21 +8,14 @@
 
 #include <QtEndian>
 
+#include <cstring>
+
 namespace mod::asr {
 
 namespace {
 
-void appendU16(QByteArray& out, quint16 value) {
-    uchar buffer[2];
-    qToLittleEndian<quint16>(value, buffer);
-    out.append(reinterpret_cast<const char*>(buffer), 2);
-}
-
-void appendU32(QByteArray& out, quint32 value) {
-    uchar buffer[4];
-    qToLittleEndian<quint32>(value, buffer);
-    out.append(reinterpret_cast<const char*>(buffer), 4);
-}
+void writeU16(char* out, quint16 value) { qToLittleEndian<quint16>(value, reinterpret_cast<uchar*>(out)); }
+void writeU32(char* out, quint32 value) { qToLittleEndian<quint32>(value, reinterpret_cast<uchar*>(out)); }
 
 } // namespace
 
@@ -47,23 +40,28 @@ QByteArray extractChannel(const QByteArray& interleaved, int channels, int chann
     return mono;
 }
 
+void writeWavHeader(char out[44], quint32 pcmBytes, int sampleRate, int channels, int bitsPerSample) {
+    const int blockAlign = channels * (bitsPerSample / 8);
+    std::memcpy(out + 0, "RIFF", 4);
+    writeU32(out + 4, static_cast<quint32>(36 + pcmBytes));
+    std::memcpy(out + 8, "WAVE", 4);
+    std::memcpy(out + 12, "fmt ", 4);
+    writeU32(out + 16, 16);
+    writeU16(out + 20, 1);
+    writeU16(out + 22, static_cast<quint16>(channels));
+    writeU32(out + 24, static_cast<quint32>(sampleRate));
+    writeU32(out + 28, static_cast<quint32>(sampleRate * blockAlign));
+    writeU16(out + 32, static_cast<quint16>(blockAlign));
+    writeU16(out + 34, static_cast<quint16>(bitsPerSample));
+    std::memcpy(out + 36, "data", 4);
+    writeU32(out + 40, pcmBytes);
+}
+
 QByteArray buildWav(const QByteArray& pcm, int sampleRate, int channels, int bitsPerSample) {
-    const int  blockAlign = channels * (bitsPerSample / 8);
     QByteArray out;
+    out.resize(44);
     out.reserve(44 + pcm.size());
-    out.append(QByteArrayLiteral("RIFF"));
-    appendU32(out, static_cast<quint32>(36 + pcm.size()));
-    out.append(QByteArrayLiteral("WAVE"));
-    out.append(QByteArrayLiteral("fmt "));
-    appendU32(out, 16);                                            // fmt 块长度
-    appendU16(out, 1);                                             // PCM
-    appendU16(out, static_cast<quint16>(channels));                //
-    appendU32(out, static_cast<quint32>(sampleRate));              //
-    appendU32(out, static_cast<quint32>(sampleRate * blockAlign)); // 字节率
-    appendU16(out, static_cast<quint16>(blockAlign));              //
-    appendU16(out, static_cast<quint16>(bitsPerSample));           //
-    out.append(QByteArrayLiteral("data"));
-    appendU32(out, static_cast<quint32>(pcm.size()));
+    writeWavHeader(out.data(), static_cast<quint32>(pcm.size()), sampleRate, channels, bitsPerSample);
     out.append(pcm);
     return out;
 }

@@ -18,6 +18,7 @@
 
 #include <QAudioDeviceInfo>
 #include <QAudioInput>
+#include <QProcess>
 
 namespace mod {
 
@@ -25,18 +26,17 @@ namespace {
 
 constexpr int kSampleRate = 16000;
 constexpr int kSampleSize = 16;
+constexpr int kWavHeaderBytes = 44;
+constexpr int kAudioBufferBytes = 128 * 1024;
 /// 接口上限 120 秒；留 5 秒余量给重传/编码，避免"刚好 120.0 秒"被服务端判超限。
-constexpr int  kMaxCaptureMs  = 115 * 1000;
-constexpr auto kMicOnCommand  = "amixer cset numid=2 1";
-constexpr auto kMicOffCommand = "amixer cset numid=2 0";
+constexpr int kMaxCaptureMs = 115 * 1000;
 
-/// `mod::exec()` 用 popen，理论上可能抛异常；这些命令必须在任何路径上都"只看结果不看异常"，
-/// 否则一个 popen 失败会从 Qt 的定时器/信号回调里穿出去把进程带走。
-void runCommand(const char* command) {
-    try {
-        exec(command);
-    } catch (...) {
-        spdlog::warn("执行命令失败：{}", command);
+void runAmixerAsync(const char* value) {
+    if (!QProcess::startDetached(
+            QStringLiteral("amixer"),
+            {QStringLiteral("cset"), QStringLiteral("numid=2"), QString::fromLatin1(value)}
+        )) {
+        spdlog::warn("amixer cset numid=2 {} 启动失败", value);
     }
 }
 
@@ -139,7 +139,8 @@ bool AsrCapture::start(QString& reason) {
 
     mSampleRate = format.sampleRate();
     mChannels   = qMax(1, format.channelCount());
-    mPcm.clear();
+    mWav.resize(kWavHeaderBytes);
+    mRemainder.clear();
     mLimitReached = false;
     mError.clear();
 
@@ -148,13 +149,13 @@ bool AsrCapture::start(QString& reason) {
     AudioDaemon::getInstance().acquire(AudioSource::SYSTEM);
     if (auto* soundCenter = YPointer<YSoundCenter>::getInstance())
         PEN_CALL(void, "_ZN12YSoundCenter9forceStopEv", void*)(soundCenter);
-    runCommand(kMicOnCommand);
+    runAmixerAsync("1");
     mMixerEnabled = true;
 
     mInputAudio = new QAudioInput(device, format, this);
-    // 单次请求最多 120 秒的 16-bit 数据；按实际采集格式再留一倍余量，超出的部分直接丢弃。
-    mMaxBytes = static_cast<int>(static_cast<qint64>(kMaxCaptureMs) * mSampleRate / 1000 * mChannels * 2);
-    mInputAudio->setBufferSize(1024 * 1024);
+    // 单次请求最多 115 秒的单声道 16-bit 数据，超出的部分直接丢弃。
+    mMaxMonoBytes = static_cast<qint64>(kMaxCaptureMs) * mSampleRate / 1000 * 2;
+    mInputAudio->setBufferSize(kAudioBufferBytes);
     mInputAudio->setVolume(1.0);
     mInputDevice = mInputAudio->start();
     if (!mInputDevice) {
@@ -175,17 +176,60 @@ bool AsrCapture::start(QString& reason) {
     connect(mInputDevice, &QIODevice::readyRead, this, [this]() {
         if (!mInputDevice) return;
         const auto chunk = mInputDevice->readAll();
-        if (chunk.isEmpty()) return;
-        const int room = mMaxBytes - mPcm.size();
-        if (room <= 0) {
-            _applyLimit();
-            return;
-        }
-        mPcm.append(chunk.left(room));
-        if (mPcm.size() >= mMaxBytes) _applyLimit();
+        if (!chunk.isEmpty()) _appendChunk(chunk);
     });
 
     return true;
+}
+
+void AsrCapture::_appendChunk(const QByteArray& chunk) {
+    const qint64 pcmBytes = qMax<qint64>(0, mWav.size() - kWavHeaderBytes);
+    const qint64 room     = mMaxMonoBytes - pcmBytes;
+    if (room <= 0) {
+        _applyLimit();
+        return;
+    }
+
+    const int frameBytes = qMax(1, mChannels) * 2;
+    const QByteArray* src = &chunk;
+    QByteArray        combined;
+    if (!mRemainder.isEmpty()) {
+        combined = mRemainder;
+        combined.append(chunk);
+        mRemainder.clear();
+        src = &combined;
+    }
+
+    const int availableFrames = src->size() / frameBytes;
+    const int consumedBytes   = availableFrames * frameBytes;
+    if (consumedBytes < src->size()) {
+        mRemainder = src->mid(consumedBytes);
+    }
+    if (availableFrames <= 0) return;
+
+    const qint64 maxFrames = qMin<qint64>(availableFrames, room / 2);
+    if (maxFrames <= 0) {
+        _applyLimit();
+        return;
+    }
+
+    if (mChannels <= 1) {
+        mWav.append(src->constData(), static_cast<int>(maxFrames * 2));
+    } else {
+        const int   oldSize = mWav.size();
+        const int   add     = static_cast<int>(maxFrames * 2);
+        mWav.resize(oldSize + add);
+        const char* source = src->constData();
+        char*       target = mWav.data() + oldSize;
+        for (qint64 frame = 0; frame < maxFrames; ++frame) {
+            const qint64 offset = frame * frameBytes;
+            target[frame * 2]     = source[offset];
+            target[frame * 2 + 1] = source[offset + 1];
+        }
+    }
+    if (mWav.size() - kWavHeaderBytes >= mMaxMonoBytes) {
+        _applyLimit();
+    }
 }
 
 void AsrCapture::_applyLimit() {
@@ -194,26 +238,32 @@ void AsrCapture::_applyLimit() {
     emit limitReached();
 }
 
-QByteArray AsrCapture::stop() {
+QByteArray AsrCapture::stopWav() {
     if (!mInputAudio) return {};
     // 先读干缓冲，避免丢掉最后几百毫秒
     if (mInputDevice) {
         const auto tail = mInputDevice->readAll();
-        if (!tail.isEmpty()) {
-            const int room = mMaxBytes - mPcm.size();
-            if (room > 0) mPcm.append(tail.left(room));
-        }
+        if (!tail.isEmpty()) _appendChunk(tail);
     }
-    const QByteArray raw      = mPcm;
-    const int        channels = mChannels;
+    QByteArray   wav      = std::move(mWav);
+    const int    rate     = mSampleRate;
     _release();
-    // ASR 只识别左声道；双声道源取 ch0 并重写为单声道 WAV。
-    return asr::extractChannel(raw, channels, 0);
+    if (wav.size() <= kWavHeaderBytes) return {};
+    const auto pcmBytes = static_cast<quint32>(wav.size() - kWavHeaderBytes);
+    asr::writeWavHeader(wav.data(), pcmBytes, rate, 1);
+    return wav;
+}
+
+QByteArray AsrCapture::stop() {
+    const QByteArray wav = stopWav();
+    if (wav.size() <= kWavHeaderBytes) return {};
+    return wav.mid(kWavHeaderBytes);
 }
 
 void AsrCapture::abort() {
     if (!mInputAudio) {
-        mPcm.clear();
+        mWav.clear();
+        mRemainder.clear();
         return;
     }
     _release();
@@ -227,10 +277,11 @@ void AsrCapture::_release() {
         mInputAudio = nullptr;
     }
     mInputDevice = nullptr;
-    mPcm.clear();
+    mWav.clear();
+    mRemainder.clear();
 
     if (mMixerEnabled) {
-        runCommand(kMicOffCommand);
+        runAmixerAsync("0");
         mMixerEnabled = false;
     }
     if (mDaemonHeld) {
@@ -241,9 +292,10 @@ void AsrCapture::_release() {
 
 int AsrCapture::recordedMs() const {
     // 仅用于日志/兜底判断，用当前累积的数据量估算，不依赖 QElapsedTimer。
-    const qint64 bytesPerSecond = static_cast<qint64>(mSampleRate) * mChannels * 2;
+    const qint64 bytesPerSecond = static_cast<qint64>(mSampleRate) * 2;
     if (bytesPerSecond <= 0) return 0;
-    return static_cast<int>(mPcm.size() * 1000 / bytesPerSecond);
+    const qint64 pcmBytes = mWav.size() > kWavHeaderBytes ? static_cast<qint64>(mWav.size() - kWavHeaderBytes) : 0;
+    return static_cast<int>(pcmBytes * 1000 / bytesPerSecond);
 }
 
 } // namespace mod

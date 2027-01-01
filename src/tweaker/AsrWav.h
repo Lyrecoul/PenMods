@@ -18,6 +18,9 @@ namespace mod::asr {
 /// 从交错 PCM 里抽出一个声道。ASR 只识别左声道，双声道源固定取 channel = 0。
 QByteArray extractChannel(const QByteArray& interleaved, int channels, int channel);
 
+/// 原地写入 44 字节 RIFF/WAVE 头（调用方保证 out 至少有 44 字节）。
+void writeWavHeader(char out[44], quint32 pcmBytes, int sampleRate, int channels, int bitsPerSample = 16);
+
 /// 给裸 PCM 套一个 44 字节 RIFF 头。
 QByteArray buildWav(const QByteArray& pcm, int sampleRate, int channels, int bitsPerSample = 16);
 

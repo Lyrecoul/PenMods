@@ -39,6 +39,9 @@ public:
     /// 停止采集并返回单声道 16-bit PCM（长度对齐到采样帧；可能是空的）。
     QByteArray stop();
 
+    /// 停止采集并返回原地填好 44 字节 RIFF 头的单声道 16-bit WAV（无二次拷贝；无录音时返回空）。
+    QByteArray stopWav();
+
     /// 停止采集并丢弃数据。
     void abort();
 
@@ -55,17 +58,19 @@ signals:
     void limitReached();
 
 private:
+    void _appendChunk(const QByteArray& chunk);
     void _release();
     void _applyLimit();
 
     QAudioInput* mInputAudio{nullptr};
     QIODevice*   mInputDevice{nullptr};
 
-    QByteArray mPcm;
+    QByteArray mWav;      ///< 预留 44 字节 WAV 头 + 实时抽取出的单声道 16-bit PCM
+    QByteArray mRemainder; ///< 跨 readAll 边界留下的不足一帧的残余字节（0..frameBytes-1）
     QString    mError;
     int        mSampleRate{16000};
     int        mChannels{1};
-    int        mMaxBytes{0};
+    qint64     mMaxMonoBytes{0};
     bool       mLimitReached{false};
     bool       mDaemonHeld{false};
     bool       mMixerEnabled{false};

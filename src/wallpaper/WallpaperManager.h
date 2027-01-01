@@ -87,11 +87,13 @@ private:
     QString mWallpaperFolder;          // 循环模式文件夹
     int     mCycleInterval = 300;      // 默认 5 分钟
     QString mCurrentWallpaper;         // 当前壁纸
+    QString mLastWallpaper;            // 启动时待恢复的壁纸
 
     QStringList mCachedImages;         // 缓存的图片列表
     int         mCurrentIndex = -1;    // 当前图片在列表中的索引
 
-    QTimer* mCycleTimer = nullptr;
+    bool    mUiCompleted = false;
+    QTimer* mCycleTimer  = nullptr;
 
     friend class Singleton<WallpaperManager>;
 };

@@ -16,6 +16,7 @@
 #include <QDir>
 #include <QFile>
 #include <QQmlContext>
+#include <QSaveFile>
 
 namespace mod {
 
@@ -42,10 +43,13 @@ int readHeight() {
 }
 
 void writeHeight(int value) {
-    QFile file(HEIGHT_FILE);
-    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-        file.write(QString::number(value).toUtf8());
-        file.close();
+    QSaveFile file(HEIGHT_FILE);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        return;
+    }
+    const QByteArray data = QByteArray::number(value);
+    if (file.write(data) != data.size() || !file.commit()) {
+        file.cancelWriting();
     }
 }
 
@@ -76,7 +80,10 @@ void OcrBackend::setEnabled(bool value) {
             warn("PP-OCRv5 backend or its required model pair is missing; install the component first.");
             return;
         }
-        QDir().mkpath(SHADOW_DIR);
+        if (!QDir().mkpath(SHADOW_DIR)) {
+            error("Cannot create {}", SHADOW_DIR);
+            return;
+        }
         // Publish through a temporary path so a running process never sees a partial shim.
         const QString temp = QString(SHADOW_SHIM) + ".new";
         QFile::remove(temp);
@@ -87,6 +94,7 @@ void OcrBackend::setEnabled(bool value) {
             return;
         }
         if (::rename(QFile::encodeName(temp).constData(), SHADOW_SHIM) != 0) {
+            QFile::remove(temp);
             error("Cannot move the OCR shim into {}", SHADOW_SHIM);
             return;
         }

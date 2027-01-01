@@ -361,8 +361,10 @@ PEN_HOOK(void, _ZN14YSpeechManager13stopAsrRecordEv, void* self) {
 }
 
 static bool shouldBlockScan() {
-    bool inputPageShowing =
-        PEN_CALL(bool, "_ZNK7YGlobal16inputPageShowingEv", void*)(mod::YPointer<YGlobal>::getInstance());
+    bool inputPageShowing = false;
+    if (auto* global = mod::YPointer<YGlobal>::getInstance()) {
+        inputPageShowing = PEN_CALL(bool, "_ZNK7YGlobal16inputPageShowingEv", void*)(global);
+    }
     return inputPageShowing || mod::KeyBoard::getInstance().autoSendScan();
 }
 

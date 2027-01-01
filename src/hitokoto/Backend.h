@@ -30,7 +30,10 @@ private:
 
     const QString         sentences_dir = "/userdata/sentences/"; // 句子的来源目录
     QList<Hitokoto::item> sentences; // 句子的列表
+    bool                  mLoaded    = false;
+    bool                  mAvailable = false;
 
+    void                  ensureLoaded();
     QList<Hitokoto::item> loadHitokotoList(); // 读取文件内容，解析 JSON，返回所有一言句子列表
 };
 

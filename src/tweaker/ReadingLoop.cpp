@@ -30,7 +30,9 @@ void ReadingLoop::release(unsigned int playId) {
 }
 
 void ReadingLoop::beginScreenOff() { ++screenOffDepth; }
-void ReadingLoop::endScreenOff() { --screenOffDepth; }
+void ReadingLoop::endScreenOff() {
+    if (screenOffDepth > 0) --screenOffDepth;
+}
 
 bool ReadingLoop::shouldSuppressScreenOffStop(unsigned int currentPlayId) const {
     // onScreenOff calls stop unconditionally, even for the poem-reading mode.

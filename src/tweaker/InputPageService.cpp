@@ -55,19 +55,29 @@ bool InputPageService::open(const QJSValue& options) {
     }
 
     auto& kb = KeyBoard::getInstance();
+    const uint64_t gen = ++m_sessionGen;
     if (m_showing) {
         // 已被打开时先通知旧调用方关闭，同时保留首次打开时保存的 autoSendScan 快照。
         QJSValue prevDismissed = std::move(m_onDismissed);
         m_onAccepted           = QJSValue();
         m_onDismissed          = QJSValue();
         invokeCallback(std::move(prevDismissed), {}, "onDismissed");
+        if (m_sessionGen != gen) {
+            return m_showing;
+        }
         emit dismissed();
+        if (m_sessionGen != gen) {
+            return m_showing;
+        }
     } else {
         m_savedAutoSendScan = kb.autoSendScan();
         kb.setInputPageShowing(true);
         kb.setAutoSendScan(false);
         m_showing = true;
         emit showingChanged();
+        if (m_sessionGen != gen) {
+            return m_showing;
+        }
     }
 
     m_onAccepted  = std::move(onAccepted);
@@ -109,6 +119,7 @@ void InputPageService::finishSession(bool wasAccepted, const QString& text) {
     const bool savedAutoSendScan = m_savedAutoSendScan;
     m_savedAutoSendScan          = false;
     m_showing                    = false;
+    ++m_sessionGen;
 
     auto& kb = KeyBoard::getInstance();
     // 顺序不能反：KeyBoard::setAutoSendScan(true) 在 inputPageShowing 为 true 时会直接忽略。

@@ -25,26 +25,33 @@
 
 namespace mod::hitokoto {
 
-// 构造函数：初始化日志器，载入句子列表，注册 qml 绑定供前端使用
+namespace {
+constexpr qint64 kMaxHitokotoJsonBytes = 4 * 1024 * 1024;
+} // namespace
+
+// 构造函数：初始化日志器，注册 qml 绑定供前端使用（延迟到首次访问时加载文件）
 Hitokoto::Hitokoto() : Logger("Hitokoto"), sentences() {
-
-    sentences = loadHitokotoList();
-
-    if (sentences.isEmpty())
-        debug("载入的句子列表为空");
-    else {
-        debug("句子列表长度：{}",sentences.length());
-    }
-
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         context->setContextProperty("hitokoto", this);
     });
 }
 
+void Hitokoto::ensureLoaded() {
+    if (mLoaded) return;
+    mLoaded   = true;
+    sentences = loadHitokotoList();
+    mAvailable = sentences.size() > 10;
+
+    if (sentences.isEmpty())
+        debug("载入的句子列表为空");
+    else
+        debug("句子列表长度：{}", sentences.length());
+}
+
 // 检查功能是否可用：目录存在且句子数量大于 10
 bool Hitokoto::isAvailable() {
-    QDir dir(sentences_dir);
-    return dir.exists() && sentences.size() > 10;
+    ensureLoaded();
+    return mAvailable;
 }
 
 // 读取文件内容，解析 JSON，返回所有一言句子列表
@@ -66,6 +73,10 @@ QList<Hitokoto::item> Hitokoto::loadHitokotoList() {
     }
     
     for (const QFileInfo& fileInfo : fileInfoList) {
+        if (fileInfo.size() > kMaxHitokotoJsonBytes) {
+            debug("JSON 文件过大，跳过: {}", fileInfo.absoluteFilePath().toStdString());
+            continue;
+        }
         QFile file(fileInfo.absoluteFilePath());
         if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
             debug("无法打开文件: {}", fileInfo.absoluteFilePath().toStdString());
@@ -100,6 +111,7 @@ QList<Hitokoto::item> Hitokoto::loadHitokotoList() {
 
 // 从加载的列表中随机获取一个带出处的句子
 QString Hitokoto::getSentence() {
+    ensureLoaded();
     if (sentences.isEmpty()) return QString();
     int         index = QRandomGenerator::global()->bounded(sentences.size());
     const auto& item  = sentences.at(index);

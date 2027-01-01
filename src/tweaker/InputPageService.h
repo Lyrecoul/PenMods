@@ -13,6 +13,8 @@
 #include <QObject>
 #include <QString>
 
+#include <cstdint>
+
 namespace mod {
 
 /**
@@ -62,6 +64,7 @@ private:
 
     bool     m_showing{false};
     bool     m_savedAutoSendScan{false};
+    uint64_t m_sessionGen{0};
     QJSValue m_onAccepted;
     QJSValue m_onDismissed;
 };

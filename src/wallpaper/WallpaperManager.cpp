@@ -6,6 +6,7 @@
 
 #include "wallpaper/WallpaperManager.h"
 
+#include "common/Event.h"
 #include "common/Utils.h"
 #include "common/service/Logger.h"
 #include "helper/AntiEmbs.h"
@@ -14,6 +15,7 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
+#include <QRandomGenerator>
 
 namespace mod {
 
@@ -25,13 +27,11 @@ WallpaperManager::WallpaperManager(QObject* parent) : QObject(parent) {
     loadConfig();
 
     connect(&AntiEmbs::getInstance(), &AntiEmbs::activeChanged, this, &WallpaperManager::updateAvailability);
-    updateAvailability();
-
-    // 如果循环模式已启用，启动定时器
-    if (mWallpaperMode == 2 && !mWallpaperFolder.isEmpty() && !AntiEmbs::getInstance().isActive()) {
-        scanWallpaperFolder();
-        startCycleTimer();
-    }
+    // Defer directory scans and timer startup until after UI init so boot stays fast.
+    connect(&Event::getInstance(), &Event::uiCompleted, this, [this]() {
+        mUiCompleted = true;
+        updateAvailability();
+    });
 }
 
 int WallpaperManager::getWallpaperMode() const { return AntiEmbs::getInstance().isActive() ? 0 : mWallpaperMode; }
@@ -171,7 +171,7 @@ void WallpaperManager::nextWallpaper() {
     }
 
     // 随机选择
-    mCurrentIndex = rand() % mCachedImages.size();
+    mCurrentIndex = QRandomGenerator::global()->bounded(mCachedImages.size());
     applyWallpaper(mCachedImages.at(mCurrentIndex));
 }
 
@@ -198,25 +198,7 @@ void WallpaperManager::loadConfig() {
     mCustomImagePath = QString::fromStdString(cfg.value("custom_image_path", ""));
     mWallpaperFolder = QString::fromStdString(cfg.value("wallpaper_folder", ""));
     mCycleInterval   = cfg.value("cycle_interval", 300);
-    auto lastWall    = QString::fromStdString(cfg.value("last_wallpaper", ""));
-
-    // 应用保存的壁纸（会触发信号通知 QML）
-    if (mWallpaperMode == 1 && !mCustomImagePath.isEmpty()) {
-        applyWallpaper(mCustomImagePath);
-    } else if (mWallpaperMode == 2 && !mWallpaperFolder.isEmpty()) {
-        // 循环模式：扫描文件夹并用最后一张壁纸
-        scanWallpaperFolder();
-        if (!lastWall.isEmpty() && mCachedImages.contains(lastWall)) {
-            applyWallpaper(lastWall);
-        } else if (!mCachedImages.isEmpty()) {
-            nextWallpaper();
-        }
-        startCycleTimer();
-    } else if (mWallpaperMode == 0) {
-        // 无壁纸模式：确保发出信号让 QML 清空背景
-        mCurrentWallpaper = "";
-        emit currentWallpaperChanged();
-    }
+    mLastWallpaper   = QString::fromStdString(cfg.value("last_wallpaper", ""));
 }
 
 void WallpaperManager::startCycleTimer() {
@@ -250,12 +232,23 @@ void WallpaperManager::updateAvailability() {
     }
 
     emit wallpaperModeChanged();
-    if (mWallpaperMode == 1 && !mCustomImagePath.isEmpty()) {
+    if (!mUiCompleted) {
+        return;
+    }
+    if (mWallpaperMode == 0) {
+        stopCycleTimer();
+        applyWallpaper(QString());
+    } else if (mWallpaperMode == 1 && !mCustomImagePath.isEmpty()) {
         applyWallpaper(mCustomImagePath);
     } else if (mWallpaperMode == 2 && !mWallpaperFolder.isEmpty()) {
         scanWallpaperFolder();
+        if (!mLastWallpaper.isEmpty() && mCachedImages.contains(mLastWallpaper)) {
+            applyWallpaper(mLastWallpaper);
+        } else if (!mCachedImages.isEmpty()) {
+            nextWallpaper();
+        }
+        mLastWallpaper.clear();
         startCycleTimer();
-        nextWallpaper();
     }
 }
 

@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QFile>
 #include <QQmlContext>
+#include <QSaveFile>
 
 namespace mod {
 
@@ -53,8 +54,12 @@ void TouchCalibration::setEnabled(bool value) {
         if (!installRule()) return; // installRule 里已经提示过失败原因
         info("Touch calibration enabled; takes effect after a restart.");
     } else if (!QFile::remove(RULE_PATH)) {
-        fail(QString("关闭触摸校准失败：无法删除 %1").arg(RULE_PATH));
-        return;
+        util::remountRootRw();
+        if (!QFile::remove(RULE_PATH)) {
+            fail(QString("关闭触摸校准失败：无法删除 %1").arg(RULE_PATH));
+            return;
+        }
+        info("Touch calibration disabled; takes effect after a restart.");
     } else {
         info("Touch calibration disabled; takes effect after a restart.");
     }
@@ -63,34 +68,25 @@ void TouchCalibration::setEnabled(bool value) {
     rebootSystem();
 }
 
-// 先写临时文件再 rename，避免中途断电留下半条规则
+// 使用 QSaveFile 原子写入，并在只读根文件系统上自动 remount 后重试一次
 bool TouchCalibration::installRule() {
-    if (!QDir().mkpath(RULE_DIR)) {
-        fail(QString("触摸校准失败：无法创建 %1").arg(RULE_DIR));
-        return false;
-    }
-
     const QByteArray content = ruleContent();
-    const QString    temp    = QString(RULE_PATH) + ".new";
+    auto             tryWrite = [&content]() -> bool {
+        if (!QDir().mkpath(RULE_DIR)) return false;
+        QSaveFile file(RULE_PATH);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+        if (file.write(content) != static_cast<qint64>(content.size())) {
+            file.cancelWriting();
+            return false;
+        }
+        return file.commit();
+    };
 
-    QFile::remove(temp);
-    QFile file(temp);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)
-        || file.write(content) != static_cast<qint64>(content.size())) {
-        file.close();
-        QFile::remove(temp);
-        fail(QString("触摸校准失败：无法写入 %1").arg(RULE_DIR));
-        return false;
-    }
-    file.close();
-
-    QFile::remove(RULE_PATH);
-    if (!QFile::rename(temp, RULE_PATH)) {
-        QFile::remove(temp);
-        fail(QString("触摸校准失败：无法写入 %1").arg(RULE_DIR));
-        return false;
-    }
-    return true;
+    if (tryWrite()) return true;
+    util::remountRootRw();
+    if (tryWrite()) return true;
+    fail(QString("触摸校准失败：无法写入 %1").arg(RULE_DIR));
+    return false;
 }
 
 void TouchCalibration::fail(const QString& message) {

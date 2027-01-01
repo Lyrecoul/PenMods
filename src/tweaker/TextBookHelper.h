@@ -8,6 +8,8 @@
 
 #include "common/service/Logger.h"
 
+#include <mutex>
+
 namespace mod {
 
 class TextBookHelper : public QObject, public Singleton<TextBookHelper>, private Logger {
@@ -18,14 +20,13 @@ public:
 
     bool isInstalled(const QString&);
 
-    QString getRootPath();
-
     void remove(const QString&);
 
 private:
     friend Singleton<TextBookHelper>;
     explicit TextBookHelper();
 
+    mutable std::mutex   mMutex;
     std::vector<QString> mBookIds;
 };
 

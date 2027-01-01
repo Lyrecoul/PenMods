@@ -63,9 +63,9 @@ QueryTweaks::QueryTweaks() {
     });
 }
 
-bool QueryTweaks::getLowerScan() { return mCfg["lower_scan"]; }
+bool QueryTweaks::getLowerScan() { return mLowerResult; }
 
-bool QueryTweaks::getTypeByHand() { return mCfg["type_by_hand"]; }
+bool QueryTweaks::getTypeByHand() { return mTypeByHand; }
 
 void QueryTweaks::setLowerScan(bool val) {
     if (mLowerResult != val) {
@@ -230,21 +230,23 @@ bool QueryTweaks::_saveHiddenHistory(const QSet<QString>& hidden) {
 PEN_HOOK(
     uint64,
     _ZN14YResultManager11entryResultERK7QStringS2_S2_N12YEnumWrapper9PageIndexEib,
-    uint64  self,
-    QString what,
-    uint64  a3,
-    uint64  a4,
-    uint64  a5,
-    int     a6,
-    bool    a7
+    uint64         self,
+    const QString& what,
+    uint64         a3,
+    uint64         a4,
+    uint64         a5,
+    int            a6,
+    bool           a7
 ) {
-    auto& qt = mod::QueryTweaks::getInstance();
+    static const QRegularExpression kMultiSpaceRe(QStringLiteral(" {2,}"));
+    auto&                           qt       = mod::QueryTweaks::getInstance();
+    QString                         modified = what;
     qt.queryStarting();
     if (qt.getLowerScan()) {
-        what = what.toLower();
+        modified = modified.toLower();
     }
-    what.replace(QRegularExpression(QStringLiteral(" {2,}")), QStringLiteral(" "));
-    const auto result = origin(self, what, a3, a4, a5, a6, a7);
+    modified.replace(kMultiSpaceRe, QStringLiteral(" "));
+    const auto result = origin(self, modified, a3, a4, a5, a6, a7);
     qt.queryReturned();
     return result;
 }

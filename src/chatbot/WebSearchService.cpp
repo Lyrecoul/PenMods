@@ -306,15 +306,18 @@ void WebSearchService::executeTavily(QObject* context, const QString& toolCallId
     HttpRequestOptions opts;
     opts.contentType      = QStringLiteral("application/json");
     opts.bearerToken      = m_config.tavilyKey.toUtf8();
+    opts.timeoutMs        = 25000;
+    opts.maxBytes         = 2 * 1024 * 1024;
     const QByteArray data = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    const int        seq  = currentSeq();
 
     m_runner->post(
         context,
         QUrl(QStringLiteral("https://api.tavily.com/search")),
         data,
         opts,
-        [this, toolCallId, query](const HttpResponse& resp) {
-            if (isCancelled()) return;
+        [this, toolCallId, query, seq](const HttpResponse& resp) {
+            if (isCancelled() || seq != currentSeq()) return;
 
             if (resp.error != QNetworkReply::NoError) {
                 emitWarn("Tavily 搜索失败: " + resp.errorString.toStdString());
@@ -380,15 +383,18 @@ void WebSearchService::requestDeepSeek(QObject* context, const QString& toolCall
     HttpRequestOptions opts;
     opts.contentType      = QStringLiteral("application/json");
     opts.bearerToken      = key.toUtf8();
+    opts.timeoutMs        = 25000;
+    opts.maxBytes         = 2 * 1024 * 1024;
     const QByteArray data = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    const int        seq  = currentSeq();
 
     m_runner->post(
         context,
         url,
         data,
         opts,
-        [this, context, toolCallId, query, attempt](const HttpResponse& resp) {
-            if (isCancelled()) return;
+        [this, context, toolCallId, query, attempt, seq](const HttpResponse& resp) {
+            if (isCancelled() || seq != currentSeq()) return;
 
             if (resp.error != QNetworkReply::NoError) {
                 if (isRetryableSearchStatus(resp.httpStatus) && attempt < 1) {

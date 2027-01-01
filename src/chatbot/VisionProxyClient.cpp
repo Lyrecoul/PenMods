@@ -64,6 +64,12 @@ QJsonObject buildVisionProxyRequestBody(
             } else if (base64Data.startsWith(QLatin1String("data:image/png;base64,"))) {
                 base64Data = base64Data.mid(22);
                 mediaType  = QStringLiteral("image/png");
+            } else if (base64Data.startsWith(QLatin1String("data:image/webp;base64,"))) {
+                base64Data = base64Data.mid(23);
+                mediaType  = QStringLiteral("image/webp");
+            } else if (base64Data.startsWith(QLatin1String("data:image/gif;base64,"))) {
+                base64Data = base64Data.mid(22);
+                mediaType  = QStringLiteral("image/gif");
             } else {
                 if (warnings) warnings->append(QStringLiteral("Anthropic 视觉代理仅支持 data URL 图片"));
                 continue;
@@ -197,10 +203,11 @@ void VisionProxyClient::analyze(
         if (m_callbacks.logWarn) m_callbacks.logWarn(w.toStdString());
     }
 
-    const QByteArray   data = QJsonDocument(requestBody).toJson();
+    const QByteArray   data = QJsonDocument(requestBody).toJson(QJsonDocument::Compact);
     HttpRequestOptions opts;
     opts.contentType = QStringLiteral("application/json");
     opts.timeoutMs   = 30000;
+    opts.maxBytes    = 2 * 1024 * 1024;
     if (spec.isAnthropic) opts.anthropicApiKey = spec.apiKey.toUtf8();
     else if (!spec.apiKey.isEmpty()) opts.bearerToken = spec.apiKey.toUtf8();
 

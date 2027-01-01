@@ -482,7 +482,7 @@ private:
     void sendApiRequest(const QJsonObject& body, int seq, bool restrictRedirect, bool nativeTitle);
     // 前缀指纹诊断（只写日志）：逐条比较与上一次请求的短哈希，指出缓存前缀能复用多少。
     void logCachePrefix(const QJsonObject& requestBody);
-    void       handleNetworkReply(QNetworkReply* reply, bool isStream);
+    void       handleNetworkReply(QNetworkReply* reply, bool isStream, bool isResponses);
     QJsonArray buildApiMessagesFromHistory();
     // 流式网关可能在每个 chunk 里都带 usage（且中途的值是临时的）：先暂存最新快照，
     // 等本轮请求成功完成后再一次性提交，避免界面在生成中跳动或只累计第一份临时值。

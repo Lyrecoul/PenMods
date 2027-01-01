@@ -141,9 +141,28 @@ void ChatBot::parseMarkdownAsync(const QString& markdown, const QString& request
         m_markdownRequests.insert(requestId);
     }
 
+    if (html) {
+        // QTextDocument/QFont are GUI-thread-only; never call markdownToHtml() on m_markdownPool.
+        QPointer<ChatBot> guard(this);
+        QMetaObject::invokeMethod(
+            this,
+            [guard, markdown, requestId]() {
+                if (!guard) return;
+                {
+                    QMutexLocker lock(&guard->m_markdownRequestsMutex);
+                    if (!guard->m_markdownRequests.remove(requestId)) return;
+                }
+                const QString rendered = guard->markdownToHtml(markdown);
+                emit guard->markdownHtmlParsed(requestId, rendered);
+            },
+            Qt::QueuedConnection
+        );
+        return;
+    }
+
     QPointer<ChatBot> guard(this);
     m_markdownPool.start(
-        makeMarkdownTask([guard, markdown, requestId, html]() {
+        makeMarkdownTask([guard, markdown, requestId]() {
             if (!guard) return;
             {
                 QMutexLocker lock(&guard->m_markdownRequestsMutex);
@@ -151,8 +170,7 @@ void ChatBot::parseMarkdownAsync(const QString& markdown, const QString& request
             }
 
             const QString blocksJson =
-                html ? guard->markdownToHtml(markdown)
-                     : QString::fromUtf8(QJsonDocument(MarkdownParser::parse(markdown)).toJson(QJsonDocument::Compact));
+                QString::fromUtf8(QJsonDocument(MarkdownParser::parse(markdown)).toJson(QJsonDocument::Compact));
             if (!guard) return;
             {
                 QMutexLocker lock(&guard->m_markdownRequestsMutex);
@@ -160,10 +178,9 @@ void ChatBot::parseMarkdownAsync(const QString& markdown, const QString& request
             }
             QMetaObject::invokeMethod(
                 guard.data(),
-                [guard, requestId, blocksJson, html]() {
+                [guard, requestId, blocksJson]() {
                     if (!guard) return;
-                    if (html) emit guard->markdownHtmlParsed(requestId, blocksJson);
-                    else emit guard->markdownParsed(requestId, blocksJson);
+                    emit guard->markdownParsed(requestId, blocksJson);
                 },
                 Qt::QueuedConnection
             );
@@ -1240,21 +1257,88 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
     // 回复不显示。注意非流式路径不发 streamEnd，只有 finishStream() 会发。
     emit streamStart();
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, seq]() {
+    // Capture protocol/stream flags at launch so mid-flight config edits cannot corrupt active reply handling.
+    const bool   isStream    = m_isStreaming;
+    const bool   isResponses = usesResponsesApi();
+    constexpr qint64 kMaxNonStreamBytes = 8 * 1024 * 1024;
+    constexpr int    kIdleTimeoutMs     = 90000;
+
+    auto bodyBuffer = std::make_shared<QByteArray>();
+    auto tooLarge   = std::make_shared<bool>(false);
+    auto timedOut   = std::make_shared<bool>(false);
+
+    auto* watchdog = new QTimer(reply);
+    watchdog->setSingleShot(true);
+    watchdog->setInterval(kIdleTimeoutMs);
+    connect(watchdog, &QTimer::timeout, reply, [reply, timedOut]() {
+        *timedOut = true;
+        reply->abort();
+    });
+    watchdog->start();
+
+    if (!isStream) {
+        reply->setReadBufferSize(kMaxNonStreamBytes + 1);
+    }
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply, seq, isStream, isResponses, watchdog, bodyBuffer, tooLarge, timedOut]() {
+        watchdog->stop();
         if (seq != m_requestSeq) {
             m_httpRunner.untrack(reply);
             reply->deleteLater();
             return;
         }
+        if (isStream) {
+            const QByteArray trailing = reply->readAll();
+            if (!trailing.isEmpty()) m_streamSession.feedChunk(trailing);
+        } else {
+            const QByteArray trailing = reply->readAll();
+            if (*tooLarge || bodyBuffer->size() + trailing.size() > kMaxNonStreamBytes) {
+                *tooLarge = true;
+            } else {
+                bodyBuffer->append(trailing);
+            }
+        }
         m_httpRunner.untrack(reply);
-        handleNetworkReply(reply, m_isStreaming);
+        if (!isStream && (*tooLarge || *timedOut)) {
+            StreamSession::ReplyOutcome outcome;
+            outcome.isStream             = false;
+            outcome.usesResponsesApi     = isResponses;
+            outcome.error                = QNetworkReply::TimeoutError;
+            outcome.httpStatus           = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            outcome.errorString          = *timedOut ? QStringLiteral("请求超时（长时间未收到响应）")
+                                                     : QStringLiteral("响应体超过 8 MiB 上限");
+            outcome.nativeTitleRequested = reply->property("penmodsNativeTitleRequested").toBool();
+            reply->deleteLater();
+            m_streamSession.handleFinished(outcome);
+            return;
+        }
+        if (!isStream) {
+            reply->setProperty("penmodsBufferedBody", *bodyBuffer);
+        }
+        handleNetworkReply(reply, isStream, isResponses);
     });
 
-    if (m_isStreaming) {
-        m_streamSession.beginStream(usesResponsesApi(), requestNativeTitle);
-        connect(reply, &QNetworkReply::readyRead, this, [this, reply, seq]() {
+    if (isStream) {
+        m_streamSession.beginStream(isResponses, requestNativeTitle);
+        connect(reply, &QNetworkReply::readyRead, this, [this, reply, seq, watchdog]() {
             if (seq != m_requestSeq) return;
-            m_streamSession.feedChunk(reply->readAll());
+            const QByteArray chunk = reply->readAll();
+            if (!chunk.isEmpty()) {
+                watchdog->start();
+                m_streamSession.feedChunk(chunk);
+            }
+        });
+    } else {
+        connect(reply, &QNetworkReply::readyRead, this, [this, reply, seq, watchdog, bodyBuffer, tooLarge]() {
+            if (seq != m_requestSeq) return;
+            const QByteArray chunk = reply->readAll();
+            if (!chunk.isEmpty()) watchdog->start();
+            if (*tooLarge || bodyBuffer->size() + chunk.size() > kMaxNonStreamBytes) {
+                *tooLarge = true;
+                reply->abort();
+                return;
+            }
+            bodyBuffer->append(chunk);
         });
     }
 }
@@ -1263,7 +1347,7 @@ void ChatBot::sendApiRequest(const QJsonObject& requestBody, int seq, bool restr
 // handleNetworkReply
 // -----------------------------------------------------------------------
 
-void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
+void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream, bool isResponses) {
     if (isStream && m_streamSession.streamEndEmitted()) {
         m_httpRunner.untrack(reply);
         reply->deleteLater();
@@ -1274,9 +1358,14 @@ void ChatBot::handleNetworkReply(QNetworkReply* reply, bool isStream) {
     outcome.httpStatus           = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     outcome.errorString          = reply->errorString();
     outcome.isStream             = isStream;
-    outcome.usesResponsesApi     = usesResponsesApi();
+    outcome.usesResponsesApi     = isResponses;
     outcome.nativeTitleRequested = reply->property("penmodsNativeTitleRequested").toBool();
-    if (!isStream || outcome.error != QNetworkReply::NoError) outcome.body = reply->readAll();
+    if (!isStream) {
+        const QVariant buffered = reply->property("penmodsBufferedBody");
+        outcome.body            = buffered.isValid() ? buffered.toByteArray() : reply->readAll();
+    } else if (outcome.error != QNetworkReply::NoError) {
+        outcome.body = reply->readAll();
+    }
     m_streamSession.handleFinished(outcome);
     m_httpRunner.untrack(reply);
     reply->deleteLater();
@@ -2266,13 +2355,20 @@ void ChatBot::initMathRender() {
     if (aiCfg.is_object() && aiCfg.contains("math_render") && aiCfg["math_render"].is_object())
         settings = QJsonDocument::fromJson(QByteArray::fromStdString(aiCfg["math_render"].dump())).object();
     m_mathRuntime->load(settings);
-    // 公式服务冷启动要拉起 Node/MathJax 并做字体探测；用户打开 AI 页再启动的话，
-    // 第一条公式经常正好撞上启动窗口。只在用户已启用公式渲染时，于界面稳定后预热。
+    // 公式服务冷启动要拉起 Node/MathJax 并做字体探测；仅在 QCoreApplication 就绪后于界面稳定后预热，
+    // 避免 BeforeMain 阶段调用 QTimer::singleShot。
     if (getMathRenderEnabled() && m_mathRuntime->installed()) {
-        QTimer::singleShot(4000, this, [this]() {
-            if (m_mathRuntime && getMathRenderEnabled() && m_mathRuntime->installed() && !m_mathRuntime->running())
-                startMathServer();
-        });
+        auto scheduleWarmup = [this]() {
+            QTimer::singleShot(4000, this, [this]() {
+                if (m_mathRuntime && getMathRenderEnabled() && m_mathRuntime->installed() && !m_mathRuntime->running())
+                    startMathServer();
+            });
+        };
+        if (QCoreApplication::instance()) {
+            scheduleWarmup();
+        } else {
+            connect(&Event::getInstance(), &Event::uiCompleted, this, scheduleWarmup);
+        }
     }
     info("Math render config loaded, enabled={}, path={}", getMathRenderEnabled(), getMathServerPath().toStdString());
 }

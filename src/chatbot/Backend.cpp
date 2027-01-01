@@ -43,6 +43,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMutexLocker>
+#include <QSaveFile>
 #include <QNetworkReply>
 #include <QPointer>
 #include <QQmlContext>

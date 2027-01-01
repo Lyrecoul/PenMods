@@ -51,10 +51,17 @@ public:
         if (pid > 0) killChild(pid);
     }
 };
+void installSignalHandlers() {
+    struct sigaction sa{};
+    sa.sa_handler = signalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // No SA_RESTART so blocking waitpid() wakes immediately on signal.
+    for (int sig : {SIGTERM, SIGINT, SIGHUP, SIGQUIT}) sigaction(sig, &sa, nullptr);
+}
 int supervise(Store& store, char** argv) {
     ChildGuard childGuard;
     Lock       supervisor(store.root / "supervisor.lock", true);
-    for (int sig : {SIGTERM, SIGINT, SIGHUP, SIGQUIT}) signal(sig, signalHandler);
+    installSignalHandlers();
     Json        state;
     std::string generationId;
     std::string trialToken;
@@ -179,12 +186,15 @@ int supervise(Store& store, char** argv) {
                 }
                 return 128 + sig;
             }
-            auto exited = waitpid(child, &status, WNOHANG);
+            auto exited = waitpid(child, &status, trial ? WNOHANG : 0);
             if (exited == child) {
                 failed = trial;
                 break;
             }
-            if (exited < 0 && errno != EINTR) fail("waitpid app failed");
+            if (exited < 0) {
+                if (errno == EINTR) continue;
+                fail("waitpid app failed");
+            }
             if (trial) {
                 auto now = Clock::now();
                 try {
@@ -221,8 +231,8 @@ int supervise(Store& store, char** argv) {
                     killChild(child);
                     break;
                 }
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         childGuard.pid = 0;
         if (!failed) return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
@@ -325,7 +335,7 @@ int emergencyRun(const fs::path& root, const fs::path& prefix, char** argv) {
         }
     }
     std::cerr << "penmods-update: using independent userdata backup; managed updates require repair\n";
-    for (int sig : {SIGTERM, SIGINT, SIGHUP, SIGQUIT}) signal(sig, signalHandler);
+    installSignalHandlers();
     auto parent = getpid();
     auto child  = fork();
     checked(child >= 0, "emergency app fork");
@@ -354,13 +364,12 @@ int emergencyRun(const fs::path& root, const fs::path& prefix, char** argv) {
             guard.pid = 0;
             return 128 + sig;
         }
-        auto result = waitpid(child, &status, WNOHANG);
+        auto result = waitpid(child, &status, 0);
         if (result == child) {
             guard.pid = 0;
             return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         }
         if (result < 0 && errno != EINTR) fail("emergency app wait failed");
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
 } // namespace

@@ -92,20 +92,28 @@ void writeBytes(const fs::path& path, const unsigned char* bytes, size_t size, m
     directories(path.parent_path());
     Fd fd(open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode));
     checked(fd.value >= 0, "create " + path.string());
-    size_t done = 0;
-    while (done < size) {
-        auto n = write(fd.value, bytes + done, size - done);
-        if (n < 0 && errno == EINTR) continue;
-        checked(n > 0, "write " + path.string());
-        done += n;
+    try {
+        size_t done = 0;
+        while (done < size) {
+            auto n = write(fd.value, bytes + done, size - done);
+            if (n < 0 && errno == EINTR) continue;
+            checked(n > 0, "write " + path.string());
+            done += n;
+        }
+        checked(fsync(fd.value) == 0, "fsync " + path.string());
+    } catch (...) {
+        ::unlink(path.c_str());
+        throw;
     }
-    checked(fsync(fd.value) == 0, "fsync " + path.string());
 }
 void atomicJson(const fs::path& path, const Json& data) {
     auto     text      = data.dump(2) + '\n';
     fs::path temporary = path.string() + ".tmp-" + token();
     writeBytes(temporary, reinterpret_cast<const unsigned char*>(text.data()), text.size());
-    checked(rename(temporary.c_str(), path.c_str()) == 0, "publish " + path.string());
+    if (rename(temporary.c_str(), path.c_str()) != 0) {
+        ::unlink(temporary.c_str());
+        fail("publish " + path.string());
+    }
     syncDirectory(path.parent_path());
 }
 Json readJson(const fs::path& path, size_t limit = 1024 * 1024) {
@@ -116,7 +124,7 @@ Json readJson(const fs::path& path, size_t limit = 1024 * 1024) {
     if (!result.is_object()) fail("JSON object required: " + path.string());
     return result;
 }
-void copyFile(const fs::path& source, const fs::path& target, mode_t mode = 0644) {
+void copyFile(const fs::path& source, const fs::path& target, mode_t mode = 0644, std::string* outSha256 = nullptr) {
     Fd input(open(source.c_str(), O_RDONLY | O_CLOEXEC));
     checked(input.value >= 0, "open " + source.string());
     struct stat st{};
@@ -124,21 +132,29 @@ void copyFile(const fs::path& source, const fs::path& target, mode_t mode = 0644
     directories(target.parent_path());
     Fd output(open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode));
     checked(output.value >= 0, "create " + target.string());
+    Sha256                           hash;
     std::array<unsigned char, 65536> bytes;
-    for (;;) {
-        auto n = read(input.value, bytes.data(), bytes.size());
-        if (n < 0 && errno == EINTR) continue;
-        checked(n >= 0, "copy read");
-        if (!n) break;
-        ssize_t done = 0;
-        while (done < n) {
-            auto count = write(output.value, bytes.data() + done, n - done);
-            if (count < 0 && errno == EINTR) continue;
-            checked(count > 0, "copy write");
-            done += count;
+    try {
+        for (;;) {
+            auto n = read(input.value, bytes.data(), bytes.size());
+            if (n < 0 && errno == EINTR) continue;
+            checked(n >= 0, "copy read");
+            if (!n) break;
+            if (outSha256) hash.add(bytes.data(), static_cast<size_t>(n));
+            ssize_t done = 0;
+            while (done < n) {
+                auto count = write(output.value, bytes.data() + done, n - done);
+                if (count < 0 && errno == EINTR) continue;
+                checked(count > 0, "copy write");
+                done += count;
+            }
         }
+        checked(fsync(output.value) == 0, "fsync copied file");
+    } catch (...) {
+        ::unlink(target.c_str());
+        throw;
     }
-    checked(fsync(output.value) == 0, "fsync copied file");
+    if (outSha256) *outSha256 = hash.finish();
 }
 void syncTree(const fs::path& root) {
     std::vector<fs::path> dirs{root};
@@ -156,7 +172,10 @@ void linkAtomic(const fs::path& target, const fs::path& alias) {
     directories(alias.parent_path());
     auto temporary = alias.string() + ".tmp-" + token();
     checked(symlink(target.c_str(), temporary.c_str()) == 0, "create alias " + alias.string());
-    checked(rename(temporary.c_str(), alias.c_str()) == 0, "replace alias " + alias.string());
+    if (rename(temporary.c_str(), alias.c_str()) != 0) {
+        ::unlink(temporary.c_str());
+        fail("replace alias " + alias.string());
+    }
     syncDirectory(alias.parent_path());
 }
 void fault(const char* point) {
@@ -174,7 +193,11 @@ public:
     explicit Lock(const fs::path& path, bool nonblock = false)
     : fd(open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644)) {
         checked(fd.value >= 0, "open lock");
-        checked(flock(fd.value, LOCK_EX | (nonblock ? LOCK_NB : 0)) == 0, "lock " + path.string());
+        int rc = 0;
+        do {
+            rc = flock(fd.value, LOCK_EX | (nonblock ? LOCK_NB : 0));
+        } while (rc < 0 && errno == EINTR);
+        checked(rc == 0, "lock " + path.string());
     }
 };
 std::array<unsigned long, 3> version(const std::string& text) {
@@ -207,7 +230,11 @@ std::string legacyMd5(const fs::path& path) {
     int pipes[2];
     checked(pipe2(pipes, O_CLOEXEC) == 0, "MD5 pipe");
     auto pid = fork();
-    checked(pid >= 0, "MD5 fork");
+    if (pid < 0) {
+        close(pipes[0]);
+        close(pipes[1]);
+        fail("MD5 fork");
+    }
     if (!pid) {
         dup2(pipes[1], STDOUT_FILENO);
         close(pipes[0]);
@@ -820,12 +847,14 @@ public:
         }
         auto clean = [&](const char* subdir, const std::set<std::string>& keep) {
             auto directory = root / subdir;
+            bool changed   = false;
             for (const auto& entry : fs::directory_iterator(directory))
                 if (!keep.count(entry.path().filename().string())) {
                     // Targets are literal store children discovered here, never payload paths.
                     fs::remove_all(entry.path());
+                    changed = true;
                 }
-            syncDirectory(directory);
+            if (changed) syncDirectory(directory);
         };
         clean("staging", {});
         if (keepAllGenerations)
@@ -860,7 +889,10 @@ public:
             fail("core package requires health_protocol 1");
         version(descriptor.at("version").get<std::string>());
         auto build = descriptorBuild(descriptor);
-        if (descriptor.value("model", std::string()) != "YDP02X"
+#ifndef PENMODS_MODEL
+#define PENMODS_MODEL "YDP02X"
+#endif
+        if (descriptor.value("model", std::string()) != PENMODS_MODEL
             || descriptor.value("arch", std::string()) != "aarch64")
             fail("package model or architecture mismatch");
         if (descriptor.value("channel", std::string()) != lowercase(PENMODS_CHANNEL)) fail("package channel mismatch");
@@ -874,13 +906,13 @@ public:
         auto work        = root / "staging" / transaction;
         directories(work);
         // The validated archive is a private copy; subsequent unzip reads cannot race a downloader replacing its input.
-        auto archiveCopy = work / "package.zip";
-        copyFile(archivePath, archiveCopy);
+        auto        archiveCopy = work / "package.zip";
+        std::string copySha256;
+        copyFile(archivePath, archiveCopy, 0644, descriptor.contains("sha256") ? &copySha256 : nullptr);
         if (fs::file_size(archiveCopy) != size) fail("archive changed while copying");
         if (descriptor.contains("sha256")) {
             auto expected = descriptor["sha256"].get<std::string>();
-            if (!digest(expected, 64) || sha256File(archiveCopy) != lowercase(expected))
-                fail("archive SHA256 mismatch");
+            if (!digest(expected, 64) || copySha256 != lowercase(expected)) fail("archive SHA256 mismatch");
         } else {
             auto expected = descriptor.value("md5", std::string());
             if (id != "core" || !digest(expected, 32) || legacyMd5(archiveCopy) != lowercase(expected))
@@ -899,13 +931,16 @@ public:
         auto object  = token();
         auto payload = work / "payload";
         directories(payload);
+        Json extractedFiles = Json::object();
         for (const auto& entry : archive.entries()) {
             if (entry.directory || (id == "core" && entry.name == "_do_update.sh")) continue;
-            auto bytes = archive.read(entry);
-            if (entry.name.find(".so") != std::string::npos || id == "mathjax") validateElf(bytes, id != "mathjax");
-            if (fs::space(root).available < bytes.size() + 1024ULL * 1024)
+            if (fs::space(root).available < entry.size + 1024ULL * 1024)
                 fail("insufficient free space while extracting");
-            writeBytes(payload / entry.name, bytes.data(), bytes.size(), id == "mathjax" ? 0755 : 0644);
+            std::string                entrySha256;
+            std::vector<unsigned char> header64;
+            archive.extractTo(entry, payload / entry.name, id == "mathjax" ? 0755 : 0644, entrySha256, header64);
+            if (entry.name.find(".so") != std::string::npos || id == "mathjax") validateElf(header64, id != "mathjax");
+            extractedFiles[entry.name] = entrySha256;
         }
         validateFiles(id, payload);
         Json component{
@@ -914,7 +949,7 @@ public:
             {"object", object},
             {"requires", descriptor.value("requires", Json::object())},
             {"descriptor", descriptor},
-            {"files", fileHashes(payload)}
+            {"files", extractedFiles}
         };
         auto base       = value["pending"].is_string() ? value["pending"].get<std::string>()
                                                        : value.at("confirmed").get<std::string>();

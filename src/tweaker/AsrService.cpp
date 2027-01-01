@@ -16,6 +16,7 @@
 #include <QQmlContext>
 #include <QQuickView>
 #include <QThread>
+#include <QUrl>
 
 namespace mod {
 
@@ -199,7 +200,8 @@ QString AsrService::apiKeySource() const {
     for (const auto& model : *models) {
         if (!model.is_object() || _trimmed(model, "id") != activeId) continue;
         // 只有明确指向 DeepSeek 官方端点的模型，它的 key 才能拿来调 ASR
-        if (!_trimmed(model, "endpoint").contains(QStringLiteral("api.deepseek.com"))) return {};
+        if (QUrl(_trimmed(model, "endpoint")).host().compare(QLatin1String("api.deepseek.com"), Qt::CaseInsensitive) != 0)
+            return {};
         if (_trimmed(model, "apiKey").isEmpty()) return {};
         return QStringLiteral("model");
     }
@@ -222,7 +224,9 @@ QString AsrService::_apiKeyFrom(const QString& source) const {
         if (activeId.isEmpty() || models == ai.end() || !models->is_array()) return {};
         for (const auto& model : *models) {
             if (!model.is_object() || _trimmed(model, "id") != activeId) continue;
-            if (!_trimmed(model, "endpoint").contains(QStringLiteral("api.deepseek.com"))) return {};
+            if (QUrl(_trimmed(model, "endpoint")).host().compare(QLatin1String("api.deepseek.com"), Qt::CaseInsensitive)
+                != 0)
+                return {};
             return _trimmed(model, "apiKey");
         }
     }
@@ -230,8 +234,26 @@ QString AsrService::_apiKeyFrom(const QString& source) const {
 }
 
 QString AsrService::_apiKey() const {
-    const auto source = apiKeySource();
-    return source.isEmpty() ? QString() : _apiKeyFrom(source);
+    if (const auto own = _trimmed(mCfg, "deepseek_api_key"); !own.isEmpty()) return own;
+
+    const auto ai = Config::getInstance().read("ai");
+    if (!ai.is_object()) return {};
+
+    const auto search = ai.find("search");
+    if (search != ai.end() && search->is_object()) {
+        if (const auto searchKey = _trimmed(*search, "deepseek_api_key"); !searchKey.isEmpty()) return searchKey;
+    }
+
+    const auto activeId = _trimmed(ai, "activeModelId");
+    const auto models   = ai.find("models");
+    if (activeId.isEmpty() || models == ai.end() || !models->is_array()) return {};
+    for (const auto& model : *models) {
+        if (!model.is_object() || _trimmed(model, "id") != activeId) continue;
+        if (QUrl(_trimmed(model, "endpoint")).host().compare(QLatin1String("api.deepseek.com"), Qt::CaseInsensitive) != 0)
+            return {};
+        return _trimmed(model, "apiKey");
+    }
+    return {};
 }
 
 QString AsrService::deepSeekApiKey() const { return _apiKey(); }

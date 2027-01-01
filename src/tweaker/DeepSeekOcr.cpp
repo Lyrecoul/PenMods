@@ -51,6 +51,8 @@ DeepSeekOcr::DeepSeekOcr(QObject* parent) : QObject(parent) {
     connect(&mDeadline, &QTimer::timeout, this, [this]() { _fail(QStringLiteral("OCR 识别超时，请检查网络后重试")); });
 }
 
+void DeepSeekOcr::setNetworkAccessManager(QNetworkAccessManager* network) { mNetwork = network; }
+
 void DeepSeekOcr::cancel() {
     mDeadline.stop();
     auto* reply = mReply.data();
@@ -78,16 +80,20 @@ void DeepSeekOcr::_fail(const QString& reason) {
 
 bool DeepSeekOcr::recognize(const QByteArray& image, const QString& mime, const QString& apiKey, int timeoutMs) {
     cancel();
+    mLastErrorRetryable = true;
     if (image.isEmpty()) {
+        mLastErrorRetryable = false;
         emit failed(QStringLiteral("没有扫描图片"));
         return false;
     }
     if (image.size() > kMaxImageBytes) {
+        mLastErrorRetryable = false;
         emit failed(QStringLiteral("扫描图片过大"));
         return false;
     }
     const QString key = apiKey.trimmed();
     if (key.isEmpty()) {
+        mLastErrorRetryable = false;
         emit failed(QStringLiteral("未配置 DeepSeek API Key"));
         return false;
     }
@@ -165,9 +171,12 @@ void DeepSeekOcr::_finish(QNetworkReply* reply) {
     if (status < 200 || status >= 300) {
         QString reason;
         if (status == 0) {
+            mLastErrorRetryable = error != QNetworkReply::OperationCanceledError;
             reason = error == QNetworkReply::OperationCanceledError ? QStringLiteral("OCR 识别已取消")
                                                                     : QStringLiteral("网络错误：") + errorText;
         } else {
+            mLastErrorRetryable =
+                !(status == 400 || status == 401 || status == 402 || status == 403 || status == 413);
             reason = describeFailure(status, body);
         }
         emit failed(reason.left(200));
@@ -218,15 +227,18 @@ QString DeepSeekOcr::cleanText(const QString& raw) {
     QString text = raw;
     text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
     text.replace(QStringLiteral("\r"), QStringLiteral("\n"));
+    static const QRegularExpression refTagRe(QStringLiteral("<[｜|][^>]*?[｜|]>"));
+    static const QRegularExpression boxCoordsRe(QStringLiteral("\\[\\[\\s*\\d+(?:\\s*,\\s*-?\\d+)*\\s*\\]\\]"));
+    static const QRegularExpression multiNewlineRe(QStringLiteral("\\n{3,}"));
     // 逐页识别输出里的 ref/box 等标记（全角/半角竖线都兼容）。
-    text.remove(QRegularExpression(QStringLiteral("<[｜|][^>]*?[｜|]>")));
+    text.remove(refTagRe);
     // 标记被去掉后剩余的位置数组（如 [[52, 40, 948, 96]]）。
-    text.remove(QRegularExpression(QStringLiteral("\\[\\[\\s*\\d+(?:\\s*,\\s*-?\\d+)*\\s*\\]\\]")));
+    text.remove(boxCoordsRe);
     // 行尾空白与多余空行；保留正文里的换行与缩进结构。
     QStringList lines = text.split(QLatin1Char('\n'));
     for (auto& line : lines) line = line.trimmed();
     text = lines.join(QLatin1Char('\n'));
-    text.remove(QRegularExpression(QStringLiteral("\\n{3,}")));
+    text.remove(multiNewlineRe);
     return text.trimmed();
 }
 

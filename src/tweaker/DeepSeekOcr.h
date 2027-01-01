@@ -32,6 +32,12 @@ class DeepSeekOcr : public QObject {
 public:
     explicit DeepSeekOcr(QObject* parent = nullptr);
 
+    /// 注入共享 QNetworkAccessManager（由调用方持有，必须在 QCoreApplication 之后创建）。
+    void setNetworkAccessManager(QNetworkAccessManager* network);
+
+    /// 上一次失败是否值得重试（HTTP 400/401/402/403/413 或空图片等确定性错误为 false）。
+    [[nodiscard]] bool lastErrorRetryable() const { return mLastErrorRetryable; }
+
     /// 上传一张扫描图（JPEG/PNG 等，由 mime 指定）。失败时通过 failed() 发出原因。
     bool recognize(const QByteArray& image, const QString& mime, const QString& apiKey, int timeoutMs);
 
@@ -58,6 +64,7 @@ private:
     QPointer<QNetworkReply> mReply;
     QTimer                  mDeadline;
     bool                    mFinished{false};
+    bool                    mLastErrorRetryable{true};
 };
 
 } // namespace mod

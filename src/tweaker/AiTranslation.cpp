@@ -265,7 +265,12 @@ void AiTranslation::append(const QString& delta) {
 }
 
 void AiTranslation::parseObject(const QJsonObject& object, bool streaming) {
-    if (object.isEmpty() || object.contains("error")) {
+    if (object.isEmpty()) {
+        mInvalid = true;
+        return;
+    }
+    const auto errVal = object.value(QStringLiteral("error"));
+    if (!errVal.isUndefined() && !errVal.isNull()) {
         mInvalid = true;
         return;
     }
@@ -316,8 +321,13 @@ void AiTranslation::parseObject(const QJsonObject& object, bool streaming) {
         if (choices.isEmpty()) return; // Usage-only SSE event.
         const auto choice  = choices.first().toObject();
         const auto message = choice[streaming ? "delta" : "message"].toObject();
-        if (message.contains("tool_calls") || message.contains("function_call")
-            || !message["refusal"].toString().isEmpty())
+        const auto toolCalls    = message.value(QStringLiteral("tool_calls"));
+        const auto fnCall       = message.value(QStringLiteral("function_call"));
+        const bool hasToolCalls = toolCalls.isArray() ? !toolCalls.toArray().isEmpty()
+                                                      : (!toolCalls.isUndefined() && !toolCalls.isNull());
+        const bool hasFnCall    = fnCall.isObject() ? !fnCall.toObject().isEmpty()
+                                                    : (!fnCall.isUndefined() && !fnCall.isNull());
+        if (hasToolCalls || hasFnCall || !message["refusal"].toString().isEmpty())
             mInvalid = true;
         append(message["content"].toString());
         const auto reason = choice["finish_reason"].toString();
@@ -352,7 +362,8 @@ void AiTranslation::consume(QNetworkReply* reply) {
         || mBuffer.startsWith("event:") || mBuffer.startsWith(":"))
         mSse = true;
     if (!mSse) return;
-    int newline;
+    const int prevLen = mText.size();
+    int       newline;
     while ((newline = mBuffer.indexOf('\n')) >= 0) {
         auto line = mBuffer.left(newline);
         mBuffer.remove(0, newline + 1);
@@ -368,7 +379,7 @@ void AiTranslation::consume(QNetworkReply* reply) {
         }
     }
     if (mInvalid) fail(QStringLiteral("AI 返回无效，已使用原生翻译"));
-    else emit resultChanged();
+    else if (mText.size() != prevLen) emit resultChanged();
 }
 
 void AiTranslation::finish(QNetworkReply* reply) {

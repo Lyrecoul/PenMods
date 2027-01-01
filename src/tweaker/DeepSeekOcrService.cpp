@@ -12,6 +12,7 @@
 #include "tweaker/DeepSeekOcr.h"
 #include "tweaker/KeyBoard.h"
 
+#include <QNetworkAccessManager>
 #include <QQmlContext>
 #include <QQuickView>
 #include <QRegularExpression>
@@ -21,7 +22,8 @@ namespace mod {
 
 namespace {
 
-constexpr int kMaxGestures = 64;
+constexpr int    kMaxGestures           = 64;
+constexpr qint64 kMaxBufferedImageBytes = 8 * 1024 * 1024;
 // OCR 与语音识别背景不同：云端图片识别单张经常 3~9 秒，不能沿用 ASR 的 10 秒超时，
 // 否则正常请求会被判超时并重试，反而更慢。
 constexpr int kOcrTimeoutMs = 30000;
@@ -74,8 +76,8 @@ DeepSeekOcrService::DeepSeekOcrService() : Logger("DeepSeekOcrService") {
         connect(client, &DeepSeekOcr::succeeded, this, [this, slot](const QString& text, int) {
             _finishSuccess(slot, text);
         });
-        connect(client, &DeepSeekOcr::failed, this, [this, slot](const QString& reason) {
-            _onPartFailed(slot, reason);
+        connect(client, &DeepSeekOcr::failed, this, [this, slot, client](const QString& reason) {
+            _onPartFailed(slot, reason, client->lastErrorRetryable());
         });
         mClients.append(client);
         mSlotImageIndex.append(-1);
@@ -128,6 +130,7 @@ void DeepSeekOcrService::setEnabled(bool value) {
         _cancelCurrent();
         mGestures.clear();
         mRetryImages.clear();
+        mRetryApiKey.clear();
         mCloudParts.clear();
         mRetryLocalText.clear();
         mAiApplied = false;
@@ -221,24 +224,40 @@ int DeepSeekOcrService::_imageTargetForSeq(quint64 seq) const {
     return fifo;
 }
 
+void DeepSeekOcrService::_trimGestureBuffer() {
+    while (mGestures.size() > kMaxGestures) mGestures.removeFirst();
+    qint64 totalBytes = 0;
+    for (const auto& gesture : mGestures) {
+        for (const auto& image : gesture.images) totalBytes += image.data.size();
+    }
+    while (totalBytes > kMaxBufferedImageBytes && mGestures.size() > 1) {
+        for (const auto& image : mGestures.first().images) totalBytes -= image.data.size();
+        mGestures.removeFirst();
+    }
+}
+
 void DeepSeekOcrService::_onImageCaptured(quint64 seq, const QString& data, int width, int height, int pass) {
     if (!mEnabled || data.isEmpty()) return;
+    const QByteArray rawBytes = QByteArray::fromBase64(data.toLatin1());
+    if (rawBytes.isEmpty()) return;
     int index = _imageTargetForSeq(seq);
     if (index < 0) {
         // 会话中没有任何未收尾/缺图手势：以这张图开一个手势，避免丢图。
         Gesture gesture;
         gesture.baselineSeq = seq;
         mGestures.append(gesture);
-        while (mGestures.size() > kMaxGestures) mGestures.removeFirst();
         index = mGestures.size() - 1;
     }
-    mGestures[index].images.append(ScanImage{seq, data, width, height, pass});
+    mGestures[index].images.append(ScanImage{seq, rawBytes, width, height, pass});
+    _trimGestureBuffer();
+    if (index >= mGestures.size()) index = mGestures.size() - 1;
     info(
-        "DeepSeek OCR image: seq={} pass={} {}x{} -> gesture {} images={}",
+        "DeepSeek OCR image: seq={} pass={} {}x{} bytes={} -> gesture {} images={}",
         seq,
         pass,
         width,
         height,
+        rawBytes.size(),
         index,
         mGestures[index].images.size()
     );
@@ -363,11 +382,11 @@ void DeepSeekOcrService::retry(const QString& query) {
         emit retryFailed(query, QStringLiteral("没有本次扫描的可用图片"));
         return;
     }
-    QStringList images;
-    QStringList imageSizes;
+    QList<QByteArray> images;
+    QStringList       imageSizes;
     // 捕获层已经把 all_result 切成单行图。这里去掉整次请求内重复的图片，再按扫描顺序
     // 分批并发上传；合并仍按图片顺序进行。
-    QSet<QString> seenImages;
+    QSet<QByteArray> seenImages;
     for (int index : indices) {
         const auto& gesture = mGestures.at(index);
         for (const auto& image : gesture.images) {
@@ -386,12 +405,19 @@ void DeepSeekOcrService::retry(const QString& query) {
         emit retryFailed(query, QStringLiteral("未配置 DeepSeek API Key，请在「文字和语音识别」中配置"));
         return;
     }
+    if (!mNetwork) {
+        mNetwork = new QNetworkAccessManager(this);
+        for (auto* client : mClients) {
+            if (client) client->setNetworkAccessManager(mNetwork);
+        }
+    }
 
     mRetryQuery      = query;
     mRetryScanType   = mGestures.at(indices.last()).scanType >= 0 ? mGestures.at(indices.last()).scanType : 1;
     mRetryLocalText  = mGestures.at(indices.last()).merged.isEmpty() ? mGestures.at(indices.last()).raw
                                                                      : mGestures.at(indices.last()).merged;
     mRetryImages     = images;
+    mRetryApiKey     = key;
     mNextUploadIndex = 0;
     mCompletedImages = 0;
     mCloudParts      = QStringList();
@@ -430,20 +456,18 @@ void DeepSeekOcrService::_startUploads() {
 void DeepSeekOcrService::_uploadImage(int slot, int index) {
     if (!mBusy || slot < 0 || slot >= mClients.size()) return;
     if (index < 0 || index >= mRetryImages.size()) return;
-    mSlotImageIndex[slot]       = index;
-    const QString    base64Data = mRetryImages.at(index);
-    const QByteArray image      = QByteArray::fromBase64(base64Data.toLatin1());
+    mSlotImageIndex[slot]  = index;
+    const QByteArray image = mRetryImages.at(index);
     if (image.isEmpty()) {
-        _onPartFailed(slot, QStringLiteral("扫描图片为空"));
+        _onPartFailed(slot, QStringLiteral("扫描图片为空"), false);
         return;
     }
-    const QString key = AsrService::getInstance().deepSeekApiKey();
-    if (key.isEmpty()) {
+    if (mRetryApiKey.isEmpty()) {
         _finishFailure(QStringLiteral("未配置 DeepSeek API Key，请在「文字和语音识别」中配置"));
         return;
     }
     // recognize() 失败时会通过 failed 信号回调 _onPartFailed，这里不重复处理。
-    mClients.at(slot)->recognize(image, QStringLiteral("image/jpeg"), key, kOcrTimeoutMs);
+    mClients.at(slot)->recognize(image, QStringLiteral("image/jpeg"), mRetryApiKey, kOcrTimeoutMs);
 }
 
 void DeepSeekOcrService::_finishSuccess(int slot, const QString& text) {
@@ -469,13 +493,13 @@ void DeepSeekOcrService::_finishSuccess(int slot, const QString& text) {
     _startUploads();
 }
 
-void DeepSeekOcrService::_onPartFailed(int slot, const QString& reason) {
+void DeepSeekOcrService::_onPartFailed(int slot, const QString& reason, bool retryable) {
     if (!mBusy) return;
     const int index = mSlotImageIndex.value(slot, -1);
     if (index < 0) return;
-    // 单张请求偶发失败（网络、限流、云端临时返回空文本）时自动退避重试；不因一张失败就丢掉整段。
+    // 单张请求偶发失败（网络、限流、云端临时返回空文本）时自动退避重试；4xx/空图等确定性错误直接失败。
     constexpr int kMaxRetries = 2;
-    if (mSlotAttempts[slot] < kMaxRetries) {
+    if (retryable && mSlotAttempts[slot] < kMaxRetries) {
         ++mSlotAttempts[slot];
         warn(
             "DeepSeek OCR part {}/{} retry {}/{} slot={}: {}",

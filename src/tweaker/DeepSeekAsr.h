@@ -53,7 +53,6 @@ signals:
 private:
     void _finish(QNetworkReply* reply);
     void _fail(const QString& reason);
-    void _drop(const QString& reason);
 
     QNetworkAccessManager*  mNetwork{nullptr};
     QPointer<QNetworkReply> mReply;

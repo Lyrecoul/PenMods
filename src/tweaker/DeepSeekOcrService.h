@@ -9,12 +9,14 @@
 #include "common/service/Logger.h"
 #include "mod/Config.h"
 
+#include <QByteArray>
 #include <QList>
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
 
+class QNetworkAccessManager;
 class QQmlContext;
 
 namespace mod {
@@ -55,11 +57,11 @@ private:
     explicit DeepSeekOcrService();
 
     struct ScanImage {
-        quint64 seq{0};
-        QString data;
-        int     width{0};
-        int     height{0};
-        int     pass{0};
+        quint64    seq{0};
+        QByteArray data;
+        int        width{0};
+        int        height{0};
+        int        pass{0};
     };
 
     struct Gesture {
@@ -82,7 +84,8 @@ private:
     void    _startUploads();
     void    _uploadImage(int slot, int index);
     void    _finishSuccess(int slot, const QString& text);
-    void    _onPartFailed(int slot, const QString& reason);
+    void    _onPartFailed(int slot, const QString& reason, bool retryable = true);
+    void    _trimGestureBuffer();
     void    _finishCloud();
     void    _finishFailure(const QString& reason);
     void    _cancelCurrent();
@@ -97,19 +100,21 @@ private:
     static QString   _normalize(const QString& value);
 
     // 云端单张约 2.4~3 秒；8 路并发可让常见 2~8 行扫描基本在一轮内完成。
-    static constexpr int kUploadSlots = 8;
-    QList<DeepSeekOcr*>  mClients;
-    QList<QTimer*>       mRetryTimers;
-    QList<int>           mSlotImageIndex;
-    QList<int>           mSlotAttempts;
-    int                  mNextUploadIndex{0};
-    int                  mCompletedImages{0};
-    QList<Gesture>       mGestures;
-    bool                 mEnabled{false};
-    bool                 mBusy{false};
-    int                  mStateVersion{0};
-    // 每次扫描会话的全部单行图片；按扫描顺序分批并发上传，结果仍按图片顺序合并。
-    QStringList mRetryImages;
+    static constexpr int       kUploadSlots = 8;
+    QNetworkAccessManager*     mNetwork{nullptr};
+    QList<DeepSeekOcr*>        mClients;
+    QList<QTimer*>             mRetryTimers;
+    QList<int>                 mSlotImageIndex;
+    QList<int>                 mSlotAttempts;
+    int                        mNextUploadIndex{0};
+    int                        mCompletedImages{0};
+    QList<Gesture>             mGestures;
+    bool                       mEnabled{false};
+    bool                       mBusy{false};
+    int                        mStateVersion{0};
+    // 每次扫描会话的全部单行原始 JPEG 字节；按扫描顺序分批并发上传，结果仍按图片顺序合并。
+    QList<QByteArray> mRetryImages;
+    QString           mRetryApiKey;
     // 按图片顺序保存各张云端结果；并行完成顺序不同，合并仍按扫描顺序。
     QStringList mCloudParts;
     QString     mRetryLocalText;

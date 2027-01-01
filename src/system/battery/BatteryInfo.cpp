@@ -660,6 +660,8 @@ void BatteryInfo::_applyCharging(bool charging, const QString& evidence) {
         mLastHardOffMs         = QDateTime::currentMSecsSinceEpoch();
         mCurrentChargingStreak = 0; // 熄灭后旧的"连续充电采样"作废
     }
+    const int     holdIdx      = evidence.indexOf(QLatin1String(" holding="));
+    const QString evidenceCore = holdIdx >= 0 ? evidence.left(holdIdx) : evidence;
     static QString lastCore;
     if (evidenceCore != lastCore) {
         lastCore        = evidenceCore;

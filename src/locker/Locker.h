@@ -23,7 +23,7 @@ public:
 
     void setEnabled(bool);
 
-    void setPassword(const QString&);
+    Q_INVOKABLE void setPassword(const QString&);
 
     Q_INVOKABLE bool getScene(const QString&) const;
 
@@ -57,8 +57,8 @@ private:
     std::string mClassName = "locker";
     json        mCfg;
 
-    QString mPassword;
-    bool    mEnabled;
+    QString mPasswordHash;
+    bool    mEnabled     = false;
     bool    mPasswordSet = false;
 };
 

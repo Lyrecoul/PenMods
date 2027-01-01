@@ -123,7 +123,7 @@ bool AntiEmbs::deactivate(const QString& password) {
         return true;
     }
     auto& locker = Locker::getInstance();
-    if (locker.getScene("antiembs_deactivate") && password != locker.getPassword()) {
+    if (locker.getScene("antiembs_deactivate") && !locker.verifyPassword(password)) {
         return false;
     }
     showToast("操作执行完毕");

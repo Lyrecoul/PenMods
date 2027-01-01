@@ -8,27 +8,82 @@
 
 #include "common/Event.h"
 
+#include <QCryptographicHash>
 #include <QQmlContext>
+#include <QRandomGenerator>
 
 namespace mod {
 
 namespace {
 // 出厂默认密码。locker 配置里从来没有改过密码时留着的就是它，不能当成"用户已设置密码"。
 constexpr const char* kFactoryPassword = "abcd";
+constexpr const char* kHashPrefix      = "sha256$";
+
+QString hashPassword(const QString& password, const QByteArray& saltHex) {
+    QCryptographicHash hasher(QCryptographicHash::Sha256);
+    hasher.addData(saltHex);
+    hasher.addData(":", 1);
+    hasher.addData(password.toUtf8());
+    return QString::fromLatin1(kHashPrefix) + QString::fromLatin1(saltHex) + QLatin1Char('$')
+         + QString::fromLatin1(hasher.result().toHex());
+}
+
+QString createSaltedHash(const QString& password) {
+    const quint64    r0      = QRandomGenerator::system()->generate64();
+    const quint64    r1      = QRandomGenerator::system()->generate64();
+    QByteArray       rawSalt;
+    rawSalt.append(reinterpret_cast<const char*>(&r0), sizeof(r0));
+    rawSalt.append(reinterpret_cast<const char*>(&r1), sizeof(r1));
+    return hashPassword(password, rawSalt.toHex());
+}
+
+bool isHashedPassword(const QString& stored) {
+    if (!stored.startsWith(QLatin1String(kHashPrefix))) return false;
+    const QStringList parts = stored.split(QLatin1Char('$'));
+    return parts.size() == 3 && !parts[1].isEmpty() && parts[2].size() == 64;
+}
+
+bool constantTimeEquals(const QByteArray& a, const QByteArray& b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (int i = 0; i < a.size(); ++i) diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+bool verifySaltedHash(const QString& storedHash, const QString& candidate) {
+    const QStringList parts = storedHash.split(QLatin1Char('$'));
+    if (parts.size() != 3 || parts[0] != QLatin1String("sha256")) return false;
+    const QByteArray expected = hashPassword(candidate, parts[1].toLatin1()).toLatin1();
+    return constantTimeEquals(expected, storedHash.toLatin1());
+}
 } // namespace
 
 Locker::Locker() {
 
     mCfg = Config::getInstance().read(mClassName);
+    if (!mCfg.is_object()) mCfg = json::object();
 
-    mEnabled  = mCfg["enabled"];
-    mPassword = QString::fromStdString(mCfg["password"]);
+    mEnabled = mCfg.value("enabled", false);
 
-    // password_set 是后加的字段：老配置没有它时用"密码是否还是出厂默认值"回退判断，
-    // 这样已经设置过密码的用户升级后不会被要求重新设置。
-    mPasswordSet =
-        mCfg.value("password_set", false)
-        || (!mPassword.isEmpty() && mPassword != QString::fromLatin1(kFactoryPassword));
+    const QString rawPassword =
+        (mCfg.contains("password") && mCfg["password"].is_string())
+            ? QString::fromStdString(mCfg["password"].get<std::string>())
+            : QString();
+
+    if (isHashedPassword(rawPassword)) {
+        mPasswordHash = rawPassword;
+        mPasswordSet  = mCfg.value("password_set", true);
+    } else {
+        // Legacy plaintext migration: preserve factory default as unset.
+        const bool isFactory = rawPassword.isEmpty() || rawPassword == QLatin1String(kFactoryPassword);
+        mPasswordSet         = mCfg.value("password_set", false) || !isFactory;
+        if (!rawPassword.isEmpty()) {
+            mPasswordHash        = createSaltedHash(rawPassword);
+            mCfg["password"]     = mPasswordHash.toStdString();
+            mCfg["password_set"] = mPasswordSet;
+            WRITE_CFG;
+        }
+    }
 
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         context->setContextProperty("locker", this);
@@ -37,22 +92,25 @@ Locker::Locker() {
 
 bool Locker::getEnabled() const { return mEnabled; }
 
-QString Locker::getPassword() const { return mPassword; }
+// Never expose plaintext or hash to QML / plugins sharing the root context.
+QString Locker::getPassword() const { return QString(); }
 
-bool Locker::hasPassword() const { return mPasswordSet && !mPassword.isEmpty(); }
+bool Locker::hasPassword() const { return mPasswordSet && !mPasswordHash.isEmpty(); }
 
 bool Locker::verifyPassword(const QString& password) const {
-    if (!hasPassword()) return false;
+    if (!hasPassword() || password.isEmpty()) return false;
     // 注意：任何日志里都不要出现 password 的内容。
-    return password == mPassword;
+    return verifySaltedHash(mPasswordHash, password);
 }
 
 bool Locker::getScene(const QString& val) const {
-    return getEnabled() && mCfg["scene"].value(val.toStdString(), false);
+    if (!getEnabled()) return false;
+    if (!mCfg.contains("scene") || !mCfg["scene"].is_object()) return false;
+    return mCfg["scene"].value(val.toStdString(), false);
 }
 
 bool Locker::authorize(const QString& scene, const QString& password) const {
-    return !getScene(scene) || password == mPassword;
+    return !getScene(scene) || verifyPassword(password);
 }
 
 void Locker::setEnabled(bool val) {
@@ -70,9 +128,9 @@ void Locker::setPassword(const QString& val) {
 
     bool changed = false;
 
-    if (mPassword != val) {
-        mPassword        = val;
-        mCfg["password"] = val.toStdString();
+    if (mPasswordHash.isEmpty() || !verifySaltedHash(mPasswordHash, val)) {
+        mPasswordHash    = createSaltedHash(val);
+        mCfg["password"] = mPasswordHash.toStdString();
         changed          = true;
     }
 
@@ -90,6 +148,9 @@ void Locker::setPassword(const QString& val) {
 }
 
 void Locker::setScene(const QString& scene, bool val) {
+    if (!mCfg.contains("scene") || !mCfg["scene"].is_object()) {
+        mCfg["scene"] = json::object();
+    }
     mCfg["scene"][scene.toStdString()] = val;
     WRITE_CFG;
 }

@@ -50,7 +50,7 @@ set_license('GPL-3.0-only')
 
 set_version('2.8.0')
 -- Increase for every published core package, including same-version revisions.
-set_configvar('UPDATE_BUILD', 5)
+set_configvar('UPDATE_BUILD', 6)
 
 set_allowedarchs('linux|arm64-v8a')
 
